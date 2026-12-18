@@ -1,3 +1,4 @@
+import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
@@ -101,3 +102,8 @@ class DockerSandboxProvider:
         if check and not result.ok:
             raise SandboxError(f"docker {args[0]} failed: {result.stderr.strip()}")
         return result
+
+
+def docker_network_exists(network: str, docker: str = "docker") -> bool:
+    probe = subprocess.run([docker, "network", "inspect", network], capture_output=True)
+    return probe.returncode == 0

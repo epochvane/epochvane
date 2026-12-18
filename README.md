@@ -246,7 +246,8 @@ Commands that talk to Temporal (`run`, `status`, `decide`, `worker`, `serve`) ta
 | --- | --- | --- | --- |
 | `--sandbox local\|docker` | | `local` | Sandbox provider |
 | `--image` | | `epochvane/capsule:dev` | Docker sandbox image |
-| `--sandbox-network` | `EPOCHVANE_SANDBOX_NETWORK` | `bridge` | Docker network sandboxes join |
+| `--sandbox-network` | `EPOCHVANE_SANDBOX_NETWORK` | `bridge` | Docker network sandboxes join; must exist |
+| `--allow-bridge-network` | `EPOCHVANE_ALLOW_BRIDGE_NETWORK` | off | Allow Docker's default `bridge` network |
 | `--sandbox-cpus` | `EPOCHVANE_SANDBOX_CPUS` | `2` | CPU limit per sandbox |
 | `--sandbox-memory` | `EPOCHVANE_SANDBOX_MEMORY` | `4g` | Memory limit per sandbox |
 | `--workspaces` | | `.epochvane/workspaces` | Where run workspaces are cloned |
@@ -292,9 +293,10 @@ where the host cannot bind the network's gateway, this setup does not apply as i
 
 ### Sandbox network
 
-Docker sandboxes join the `bridge` network by default, which can reach everything the host can,
-including its LAN. On a shared host, give sandboxes a dedicated network and size `--sandbox-cpus` and
-`--sandbox-memory` for the host. The two setups below are host configuration the operator applies;
+Docker's default `bridge` network lets sandboxes reach everything the host can, including its LAN,
+so a Docker worker refuses it unless you pass `--allow-bridge-network`, refuses `host` outright, and
+checks that the configured network exists. Give sandboxes a dedicated network and size
+`--sandbox-cpus` and `--sandbox-memory` for the host. The two setups below are host configuration the operator applies;
 Epochvane does not enforce or verify them. Both need host `INPUT` rules: even an `--internal`
 network gives the host an address on its bridge, so without them a sandbox can reach every host
 service listening on all interfaces. Name the bridge interface so the rules can match it.

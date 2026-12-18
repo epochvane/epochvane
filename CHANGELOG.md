@@ -46,6 +46,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   and that token. The proxy allows only the endpoint's host and path, replaces inbound auth headers,
   refuses redirects, streams SSE and scrubs credentials from upstream errors. Docker workers require
   `--model-proxy-url`. `httpx` is now a runtime dependency.
+- `epochvane worker --sandbox docker` refuses Docker's default `bridge` network unless
+  `--allow-bridge-network` (`EPOCHVANE_ALLOW_BRIDGE_NETWORK`) is set, refuses the `host` network, and
+  fails fast when the configured network does not exist. The README quick start uses an internal
+  network with the model proxy.
 - Run events are redacted before they are stored: credential-shaped strings and the values of the
   worker's secret-named environment variables are masked, so they never reach the API or the Bridge.
 - The README and agent guide now state that tool access policies are not yet enforced inside agent

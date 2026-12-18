@@ -41,7 +41,9 @@ ENV = (
     "EPOCHVANE_SANDBOX_MEMORY",
     "EPOCHVANE_MODEL_PROXY_LISTEN",
     "EPOCHVANE_MODEL_PROXY_URL",
+    "EPOCHVANE_ALLOW_BRIDGE_NETWORK",
 )
+NETWORKS = {"bridge", "host", "sandboxes", "none"}
 DOCKER = ["--sandbox", "docker", "--model-proxy-url", "http://10.0.0.1:8788"]
 
 
@@ -86,14 +88,42 @@ def offline(monkeypatch):
     monkeypatch.setattr(main, "connect", connect)
     monkeypatch.setattr(main, "build_worker", recorder.record("build_worker", Worker()))
     monkeypatch.setattr(main, "DockerSandboxProvider", recorder.record("docker"))
+    monkeypatch.setattr(main, "docker_network_exists", lambda name: name in NETWORKS)
     return recorder
 
 
-def test_worker_sandbox_defaults_are_unchanged(offline, tmp_path):
+def test_worker_refuses_the_default_bridge_network(offline, tmp_path):
     result = runner.invoke(app, ["worker", *DOCKER, "--workspaces", str(tmp_path)])
+    assert result.exit_code != 0
+    assert "--allow-bridge-network" in result.output
+    assert "docker" not in offline.calls
+
+
+def test_worker_allows_bridge_when_opted_in(offline, tmp_path):
+    args = ["worker", *DOCKER, "--workspaces", str(tmp_path)]
+    for extra, env in (
+        ([], {"EPOCHVANE_ALLOW_BRIDGE_NETWORK": "1"}),
+        (["--allow-bridge-network"], {}),
+    ):
+        result = runner.invoke(app, [*args, *extra], env=env)
+        assert result.exit_code == 0, result.output
+        _, network, limits = offline.calls["docker"][0]
+        assert (network, limits) == ("bridge", DockerLimits())
+
+
+def test_worker_accepts_a_named_network(offline, tmp_path):
+    args = ["worker", *DOCKER, "--workspaces", str(tmp_path), "--sandbox-network", "sandboxes"]
+    result = runner.invoke(app, args)
     assert result.exit_code == 0, result.output
-    _, network, limits = offline.calls["docker"][0]
-    assert (network, limits) == ("bridge", DockerLimits())
+    assert offline.calls["docker"][0][1] == "sandboxes"
+
+
+@pytest.mark.parametrize("network", ["missing", "host"])
+def test_worker_refuses_missing_and_host_networks(offline, tmp_path, network):
+    args = ["worker", *DOCKER, "--workspaces", str(tmp_path), "--sandbox-network", network]
+    result = runner.invoke(app, args, env={"EPOCHVANE_ALLOW_BRIDGE_NETWORK": "1"})
+    assert result.exit_code != 0
+    assert "docker" not in offline.calls
 
 
 def test_worker_sandbox_network_and_limits_from_env(offline, tmp_path):
@@ -141,7 +171,8 @@ def test_namespace_option_is_offered_by_every_connecting_command():
 
 
 def test_docker_worker_requires_a_reachable_model_proxy_url(offline, tmp_path):
-    result = runner.invoke(app, ["worker", "--sandbox", "docker", "--workspaces", str(tmp_path)])
+    args = ["worker", "--sandbox", "docker", "--sandbox-network", "sandboxes"]
+    result = runner.invoke(app, [*args, "--workspaces", str(tmp_path)])
     assert result.exit_code != 0
     assert "--model-proxy-url" in result.output
     assert "docker" not in offline.calls

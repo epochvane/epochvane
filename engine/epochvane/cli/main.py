@@ -29,6 +29,7 @@ from epochvane.sandboxes import (
     DockerSandboxProvider,
     LocalSandboxProvider,
     SandboxProvider,
+    docker_network_exists,
 )
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False)
@@ -121,10 +122,15 @@ def worker(
         str, typer.Option(envvar="EPOCHVANE_MODEL_PROXY_LISTEN")
     ] = "127.0.0.1:8788",
     model_proxy_url: Annotated[str | None, typer.Option(envvar="EPOCHVANE_MODEL_PROXY_URL")] = None,
+    allow_bridge_network: Annotated[
+        bool, typer.Option(envvar="EPOCHVANE_ALLOW_BRIDGE_NETWORK")
+    ] = False,
     address: AddressOption = "localhost:7233",
     namespace: NamespaceOption = "default",
 ) -> None:
     proxy_host, proxy_port = _listen_address(model_proxy_listen)
+    if sandbox is SandboxKind.DOCKER:
+        _check_sandbox_network(sandbox_network, allow_bridge_network)
     if model_proxy_url is None and sandbox is SandboxKind.DOCKER:
         raise typer.BadParameter(
             "set --model-proxy-url to an address sandboxes can reach, such as the sandbox "
@@ -201,6 +207,22 @@ def _listen_address(value: str) -> tuple[str, int]:
             f"expected HOST:PORT, got {value}", param_hint="--model-proxy-listen"
         )
     return host.strip("[]"), int(port)
+
+
+def _check_sandbox_network(network: str, allow_bridge: bool) -> None:
+    hint = "see 'Sandbox network' in the README for hardened setups"
+    if network == "host":
+        raise typer.BadParameter(f"sandboxes must not share the host network; {hint}")
+    if network == "bridge" and not allow_bridge:
+        raise typer.BadParameter(
+            "the default 'bridge' network lets sandboxes reach the host's LAN and services; "
+            f"use a dedicated --sandbox-network ({hint}) or pass --allow-bridge-network",
+            param_hint="--sandbox-network",
+        )
+    if not docker_network_exists(network):
+        raise typer.BadParameter(
+            f"docker network {network!r} does not exist", param_hint="--sandbox-network"
+        )
 
 
 def _sandboxes(
