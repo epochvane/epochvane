@@ -7,7 +7,7 @@
 
 ## Layout
 `engine/epochvane/` — one package per concern, ports (Protocols) beside their adapters:
-`resources` (KRM models) → `config` → `resolution` → `policies` / `sandboxes` / `runtimes` / `scm` / `agents` → `orchestration` (Temporal) → `cli`.
+`resources` (KRM models) → `config` → `resolution` → `policies` / `sandboxes` / `runtimes` / `scm` / `agents` → `models` (model gateway) → `orchestration` (Temporal) → `cli`.
 Lower layers never import higher ones.
 
 ## Conventions
@@ -22,3 +22,4 @@ Lower layers never import higher ones.
 - Runs execute against the immutable `RunSnapshot`; tool policy is evaluated live and defaults to deny.
 - Git operations (clone, commit, push, PR) are trusted and run on the worker, never inside a sandbox.
 - Agent runtimes only ever touch the run workspace through a `SandboxProvider`.
+- Model credentials stay on the worker. Sandboxes see only the model gateway URL and a per-run token.

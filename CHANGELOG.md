@@ -39,3 +39,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - `epochvane worker --sandbox-network`, `--sandbox-cpus` and `--sandbox-memory`
   (`EPOCHVANE_SANDBOX_NETWORK`, `EPOCHVANE_SANDBOX_CPUS`, `EPOCHVANE_SANDBOX_MEMORY`) choose the Docker
   network and resource limits for sandboxes instead of always using `bridge`.
+- Model credentials no longer enter sandboxes. The worker runs a credential-injecting model proxy
+  (`--model-proxy-listen`, `--model-proxy-url`; `EPOCHVANE_MODEL_PROXY_LISTEN`,
+  `EPOCHVANE_MODEL_PROXY_URL`) behind the new `models.ModelGateway` port. Each agent step gets a
+  per-run token, revoked when its sandbox is released; the OpenCode config carries only the proxy URL
+  and that token. The proxy allows only the endpoint's host and path, replaces inbound auth headers,
+  refuses redirects, streams SSE and scrubs credentials from upstream errors. Docker workers require
+  `--model-proxy-url`. `httpx` is now a runtime dependency.

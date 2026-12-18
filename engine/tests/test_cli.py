@@ -39,7 +39,10 @@ ENV = (
     "EPOCHVANE_SANDBOX_NETWORK",
     "EPOCHVANE_SANDBOX_CPUS",
     "EPOCHVANE_SANDBOX_MEMORY",
+    "EPOCHVANE_MODEL_PROXY_LISTEN",
+    "EPOCHVANE_MODEL_PROXY_URL",
 )
+DOCKER = ["--sandbox", "docker", "--model-proxy-url", "http://10.0.0.1:8788"]
 
 
 class Recorder:
@@ -76,6 +79,10 @@ def offline(monkeypatch):
         async def run(self):
             return None
 
+    async def serve_proxy(proxy, host, port):
+        recorder.calls["proxy"] = ((proxy, host, port), {})
+
+    monkeypatch.setattr(main.ModelProxy, "serve", serve_proxy)
     monkeypatch.setattr(main, "connect", connect)
     monkeypatch.setattr(main, "build_worker", recorder.record("build_worker", Worker()))
     monkeypatch.setattr(main, "DockerSandboxProvider", recorder.record("docker"))
@@ -83,7 +90,7 @@ def offline(monkeypatch):
 
 
 def test_worker_sandbox_defaults_are_unchanged(offline, tmp_path):
-    result = runner.invoke(app, ["worker", "--sandbox", "docker", "--workspaces", str(tmp_path)])
+    result = runner.invoke(app, ["worker", *DOCKER, "--workspaces", str(tmp_path)])
     assert result.exit_code == 0, result.output
     _, network, limits = offline.calls["docker"][0]
     assert (network, limits) == ("bridge", DockerLimits())
@@ -95,7 +102,7 @@ def test_worker_sandbox_network_and_limits_from_env(offline, tmp_path):
         "EPOCHVANE_SANDBOX_CPUS": "1.5",
         "EPOCHVANE_SANDBOX_MEMORY": "2g",
     }
-    args = ["worker", "--sandbox", "docker", "--workspaces", str(tmp_path)]
+    args = ["worker", *DOCKER, "--workspaces", str(tmp_path)]
     result = runner.invoke(app, args, env=env)
     assert result.exit_code == 0, result.output
     _, network, limits = offline.calls["docker"][0]
@@ -104,7 +111,7 @@ def test_worker_sandbox_network_and_limits_from_env(offline, tmp_path):
 
 
 def test_worker_sandbox_options_override_env(offline, tmp_path):
-    args = ["worker", "--sandbox", "docker", "--workspaces", str(tmp_path)]
+    args = ["worker", *DOCKER, "--workspaces", str(tmp_path)]
     args += ["--sandbox-network", "none", "--sandbox-cpus", "1", "--sandbox-memory", "512m"]
     result = runner.invoke(app, args, env={"EPOCHVANE_SANDBOX_NETWORK": "bridge"})
     assert result.exit_code == 0, result.output
@@ -131,3 +138,28 @@ def test_namespace_option_is_offered_by_every_connecting_command():
         result = runner.invoke(app, [command, "--help"], env={"COLUMNS": "200"})
         assert "--namespace" in result.output
         assert "TEMPORAL_NAMESPACE" in result.output
+
+
+def test_docker_worker_requires_a_reachable_model_proxy_url(offline, tmp_path):
+    result = runner.invoke(app, ["worker", "--sandbox", "docker", "--workspaces", str(tmp_path)])
+    assert result.exit_code != 0
+    assert "--model-proxy-url" in result.output
+    assert "docker" not in offline.calls
+
+
+def test_worker_serves_the_model_proxy_on_the_listen_address(offline, tmp_path):
+    env = {
+        "EPOCHVANE_MODEL_PROXY_LISTEN": "10.0.0.1:9000",
+        "EPOCHVANE_MODEL_PROXY_URL": "http://10.0.0.1:9000",
+    }
+    result = runner.invoke(app, ["worker", "--workspaces", str(tmp_path)], env=env)
+    assert result.exit_code == 0, result.output
+    _, host, port = offline.calls["proxy"][0]
+    assert (host, port) == ("10.0.0.1", 9000)
+
+
+def test_worker_rejects_a_malformed_listen_address(offline, tmp_path):
+    args = ["worker", "--workspaces", str(tmp_path), "--model-proxy-listen", "nowhere"]
+    result = runner.invoke(app, args)
+    assert result.exit_code != 0
+    assert "HOST:PORT" in result.output

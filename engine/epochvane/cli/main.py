@@ -11,6 +11,7 @@ import uvicorn
 from epochvane.api import create_app
 from epochvane.config import EnvSecretResolver, YamlConfigurationProvider
 from epochvane.events import JsonlEventStore
+from epochvane.models import ModelProxy
 from epochvane.orchestration import (
     AgentRunWorkflow,
     Decision,
@@ -115,20 +116,35 @@ def worker(
     sandbox_memory: Annotated[
         str, typer.Option(envvar="EPOCHVANE_SANDBOX_MEMORY")
     ] = DockerLimits.memory,
+    model_proxy_listen: Annotated[
+        str, typer.Option(envvar="EPOCHVANE_MODEL_PROXY_LISTEN")
+    ] = "127.0.0.1:8788",
+    model_proxy_url: Annotated[str | None, typer.Option(envvar="EPOCHVANE_MODEL_PROXY_URL")] = None,
     address: AddressOption = "localhost:7233",
     namespace: NamespaceOption = "default",
 ) -> None:
+    proxy_host, proxy_port = _listen_address(model_proxy_listen)
+    if model_proxy_url is None and sandbox is SandboxKind.DOCKER:
+        raise typer.BadParameter(
+            "set --model-proxy-url to an address sandboxes can reach, such as the sandbox "
+            "network's gateway, and bind --model-proxy-listen to it",
+            param_hint="--model-proxy-url",
+        )
+    proxy = ModelProxy(EnvSecretResolver(), model_proxy_url or f"http://{model_proxy_listen}")
     limits = DockerLimits(cpus=sandbox_cpus, memory=sandbox_memory)
     activities = RunActivities(
         runtimes={"scripted": ScriptedRuntime(), "opencode": OpenCodeRuntime()},
         sandboxes=_sandboxes(sandbox, image, sandbox_network, limits),
-        secrets=EnvSecretResolver(),
         workspaces=workspaces.resolve(),
         events=JsonlEventStore(events.resolve()),
+        gateway=proxy,
     )
 
     async def serve() -> None:
-        await build_worker(await connect(address, namespace), activities).run()
+        engine = build_worker(await connect(address, namespace), activities)
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(proxy.serve(proxy_host, proxy_port))
+            tasks.create_task(engine.run())
 
     asyncio.run(serve())
 
@@ -175,6 +191,15 @@ def logs(
             show(event)
 
     asyncio.run(tail())
+
+
+def _listen_address(value: str) -> tuple[str, int]:
+    host, _, port = value.rpartition(":")
+    if not host or not port.isdigit():
+        raise typer.BadParameter(
+            f"expected HOST:PORT, got {value}", param_hint="--model-proxy-listen"
+        )
+    return host.strip("[]"), int(port)
 
 
 def _sandboxes(

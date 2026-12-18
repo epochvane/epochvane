@@ -50,9 +50,9 @@ class OpenCodeRuntime:
 
 def opencode_config(request: AgentRequest) -> dict:
     provider, model = request.provider, request.model
-    options = {"baseURL": provider.endpoint}
-    if request.api_key:
-        options["apiKey"] = request.api_key
+    options = {"baseURL": request.endpoint}
+    if request.token:
+        options["apiKey"] = request.token
     model_options: dict = {"tools": model.capabilities.tool_calling}
     if model.context_window:
         model_options["limit"] = {"context": model.context_window, "output": 8192}

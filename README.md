@@ -17,7 +17,7 @@ It runs standalone with plain YAML files, or on Kubernetes with the same resourc
 | --- | --- |
 | **Durable** | Runs are Temporal workflows. Workers can restart and approvals can wait for days without losing progress. |
 | **Governed** | Every run executes against a frozen snapshot of its configuration. Tool access is default-deny. Humans approve the plan and the publish. |
-| **Isolated** | Agents only run inside sandboxes. Git credentials, pushes and PR creation stay with the trusted worker. |
+| **Isolated** | Agents only run inside sandboxes. Git and model credentials, pushes and PR creation stay with the trusted worker. |
 | **Verified** | A change is done only when your project's tests pass **and** a reviewer agent approves, within a bounded number of repair rounds. |
 | **Swappable** | Interfaces, configuration, agent runtimes, models, sandboxes and Git hosts sit behind small ports. |
 
@@ -135,6 +135,7 @@ Dashed nodes are planned. Each port is a small Python protocol:
 | Agent runtime | `runtimes.RuntimeAdapter` | OpenCode, scripted | Claude Code, Codex |
 | Model | `ModelProvider` resource | OpenAI-compatible endpoints | Native Anthropic and OpenAI |
 | Sandbox | `sandboxes.SandboxProvider` | Local, Docker | Kubernetes Agent Sandbox |
+| Model gateway | `models.ModelGateway` | Worker proxy, static API keys | Other credential types |
 | Events | `events.EventSink` | JSONL + SSE | Postgres or NATS |
 | Git delivery | `scm` | Git, GitHub (`gh`), GitLab (`glab`) | |
 | Interface | HTTP API + events | Paseo, CLI | Web UI |
@@ -166,14 +167,20 @@ make check
 ### Run it for real
 
 Seed a local demo repository (`/tmp/epochvane-demo.git`), then run OpenCode agents in Docker against any
-OpenAI-compatible endpoint.
+OpenAI-compatible endpoint. Sandboxes join an internal Docker network whose only reachable target is
+the worker's model proxy (see [Sandbox security](#sandbox-security)).
 
 ```sh
 examples/seed-demo-repo.sh
 make image
 temporal server start-dev --headless &
 
-export EPOCHVANE_MODEL_ENDPOINT=http://<your-gateway>/v1
+docker network create --internal --subnet 172.30.0.0/24 epochvane-sandbox
+export EPOCHVANE_SANDBOX_NETWORK=epochvane-sandbox
+export EPOCHVANE_MODEL_PROXY_LISTEN=172.30.0.1:8788  # the network's gateway address
+export EPOCHVANE_MODEL_PROXY_URL=http://172.30.0.1:8788
+
+export EPOCHVANE_MODEL_ENDPOINT=http://<your-endpoint>/v1   # reached by the worker, not the sandbox
 export EPOCHVANE_MODEL=<model-name>
 export MODEL_CREDENTIALS_API_KEY=...          # secretRef model-credentials/api-key
 .venv/bin/epochvane worker --sandbox docker &
@@ -243,6 +250,8 @@ Commands that talk to Temporal (`run`, `status`, `decide`, `worker`, `serve`) ta
 | `--events` | `EPOCHVANE_EVENTS` | `.epochvane/events` | Run event store |
 | `--address` | `TEMPORAL_ADDRESS` | `localhost:7233` | Temporal frontend |
 | `--namespace` | `TEMPORAL_NAMESPACE` | `default` | Temporal namespace |
+| `--model-proxy-listen` | `EPOCHVANE_MODEL_PROXY_LISTEN` | `127.0.0.1:8788` | Where the model proxy listens |
+| `--model-proxy-url` | `EPOCHVANE_MODEL_PROXY_URL` | `http://` + listen address | Proxy URL handed to sandboxes; required with `--sandbox docker` |
 
 ## Sandbox security
 
@@ -254,9 +263,70 @@ fsmonitor disabled and submodules ignored, so nothing an agent writes into the w
 file or directory, a nested repository) is ever executed on the host. Workspaces created by older
 versions, with a `.git` directory inside the worktree, are refused; delete them and start the run again.
 
+### Model credentials
+
+Model credentials never enter a sandbox. The worker runs a small reverse proxy for model traffic. For
+every agent step it mints an opaque per-run token, valid only while that step's sandbox exists and
+revoked when it is released, including on failure. The agent harness is configured with just the
+proxy URL and that token. The proxy:
+
+- accepts only live tokens, and only paths under the provider endpoint's path (typically `/v1/`),
+  always forwarding to the configured endpoint's host;
+- drops the inbound `Authorization`, `x-api-key`, cookies and hop-by-hop headers, then sets
+  `Authorization: Bearer <key>` from the `secretRef`;
+- never follows redirects (a 3xx becomes 502), streams responses (including SSE) through, scrubs
+  upstream error bodies of the key and other credential-shaped strings, and logs no headers or bodies.
+
+Tokens and keys are resolved inside activities and never appear in workflow inputs, results, history
+or run events. Static API keys for OpenAI-compatible endpoints are supported today; other credential
+types are planned.
+
+The proxy listens on `--model-proxy-listen` (default `127.0.0.1:8788`, unreachable from containers).
+With Docker sandboxes, bind it to the sandbox network's gateway address and set `--model-proxy-url`
+to match; the worker refuses to start with Docker sandboxes and no proxy URL. Find the gateway with
+`docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' <network>`. If the host runs a
+firewall on `INPUT`, allow the proxy port from the sandbox subnet. On Docker Desktop, where the
+host cannot bind the network's gateway, this setup does not apply as is.
+
+### Sandbox network
+
 Docker sandboxes join the `bridge` network by default, which can reach everything the host can,
 including its LAN. On a shared host, point `--sandbox-network` at a dedicated network and size
-`--sandbox-cpus` and `--sandbox-memory` for the host.
+`--sandbox-cpus` and `--sandbox-memory` for the host. Two setups work well; both are host setup the
+operator applies, and Epochvane does not enforce or verify them.
+
+**(a) Internal network plus the proxy.** For runs that need no downloads. The network has no route
+out; the only thing sandboxes can reach is the proxy on the gateway address.
+
+```sh
+docker network create --internal --subnet 172.30.0.0/24 epochvane-sandbox
+epochvane worker --sandbox docker --sandbox-network epochvane-sandbox \
+  --model-proxy-listen 172.30.0.1:8788 --model-proxy-url http://172.30.0.1:8788
+```
+
+**(b) Internet-only egress plus the proxy.** For validation that installs dependencies (`npm ci`, Go
+modules). Use an ordinary bridge network and add host firewall rules that drop private, link-local
+and CGNAT destinations, and every host address except the proxy port. Docker's `DOCKER-USER` chain
+covers forwarded traffic; traffic to the host itself goes through `INPUT`. For example, with
+`iptables` (`-I` inserts at the top, so the accepts are added last):
+
+```sh
+SUBNET=172.31.0.0/24 GATEWAY=172.31.0.1 RESOLVER=<dns-resolver-ip>
+docker network create --subnet "$SUBNET" epochvane-egress
+
+for range in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10; do
+  iptables -I DOCKER-USER -s "$SUBNET" -d "$range" -j DROP
+done
+iptables -I DOCKER-USER -s "$SUBNET" -d "$RESOLVER" -p udp --dport 53 -j ACCEPT   # if needed
+iptables -I DOCKER-USER -s "$SUBNET" -d "$RESOLVER" -p tcp --dport 53 -j ACCEPT
+
+iptables -I INPUT -s "$SUBNET" -j DROP
+iptables -I INPUT -s "$SUBNET" -d "$GATEWAY" -p tcp --dport 8788 -j ACCEPT
+```
+
+Mirror the rules with `ip6tables` or disable IPv6 on the network, persist them with your
+distribution's firewall tooling, and check them from a sandbox (for example, that a LAN address and
+the host's own addresses are unreachable while the proxy and the internet are).
 
 ## Development
 
