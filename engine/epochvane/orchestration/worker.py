@@ -1,3 +1,5 @@
+from typing import Any
+
 from temporalio.client import Client
 from temporalio.worker import Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
@@ -11,7 +13,9 @@ _RUNNER = SandboxedWorkflowRunner(
 )
 
 
-def build_worker(client: Client, activities: RunActivities, task_queue: str = TASK_QUEUE) -> Worker:
+def build_worker(
+    client: Client, activities: RunActivities, task_queue: str = TASK_QUEUE, **options: Any
+) -> Worker:
     return Worker(
         client,
         task_queue=task_queue,
@@ -26,4 +30,5 @@ def build_worker(client: Client, activities: RunActivities, task_queue: str = TA
             activities.review,
             activities.publish,
         ],
+        **options,
     )

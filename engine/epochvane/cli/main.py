@@ -16,7 +16,9 @@ from epochvane.models import ModelProxy
 from epochvane.orchestration import (
     AgentRunWorkflow,
     Decision,
+    Guidance,
     RunActivities,
+    StopRequest,
     build_worker,
     connect,
     start_run,
@@ -103,6 +105,36 @@ def decide(
         await client.get_workflow_handle(workflow_id).signal(
             AgentRunWorkflow.decide, Decision(id=decision_id, approved=approve, comment=comment)
         )
+
+    asyncio.run(signal())
+
+
+@app.command()
+def guide(
+    workflow_id: str,
+    text: str,
+    interrupt: Annotated[bool, typer.Option(help="Restart the running step now")] = False,
+    address: AddressOption = "localhost:7233",
+    namespace: NamespaceOption = "default",
+) -> None:
+    async def signal() -> None:
+        client = await connect(address, namespace)
+        await client.get_workflow_handle(workflow_id).signal(
+            AgentRunWorkflow.guide, Guidance(text=text, interrupt=interrupt)
+        )
+
+    asyncio.run(signal())
+
+
+@app.command()
+def stop(
+    workflow_id: str,
+    address: AddressOption = "localhost:7233",
+    namespace: NamespaceOption = "default",
+) -> None:
+    async def signal() -> None:
+        client = await connect(address, namespace)
+        await client.get_workflow_handle(workflow_id).signal(AgentRunWorkflow.stop, StopRequest())
 
     asyncio.run(signal())
 

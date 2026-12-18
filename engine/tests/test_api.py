@@ -57,8 +57,37 @@ async def pending_decision(api, path: str) -> str:
     raise AssertionError("no pending decision")
 
 
-async def test_lists_projects(api):
-    assert (await api.get("/projects")).json() == ["platform-ops"]
+async def test_lists_projects_with_repositories(api):
+    projects = (await api.get("/projects")).json()
+    assert [p["name"] for p in projects] == ["platform-ops"]
+    assert projects[0]["repository"].endswith("origin.git")
+
+
+async def wait_for_phase(api, path: str, phase: str) -> dict:
+    for _ in range(100):
+        status = (await api.get(path)).json()
+        if status["phase"] == phase:
+            return status
+        await asyncio.sleep(0.1)
+    raise AssertionError(f"never reached {phase}")
+
+
+async def test_message_revises_plan_and_events_replay(api):
+    run = (await api.post("/runs", json={"project": "platform-ops", "objective": "Do it"})).json()
+    path = f"/runs/{run['namespace']}/{run['uid']}"
+    assert await pending_decision(api, path) == "plan-1"
+
+    body = {"text": "Also add a summary", "clientMessageId": "m-1"}
+    assert (await api.post(f"{path}/messages", json=body)).status_code == 202
+    assert await pending_decision(api, path) == "plan-2"
+    assert (await api.post(f"{path}/stop")).status_code == 202
+    await wait_for_phase(api, path, "Stopped")
+
+    replay = (await api.get(f"{path}/events", params={"follow": False})).text
+    assert "event: request\n" in replay
+    assert '"clientMessageId":"m-1"' in replay
+    assert "event: decision.answered\n" in replay
+    assert (await api.post(f"{path}/messages", json={"text": "late"})).status_code == 409
 
 
 async def test_create_decide_and_list_run(api):

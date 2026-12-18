@@ -1,5 +1,5 @@
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
@@ -14,7 +14,14 @@ from temporalio.service import RPCError
 
 from epochvane.config import ConfigurationProvider
 from epochvane.events import JsonlEventStore, RunEvent
-from epochvane.orchestration import AgentRunWorkflow, Decision, RunStatus, start_run
+from epochvane.orchestration import (
+    AgentRunWorkflow,
+    Decision,
+    Guidance,
+    RunStatus,
+    StopRequest,
+    start_run,
+)
 from epochvane.resolution import ResolutionError, RunResolver
 from epochvane.resources import AgentProject, AgentRun
 from epochvane.resources.base import Model
@@ -42,6 +49,17 @@ class DecisionRequest(Model):
     comment: str = ""
 
 
+class MessageRequest(Model):
+    text: str = Field(min_length=1)
+    interrupt: bool = False
+    client_message_id: str | None = None
+
+
+class ProjectSummary(Model):
+    name: str
+    repository: str
+
+
 def create_app(
     client: Client,
     config: ConfigurationProvider,
@@ -51,8 +69,11 @@ def create_app(
     app = FastAPI(title="Epochvane")
 
     @app.get("/projects")
-    async def projects() -> list[str]:
-        return sorted(p.metadata.name for p in config.load().all(AgentProject))
+    async def projects() -> list[ProjectSummary]:
+        found = sorted(config.load().all(AgentProject), key=lambda p: p.metadata.name)
+        return [
+            ProjectSummary(name=p.metadata.name, repository=p.spec.repository.url) for p in found
+        ]
 
     @app.post("/runs", status_code=201)
     async def create(request: RunRequest) -> RunSummary:
@@ -101,9 +122,25 @@ def create_app(
         decision = Decision(id=decision_id, approved=body.approved, comment=body.comment)
         await handle.signal(AgentRunWorkflow.decide, decision)
 
+    @app.post("/runs/{namespace}/{uid}/messages", status_code=202)
+    async def message(namespace: str, uid: str, body: MessageRequest) -> None:
+        handle = client.get_workflow_handle(_workflow_id(namespace, uid))
+        guidance = Guidance(
+            text=body.text, interrupt=body.interrupt, client_message_id=body.client_message_id
+        )
+        await _signal(handle.signal(AgentRunWorkflow.guide, guidance))
+
+    @app.post("/runs/{namespace}/{uid}/stop", status_code=202)
+    async def stop(namespace: str, uid: str) -> None:
+        handle = client.get_workflow_handle(_workflow_id(namespace, uid))
+        await _signal(handle.signal(AgentRunWorkflow.stop, StopRequest()))
+
     @app.get("/runs/{namespace}/{uid}/events")
-    async def stream(namespace: str, uid: str, after: int = 0) -> StreamingResponse:
-        return StreamingResponse(_sse(events.follow(uid, after)), media_type="text/event-stream")
+    async def stream(
+        namespace: str, uid: str, after: int = 0, follow: bool = True
+    ) -> StreamingResponse:
+        source = events.follow(uid, after) if follow else _iterate(events.read(uid, after))
+        return StreamingResponse(_sse(source), media_type="text/event-stream")
 
     async def _status(workflow_id: str) -> RunStatus | None:
         try:
@@ -124,6 +161,18 @@ def create_app(
         )
 
     return app
+
+
+async def _signal(sent: Awaitable[None]) -> None:
+    try:
+        await sent
+    except RPCError as error:
+        raise HTTPException(409, "run is not active") from error
+
+
+async def _iterate(items: list[RunEvent]) -> AsyncIterator[RunEvent]:
+    for item in items:
+        yield item
 
 
 async def _sse(source: AsyncIterator[RunEvent]) -> AsyncIterator[str]:

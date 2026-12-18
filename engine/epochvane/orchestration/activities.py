@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -42,7 +43,9 @@ class RunActivities:
         events: EventSink,
         git: Git | None = None,
         gateway: ModelGateway | None = None,
+        heartbeat_every: timedelta = timedelta(seconds=10),
     ) -> None:
+        self._heartbeat_every = heartbeat_every
         self._events = events
         self._runtimes = runtimes
         self._sandboxes = sandboxes
@@ -69,13 +72,14 @@ class RunActivities:
 
     @activity.defn(name="plan")
     async def plan(self, step: StepInput) -> Plan:
-        reply = await self._agent(step, PLANNER, "plan", planner_prompt(step.snapshot))
+        prompt = planner_prompt(step.snapshot, step.guidance)
+        reply = await self._agent(step, PLANNER, "plan", prompt)
         return _parsed(parse_plan, reply)
 
     @activity.defn(name="implement")
     async def implement(self, task_input: TaskInput) -> TaskResult:
         task = task_input.task
-        prompt = implementer_prompt(task_input.snapshot, task)
+        prompt = implementer_prompt(task_input.snapshot, task, task_input.guidance)
         reply = await self._agent(task_input, IMPLEMENTER, task.id, prompt)
         return TaskResult(task_id=task.id, summary=reply[-1000:])
 
@@ -83,7 +87,10 @@ class RunActivities:
     async def validate(self, step: StepInput) -> Validation:
         commands = step.snapshot.project.validation.commands
         reports, passed = [], True
-        async with self._sandbox(step, IMPLEMENTER, "validate") as (_, shell):
+        async with (
+            _Pulse(self._heartbeat_every),
+            self._sandbox(step, IMPLEMENTER, "validate") as (_, shell),
+        ):
             for command in commands:
                 result = await shell(["sh", "-c", command], None, COMMAND_TIMEOUT)
                 passed &= result.ok
@@ -97,7 +104,9 @@ class RunActivities:
     @activity.defn(name="review")
     async def review(self, review_input: ReviewInput) -> Review:
         diff = await self._git.diff(review_input.workspace)
-        prompt = reviewer_prompt(review_input.snapshot, diff, review_input.validation)
+        prompt = reviewer_prompt(
+            review_input.snapshot, diff, review_input.validation, review_input.guidance
+        )
         reply = await self._agent(review_input, REVIEWER, "review", prompt)
         review = _parsed(parse_review, reply)
         verdict = "approved" if review.approved else "changes requested"
@@ -131,6 +140,7 @@ class RunActivities:
             message = f"unknown runtime adapter {role.runtime.adapter}"
             raise ApplicationError(message, non_retryable=True)
         async with (
+            _Pulse(self._heartbeat_every) as pulse,
             self._model_access(step, role) as (endpoint, token),
             self._sandbox(step, role_name, step_name) as (sandbox, shell),
         ):
@@ -144,7 +154,7 @@ class RunActivities:
                 endpoint=endpoint,
                 token=token,
                 timeout=AGENT_TIMEOUT,
-                on_activity=partial(self._relay, step, role_name, step_name, mask),
+                on_activity=partial(self._relay, step, role_name, step_name, mask, pulse),
             )
             return mask.text((await runtime.run(request, sandbox, shell)).text)
 
@@ -167,10 +177,17 @@ class RunActivities:
             yield access.base_url, access.token
 
     async def _relay(
-        self, step: StepInput, role: str, step_name: str, mask: Redactor, item: AgentActivity
+        self,
+        step: StepInput,
+        role: str,
+        step_name: str,
+        mask: Redactor,
+        pulse: "_Pulse",
+        item: AgentActivity,
     ) -> None:
-        if item.message.strip():
-            await self._emit(step, f"agent.{item.kind}", mask.text(item.message), role, step_name)
+        if message := mask.text(item.message).strip():
+            pulse.detail = f"{role}/{step_name}: {message}"[:200]
+            await self._emit(step, f"agent.{item.kind}", message, role, step_name)
 
     async def _emit(
         self,
@@ -208,6 +225,27 @@ class RunActivities:
             yield sandbox, partial(self._sandboxes.exec, sandbox)
         finally:
             await self._sandboxes.release(sandbox)
+
+
+class _Pulse:
+    def __init__(self, every: timedelta) -> None:
+        self._every = every.total_seconds()
+        self._task: asyncio.Task[None] | None = None
+        self.detail = ""
+
+    async def __aenter__(self) -> "_Pulse":
+        if activity.in_activity():
+            self._task = asyncio.create_task(self._beat())
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        if self._task:
+            self._task.cancel()
+
+    async def _beat(self) -> None:
+        while True:
+            activity.heartbeat(self.detail)
+            await asyncio.sleep(self._every)
 
 
 def _parsed[T](parse: Callable[[str], T], reply: str) -> T:

@@ -70,8 +70,8 @@ def offline(monkeypatch):
         return Client()
 
     class Handle:
-        async def signal(self, *_):
-            return None
+        async def signal(self, *args):
+            recorder.calls["signal"] = (args, {})
 
     class Client:
         def get_workflow_handle(self, workflow_id):
@@ -164,7 +164,7 @@ def test_commands_connect_to_the_configured_namespace(offline, tmp_path):
 
 
 def test_namespace_option_is_offered_by_every_connecting_command():
-    for command in ("run", "status", "decide", "worker", "serve"):
+    for command in ("run", "status", "decide", "guide", "stop", "worker", "serve"):
         result = runner.invoke(app, [command, "--help"], env={"COLUMNS": "200"})
         assert "--namespace" in result.output
         assert "TEMPORAL_NAMESPACE" in result.output
@@ -194,3 +194,15 @@ def test_worker_rejects_a_malformed_listen_address(offline, tmp_path):
     result = runner.invoke(app, args)
     assert result.exit_code != 0
     assert "HOST:PORT" in result.output
+
+
+def test_guide_and_stop_signal_the_run(offline):
+    result = runner.invoke(app, ["guide", "wf", "Keep it short", "--interrupt"])
+    assert result.exit_code == 0, result.output
+    (signal, guidance), _ = offline.calls["signal"]
+    assert signal is main.AgentRunWorkflow.guide
+    assert (guidance.text, guidance.interrupt) == ("Keep it short", True)
+
+    assert runner.invoke(app, ["stop", "wf"]).exit_code == 0
+    (signal, _), _ = offline.calls["signal"]
+    assert signal is main.AgentRunWorkflow.stop
