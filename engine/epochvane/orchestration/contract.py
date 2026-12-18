@@ -44,6 +44,7 @@ class Publication(Model):
     commit: str | None
     pushed: bool
     url: str | None = None
+    error: str | None = None
 
 
 class RunStatus(Model):

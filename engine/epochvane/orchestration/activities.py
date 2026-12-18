@@ -24,7 +24,7 @@ from epochvane.models import GatewayError, ModelGateway
 from epochvane.resolution import PLANNER, ResolvedRole, RunSnapshot
 from epochvane.runtimes import AgentActivity, AgentRequest, RuntimeAdapter, Shell
 from epochvane.sandboxes import Sandbox, SandboxProvider, SandboxRequest
-from epochvane.scm import Git, LegacyWorkspaceError, Workspace, open_pull_request
+from epochvane.scm import Git, GitError, LegacyWorkspaceError, Workspace, open_pull_request
 
 from .contract import Publication, ReviewInput, StepInput, TaskInput
 
@@ -117,18 +117,28 @@ class RunActivities:
     async def publish(self, step: StepInput) -> Publication:
         snapshot, workspace = step.snapshot, step.workspace
         title = f"epochvane: {snapshot.run_name}"
-        commit = await self._git.commit(workspace, f"{title}\n\n{snapshot.run.objective.strip()}")
+        message = f"{title}\n\n{snapshot.run.objective.strip()}"
+        commit = await self._git.commit(workspace, message) or await self._git.unpublished(
+            workspace
+        )
         mode = snapshot.run.publication.mode
         if commit is None or mode == "None":
             return Publication(branch=workspace.branch, commit=commit, pushed=False)
         await self._git.push(workspace)
-        url = await open_pull_request(
-            snapshot.project.repository,
-            workspace,
-            title,
-            snapshot.run.objective,
-            draft=mode == "DraftMergeRequest",
-        )
+        try:
+            url = await open_pull_request(
+                snapshot.project.repository,
+                workspace,
+                title,
+                snapshot.run.objective,
+                draft=mode == "DraftMergeRequest",
+            )
+        except GitError as error:
+            reason = f"pushed {workspace.branch}, but the change request was not opened: {error}"
+            await self._emit(step, "publication", reason)
+            return Publication(
+                branch=workspace.branch, commit=commit, pushed=True, error=str(error)
+            )
         return Publication(branch=workspace.branch, commit=commit, pushed=True, url=url)
 
     async def _agent(self, step: StepInput, role_name: str, step_name: str, prompt: str) -> str:

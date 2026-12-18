@@ -125,3 +125,17 @@ async def test_sse_frames_events():
 
     frames = [frame async for frame in _sse(source())]
     assert frames[0].startswith("id: 3\nevent: phase\ndata: {")
+
+
+async def test_event_stream_sends_keepalives_while_idle():
+    release = asyncio.Event()
+
+    async def source():
+        await release.wait()
+        yield RunEvent(run="r", seq=1, at=datetime.now(UTC), kind="phase", message="Done")
+
+    stream = _sse(source(), keepalive=0.01)
+    assert await anext(stream) == ": ping\n\n"
+    release.set()
+    chunks = [chunk async for chunk in stream]
+    assert chunks[-1].startswith("id: 1\nevent: phase\n")

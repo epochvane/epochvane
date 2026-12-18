@@ -6,6 +6,7 @@ import pytest
 
 from epochvane.resources.project import Repository
 from epochvane.scm import Git, GitError, LegacyWorkspaceError, Workspace, pull_request_command
+from epochvane.scm.pull_requests import repository_location
 
 
 async def test_clone_diff_commit_push(tmp_path, origin):
@@ -19,6 +20,7 @@ async def test_clone_diff_commit_push(tmp_path, origin):
     commit = await git.commit(workspace, "Add file")
     assert commit
     assert await git.commit(workspace, "Nothing") is None
+    assert await git.unpublished(workspace) == commit
 
     await git.push(workspace)
     branches = subprocess.run(
@@ -30,13 +32,43 @@ async def test_clone_diff_commit_push(tmp_path, origin):
 def test_pull_request_commands():
     workspace = Workspace(path="/w", branch="epochvane/x", base="abc")
 
-    def command(provider: str) -> list[str] | None:
-        repository = Repository(provider=provider, url="u", default_branch="main")
+    def command(provider: str, url: str) -> list[str] | None:
+        repository = Repository(provider=provider, url=url, default_branch="main")
         return pull_request_command(repository, workspace, "t", "b", draft=True)
 
-    assert command("GitHub")[:4] == ["gh", "pr", "create", "--draft"]
-    assert command("GitLab")[:4] == ["glab", "mr", "create", "--draft"]
-    assert command("Git") is None
+    github = command("GitHub", "git@github.com:acme/app.git")
+    gitlab = command("GitLab", "https://gitlab.example.com/group/sub/app.git")
+    assert github[:6] == ["gh", "pr", "create", "--draft", "--repo", "github.com/acme/app"]
+    assert gitlab[:6] == [
+        "glab",
+        "mr",
+        "create",
+        "--draft",
+        "--repo",
+        "https://gitlab.example.com/group/sub/app",
+    ]
+    assert command("Git", "git@example.com:a/b.git") is None
+
+
+@pytest.mark.parametrize(
+    ("url", "location"),
+    [
+        ("git@gitlab.com:group/app.git", ("gitlab.com", "group/app")),
+        (
+            "ssh://git@gitlab.example.com:2222/group/sub/app.git",
+            ("gitlab.example.com", "group/sub/app"),
+        ),
+        ("https://token@github.com/acme/app", ("github.com", "acme/app")),
+        ("https://github.com/acme/app.git/", ("github.com", "acme/app")),
+    ],
+)
+def test_repository_location(url, location):
+    assert repository_location(url) == location
+
+
+def test_repository_location_rejects_paths():
+    with pytest.raises(GitError):
+        repository_location("/srv/repos/app.git")
 
 
 def _plant(script: Path, marker: Path) -> str:
