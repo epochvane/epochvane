@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- Steering: runs accept guidance messages (`POST /runs/.../messages`, `epochvane guide`) that every
+  later step follows. An interrupting message restarts the running step with it; a message while a
+  plan or publish decision is pending revises the plan or applies the feedback before publishing.
+- `epochvane stop` and `POST /runs/.../stop` end a run in the new `Stopped` phase.
+- Agent and validation steps heartbeat, carrying the latest agent action, so they can be cancelled
+  and a lost worker is detected within a minute.
+- Run events start with the original request and include guidance; `?follow=false` reads events
+  without following.
+
+### Changed
+- Epochvane Bridge is now a Paseo agent provider: each run is a native chat with permission prompts
+  for decisions, steering, stop and resume. The separate runs screens and the decision poller are
+  removed.
+- `GET /projects` returns each project's name and repository.
+
 ## [0.1.0] - 2026-12-18
 
 ### Added

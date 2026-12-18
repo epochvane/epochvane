@@ -1,5 +1,14 @@
 import { type RunEvent, type RunRef, runEvent } from "../shared/epochvane";
 
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
 export class EpochvaneApi {
   constructor(private readonly baseUrl: () => Promise<string>) {}
 
@@ -7,13 +16,19 @@ export class EpochvaneApi {
     return this.request<T>("GET", path);
   }
 
-  post<T>(path: string, body: unknown): Promise<T> {
+  post<T>(path: string, body: unknown = {}): Promise<T> {
     return this.request<T>("POST", path, body);
   }
 
-  async follow(run: RunRef, onEvent: (event: RunEvent) => Promise<void>, signal: AbortSignal) {
-    const response = await fetch(await this.url(`${runPath(run)}/events`), { signal });
-    if (!response.ok || !response.body) throw new Error(`events: HTTP ${response.status}`);
+  async events(
+    run: RunRef,
+    options: { after: number; follow: boolean; signal?: AbortSignal },
+    onEvent: (event: RunEvent) => void,
+  ): Promise<void> {
+    const query = `after=${options.after}&follow=${options.follow}`;
+    const url = await this.url(`${runPath(run)}/events?${query}`);
+    const response = await fetch(url, { signal: options.signal });
+    if (!response.ok || !response.body) throw new ApiError("events", response.status);
     const decoder = new TextDecoder();
     let buffer = "";
     for await (const chunk of response.body) {
@@ -22,7 +37,7 @@ export class EpochvaneApi {
       buffer = frames.pop() ?? "";
       for (const frame of frames) {
         const data = frame.split("\n").find((line) => line.startsWith("data: "));
-        if (data) await onEvent(runEvent.parse(JSON.parse(data.slice(6))));
+        if (data) onEvent(runEvent.parse(JSON.parse(data.slice(6))));
       }
     }
   }
@@ -33,7 +48,9 @@ export class EpochvaneApi {
       headers: body === undefined ? undefined : { "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    if (!response.ok) throw new Error(`${method} ${path}: HTTP ${response.status} ${await response.text()}`);
+    if (!response.ok) {
+      throw new ApiError(`${method} ${path}: ${await response.text()}`, response.status);
+    }
     return (response.status === 202 ? {} : await response.json()) as T;
   }
 
