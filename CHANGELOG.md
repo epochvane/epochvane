@@ -22,6 +22,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   removed.
 - `GET /projects` returns each project's name and repository.
 
+### Security
+- Workflow actions are pinned to commit SHAs, CI runs with a read-only token, and checkouts do not
+  keep credentials. Dependabot watches actions, Python, npm and image dependencies.
+- `SECURITY.md` describes private vulnerability reporting.
+
 ## [0.1.0] - 2026-12-18
 
 ### Added
