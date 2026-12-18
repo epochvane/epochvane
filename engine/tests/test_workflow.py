@@ -1,0 +1,172 @@
+import asyncio
+import json
+import subprocess
+import uuid
+
+import pytest
+import pytest_asyncio
+from temporalio.contrib.pydantic import pydantic_data_converter
+from temporalio.testing import WorkflowEnvironment
+
+from epochvane.config import EnvSecretResolver, YamlConfigurationProvider
+from epochvane.events import JsonlEventStore
+from epochvane.orchestration import (
+    AgentRunWorkflow,
+    Decision,
+    Phase,
+    RunActivities,
+    build_worker,
+    start_run,
+)
+from epochvane.resolution import RunResolver, RunSnapshot
+from epochvane.resources import AgentRun
+from epochvane.runtimes import AgentReply, ScriptedRuntime
+from epochvane.sandboxes import LocalSandboxProvider
+
+pytestmark = pytest.mark.asyncio(loop_scope="module")
+
+
+class SkepticalRuntime(ScriptedRuntime):
+    def __init__(self, rejections: int) -> None:
+        self.rejections = rejections
+
+    async def run(self, request, sandbox, shell):
+        if request.role == "reviewer" and self.rejections:
+            self.rejections -= 1
+            return AgentReply(
+                text=json.dumps({"approved": False, "summary": "no", "issues": ["x"]})
+            )
+        return await super().run(request, sandbox, shell)
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def env():
+    async with await WorkflowEnvironment.start_time_skipping(
+        data_converter=pydantic_data_converter
+    ) as environment:
+        yield environment
+
+
+@pytest.fixture
+def snapshot_for(config_dir):
+    store = YamlConfigurationProvider(config_dir).load()
+
+    def build(approvals: dict | None = None, limits: dict | None = None) -> RunSnapshot:
+        run = AgentRun(
+            metadata={"name": "demo", "namespace": "epochvane", "uid": str(uuid.uuid4())},
+            spec={"projectRef": "platform-ops", "objective": "Write a report"},
+        )
+        snapshot = RunResolver(store).resolve(run)
+        return snapshot.model_copy(
+            update={
+                "approvals": snapshot.approvals.model_copy(update=approvals or {}),
+                "limits": snapshot.limits.model_copy(update=limits or {}),
+            }
+        )
+
+    return build
+
+
+@pytest.fixture
+def event_store(tmp_path) -> JsonlEventStore:
+    return JsonlEventStore(tmp_path / "events")
+
+
+@pytest.fixture
+def make_worker(env, tmp_path, event_store):
+    def build(runtime=None):
+        activities = RunActivities(
+            runtimes={"scripted": runtime or ScriptedRuntime()},
+            sandboxes=LocalSandboxProvider(),
+            secrets=EnvSecretResolver({}),
+            workspaces=tmp_path / "workspaces",
+            events=event_store,
+        )
+        return build_worker(env.client, activities, task_queue=f"test-{uuid.uuid4()}")
+
+    return build
+
+
+async def answer(handle, decision_id: str, approved: bool = True):
+    for _ in range(100):
+        status = await handle.query(AgentRunWorkflow.status)
+        if status.pending_decision and status.pending_decision.id == decision_id:
+            await handle.signal(
+                AgentRunWorkflow.decide, Decision(id=decision_id, approved=approved)
+            )
+            return status
+        await asyncio.sleep(0.1)
+    raise AssertionError(f"decision {decision_id} never requested")
+
+
+def branch_files(origin, branch: str) -> list[str]:
+    result = subprocess.run(
+        ["git", "-C", origin, "ls-tree", "--name-only", branch], capture_output=True, text=True
+    )
+    return result.stdout.split()
+
+
+async def test_full_run_publishes_branch(env, make_worker, snapshot_for, origin, event_store):
+    snapshot = snapshot_for()
+    async with make_worker() as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        pending = await answer(handle, "plan-1")
+        assert "Write report" in pending.pending_decision.summary
+        await answer(handle, "publish-1")
+        status = await handle.result()
+
+    assert status.phase == Phase.COMPLETED
+    assert status.review.approved
+    assert [r.task_id for r in status.results] == ["task-01"]
+    assert status.publication.pushed
+    assert status.publication.branch == snapshot.branch
+    assert "EPOCHVANE.md" in branch_files(origin, snapshot.branch)
+
+    events = event_store.read(snapshot.uid)
+    assert [e.seq for e in events] == list(range(1, len(events) + 1))
+    phases = [e.message for e in events if e.kind == "phase"]
+    assert phases[0] == "Planning"
+    assert phases[-1] == "Completed"
+    kinds = {e.kind for e in events}
+    assert {"decision.requested", "decision.answered", "agent.tool", "validation"} <= kinds
+    assert "review" not in kinds or any(e.role == "reviewer" for e in events)
+    assert any(e.kind == "publication" for e in events)
+
+
+async def test_rejected_plan_stops_run(env, make_worker, snapshot_for):
+    async with make_worker() as worker:
+        handle = await start_run(env.client, snapshot_for(), worker.task_queue)
+        await answer(handle, "plan-1", approved=False)
+        status = await handle.result()
+
+    assert status.phase == Phase.REJECTED
+    assert status.results == ()
+
+
+async def test_review_rejection_triggers_repair(env, make_worker, snapshot_for):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
+    async with make_worker(SkepticalRuntime(rejections=1)) as worker:
+        status = await (await start_run(env.client, snapshot, worker.task_queue)).result()
+
+    assert status.phase == Phase.COMPLETED
+    assert status.repair_round == 1
+    assert [r.task_id for r in status.results] == ["task-01", "repair-01"]
+    assert status.publication is None
+
+
+async def test_exhausted_repairs_fail_run(env, make_worker, snapshot_for):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired"}, limits={"max_repair_rounds": 0})
+    async with make_worker(SkepticalRuntime(rejections=5)) as worker:
+        status = await (await start_run(env.client, snapshot, worker.task_queue)).result()
+
+    assert status.phase == Phase.FAILED
+    assert not status.review.approved
+
+
+async def test_start_is_idempotent(env, make_worker, snapshot_for):
+    snapshot = snapshot_for()
+    async with make_worker() as worker:
+        first = await start_run(env.client, snapshot, worker.task_queue)
+        second = await start_run(env.client, snapshot, worker.task_queue)
+        assert first.result_run_id == second.result_run_id
+        await first.terminate()

@@ -1,0 +1,174 @@
+import asyncio
+import uuid
+from collections import Counter
+from enum import StrEnum
+from pathlib import Path
+from typing import Annotated
+
+import typer
+import uvicorn
+
+from epochvane.api import create_app
+from epochvane.config import EnvSecretResolver, YamlConfigurationProvider
+from epochvane.events import JsonlEventStore
+from epochvane.orchestration import (
+    AgentRunWorkflow,
+    Decision,
+    RunActivities,
+    build_worker,
+    connect,
+    start_run,
+)
+from epochvane.resolution import RunResolver, RunSnapshot
+from epochvane.resources import AgentRun
+from epochvane.runtimes import OpenCodeRuntime, ScriptedRuntime
+from epochvane.sandboxes import DockerSandboxProvider, LocalSandboxProvider, SandboxProvider
+
+app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False)
+
+ConfigOption = Annotated[list[Path], typer.Option("--config", "-c", exists=True)]
+AddressOption = Annotated[str, typer.Option(envvar="TEMPORAL_ADDRESS")]
+EventsOption = Annotated[Path, typer.Option(envvar="EPOCHVANE_EVENTS")]
+DEFAULT_EVENTS = Path(".epochvane/events")
+
+
+class SandboxKind(StrEnum):
+    LOCAL = "local"
+    DOCKER = "docker"
+
+
+@app.command()
+def validate(paths: Annotated[list[Path], typer.Argument(exists=True)]) -> None:
+    store = YamlConfigurationProvider(*paths).load()
+    counts = Counter(resource.kind for resource in store)
+    for kind, count in sorted(counts.items()):
+        typer.echo(f"{kind}: {count}")
+
+
+@app.command()
+def resolve(run_file: Path, config: ConfigOption) -> None:
+    typer.echo(_snapshot(run_file, config).model_dump_json(by_alias=True, indent=2))
+
+
+@app.command()
+def run(run_file: Path, config: ConfigOption, address: AddressOption = "localhost:7233") -> None:
+    snapshot = _snapshot(run_file, config)
+
+    async def start() -> None:
+        handle = await start_run(await connect(address), snapshot)
+        typer.echo(handle.id)
+
+    asyncio.run(start())
+
+
+@app.command()
+def status(workflow_id: str, address: AddressOption = "localhost:7233") -> None:
+    async def query() -> None:
+        client = await connect(address)
+        result = await client.get_workflow_handle(workflow_id).query(AgentRunWorkflow.status)
+        typer.echo(result.model_dump_json(by_alias=True, indent=2))
+
+    asyncio.run(query())
+
+
+@app.command()
+def decide(
+    workflow_id: str,
+    decision_id: str,
+    approve: Annotated[bool, typer.Option("--approve/--reject")],
+    comment: str = "",
+    address: AddressOption = "localhost:7233",
+) -> None:
+    async def signal() -> None:
+        client = await connect(address)
+        await client.get_workflow_handle(workflow_id).signal(
+            AgentRunWorkflow.decide, Decision(id=decision_id, approved=approve, comment=comment)
+        )
+
+    asyncio.run(signal())
+
+
+@app.command()
+def worker(
+    workspaces: Annotated[Path, typer.Option()] = Path(".epochvane/workspaces"),
+    events: EventsOption = DEFAULT_EVENTS,
+    sandbox: SandboxKind = SandboxKind.LOCAL,
+    image: str = "epochvane/capsule:dev",
+    address: AddressOption = "localhost:7233",
+) -> None:
+    activities = RunActivities(
+        runtimes={"scripted": ScriptedRuntime(), "opencode": OpenCodeRuntime()},
+        sandboxes=_sandboxes(sandbox, image),
+        secrets=EnvSecretResolver(),
+        workspaces=workspaces.resolve(),
+        events=JsonlEventStore(events.resolve()),
+    )
+
+    async def serve() -> None:
+        await build_worker(await connect(address), activities).run()
+
+    asyncio.run(serve())
+
+
+@app.command()
+def serve(
+    config: ConfigOption,
+    events: EventsOption = DEFAULT_EVENTS,
+    host: str = "127.0.0.1",
+    port: int = 8787,
+    address: AddressOption = "localhost:7233",
+) -> None:
+    async def main() -> None:
+        api = create_app(
+            await connect(address),
+            YamlConfigurationProvider(*config),
+            JsonlEventStore(events.resolve()),
+        )
+        await uvicorn.Server(uvicorn.Config(api, host=host, port=port)).serve()
+
+    asyncio.run(main())
+
+
+@app.command()
+def logs(
+    uid: str,
+    follow: Annotated[bool, typer.Option("--follow", "-f")] = False,
+    events: EventsOption = DEFAULT_EVENTS,
+) -> None:
+    store = JsonlEventStore(events.resolve())
+
+    def show(event) -> None:
+        who = "/".join(filter(None, (event.role, event.step)))
+        typer.echo(f"{event.at:%H:%M:%S} {event.kind:<18} {who:<20} {event.message}")
+
+    if not follow:
+        for event in store.read(uid):
+            show(event)
+        return
+
+    async def tail() -> None:
+        async for event in store.follow(uid):
+            show(event)
+
+    asyncio.run(tail())
+
+
+def _sandboxes(kind: SandboxKind, image: str) -> SandboxProvider:
+    if kind is SandboxKind.DOCKER:
+        return DockerSandboxProvider(image)
+    return LocalSandboxProvider()
+
+
+def _snapshot(run_file: Path, config: list[Path]) -> RunSnapshot:
+    runs = YamlConfigurationProvider(run_file).load().all(AgentRun)
+    if len(runs) != 1:
+        raise typer.BadParameter(f"expected one AgentRun in {run_file}, found {len(runs)}")
+    agent_run = _with_uid(runs[0])
+    return RunResolver(YamlConfigurationProvider(*config).load()).resolve(agent_run)
+
+
+def _with_uid(agent_run: AgentRun) -> AgentRun:
+    if agent_run.metadata.uid:
+        return agent_run
+    metadata = agent_run.metadata.model_copy(update={"uid": str(uuid.uuid4())})
+    return agent_run.model_copy(update={"metadata": metadata})

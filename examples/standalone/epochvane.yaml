@@ -1,0 +1,147 @@
+apiVersion: epochvane.io/v1alpha1
+kind: ModelProvider
+metadata:
+  name: mac-studio
+  namespace: epochvane
+spec:
+  type: OpenAICompatible
+  endpoint: http://model-gateway.epochvane.svc:4000/v1
+  credentials:
+    secretRef:
+      name: model-credentials
+      key: api-key
+  dataClassification: private
+  limits:
+    maxConcurrentRequests: 3
+---
+apiVersion: epochvane.io/v1alpha1
+kind: AgentModel
+metadata:
+  name: local-coder
+  namespace: epochvane
+spec:
+  providerRef:
+    name: mac-studio
+  model: coder
+  capabilities:
+    toolCalling: true
+    structuredOutput: true
+    streaming: true
+  contextWindow: 16384
+---
+apiVersion: epochvane.io/v1alpha1
+kind: AgentModel
+metadata:
+  name: local-planner
+  namespace: epochvane
+spec:
+  providerRef: mac-studio
+  model: planner
+---
+apiVersion: epochvane.io/v1alpha1
+kind: AgentRuntime
+metadata:
+  name: opencode
+  namespace: epochvane
+spec:
+  adapter: scripted
+  execution:
+    sandboxTemplateRef:
+      name: opencode-development
+  capabilities:
+    streaming: true
+    permissions: true
+    sessionRestore: true
+  tools:
+    transport: mcp
+---
+apiVersion: epochvane.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: private-development
+  namespace: epochvane
+spec:
+  roles:
+    planner:
+      runtimeRef: opencode
+      modelRef: local-planner
+      accessPolicyRef: cluster-read
+    implementer:
+      runtimeRef: opencode
+      modelRef: local-coder
+      concurrency: 3
+    reviewer:
+      runtimeRef: opencode
+      modelRef: local-planner
+      accessPolicyRef: cluster-read
+  limits:
+    maxRepairRounds: 3
+    maxRunDuration: 4h
+  approvals:
+    plan: Required
+    push: Required
+    merge: Denied
+---
+apiVersion: epochvane.io/v1alpha1
+kind: AgentProject
+metadata:
+  name: platform-ops
+  namespace: epochvane
+spec:
+  repository:
+    provider: Git
+    url: /tmp/epochvane-demo.git
+    defaultBranch: main
+  defaultProfileRef:
+    name: private-development
+  tools:
+    accessPolicyRefs:
+      - cluster-read
+  context:
+    instructionFiles: [AGENTS.md]
+    exclude: ["secrets/**", "**/*.key", "**/.env"]
+  validation:
+    commands: [node --test]
+---
+apiVersion: epochvane.io/v1alpha1
+kind: ToolProvider
+metadata:
+  name: kubernetes
+  namespace: epochvane
+spec:
+  type: MCP
+  transport:
+    type: StreamableHTTP
+    endpoint: http://kubernetes-mcp.epochvane-tools.svc:8080/mcp
+  classification: Infrastructure
+  defaults:
+    timeout: 30s
+    maxResponseSize: 256Ki
+---
+apiVersion: epochvane.io/v1alpha1
+kind: ToolAccessPolicy
+metadata:
+  name: cluster-read
+  namespace: epochvane
+spec:
+  providerRef:
+    name: kubernetes
+  defaultDecision: Deny
+  subjects:
+    roles: [planner, reviewer]
+    projects: [platform-ops]
+  rules:
+    - name: inspect-workloads
+      tools: [kubernetes.list_resources, kubernetes.get_resource, kubernetes.list_events]
+      decision: Allow
+      constraints:
+        namespaces: [monitoring, applications, temporal]
+    - name: inspect-logs
+      tools: [kubernetes.get_pod_logs]
+      decision: RequireApproval
+      constraints:
+        maxLines: 500
+        redactSecrets: true
+    - name: mutations
+      tools: [kubernetes.apply, kubernetes.delete, kubernetes.exec, kubernetes.port_forward]
+      decision: Deny

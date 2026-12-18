@@ -1,0 +1,66 @@
+apiVersion: epochvane.io/v1alpha1
+kind: ModelProvider
+metadata:
+  name: mac-studio
+  namespace: epochvane
+spec:
+  type: OpenAICompatible
+  endpoint: ${EPOCHVANE_MODEL_ENDPOINT:-http://host.docker.internal:4000/v1}
+  credentials:
+    secretRef:
+      name: model-credentials
+      key: api-key
+---
+apiVersion: epochvane.io/v1alpha1
+kind: AgentModel
+metadata:
+  name: coder
+  namespace: epochvane
+spec:
+  providerRef: mac-studio
+  model: ${EPOCHVANE_MODEL:-gpt-4.1-mini}
+  capabilities:
+    toolCalling: true
+  contextWindow: 262144
+---
+apiVersion: epochvane.io/v1alpha1
+kind: AgentRuntime
+metadata:
+  name: opencode
+  namespace: epochvane
+spec:
+  adapter: opencode
+  execution:
+    sandboxTemplateRef: local
+---
+apiVersion: epochvane.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: private-development
+  namespace: epochvane
+spec:
+  roles:
+    planner: {runtimeRef: opencode, modelRef: coder}
+    implementer: {runtimeRef: opencode, modelRef: coder}
+    reviewer: {runtimeRef: opencode, modelRef: coder}
+  limits:
+    maxRepairRounds: 2
+    maxRunDuration: 2h
+  approvals:
+    plan: Required
+    push: Required
+---
+apiVersion: epochvane.io/v1alpha1
+kind: AgentProject
+metadata:
+  name: demo
+  namespace: epochvane
+spec:
+  repository:
+    provider: Git
+    url: /tmp/epochvane-demo.git
+  defaultProfileRef: private-development
+  context:
+    instructionFiles: [AGENTS.md]
+  validation:
+    commands: [node --test]

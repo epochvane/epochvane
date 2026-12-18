@@ -1,0 +1,74 @@
+import shutil
+import subprocess
+from datetime import timedelta
+
+import pytest
+
+from epochvane.sandboxes import DockerSandboxProvider, LocalSandboxProvider, SandboxRequest
+
+IMAGE = "epochvane/capsule:dev"
+
+
+def image_available() -> bool:
+    if not shutil.which("docker"):
+        return False
+    probe = subprocess.run(["docker", "image", "inspect", IMAGE], capture_output=True)
+    return probe.returncode == 0
+
+
+def request(workspace) -> SandboxRequest:
+    return SandboxRequest(template="local", run="run-1", step="plan", workspace=str(workspace))
+
+
+async def test_exec_runs_in_workspace_with_env(tmp_path):
+    provider = LocalSandboxProvider()
+    sandbox = await provider.claim(request(tmp_path))
+
+    result = await provider.exec(sandbox, ["sh", "-c", "pwd; echo $GREETING"], {"GREETING": "hi"})
+
+    assert result.ok
+    assert result.stdout.split() == [str(tmp_path.resolve()), "hi"]
+    assert sandbox.name == "run-1-plan"
+
+
+async def test_exec_times_out(tmp_path):
+    provider = LocalSandboxProvider()
+    sandbox = await provider.claim(request(tmp_path))
+    result = await provider.exec(sandbox, ["sleep", "5"], timeout=timedelta(milliseconds=100))
+    assert result.exit_code == 124
+
+
+async def test_claim_requires_existing_workspace(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        await LocalSandboxProvider().claim(request(tmp_path / "absent"))
+
+
+async def test_exec_streams_lines(tmp_path):
+    provider = LocalSandboxProvider()
+    sandbox = await provider.claim(request(tmp_path))
+    lines = []
+
+    async def collect(line):
+        lines.append(line)
+
+    await provider.exec(sandbox, ["sh", "-c", "echo one; echo two"], on_line=collect)
+    assert lines == ["one", "two"]
+
+
+def test_docker_run_args_are_hardened(tmp_path):
+    args = DockerSandboxProvider(IMAGE).run_args("epochvane-x", request(tmp_path))
+    for flag in ("--read-only", "no-new-privileges", "ALL", f"{tmp_path}:/workspace"):
+        assert flag in args
+
+
+@pytest.mark.skipif(not image_available(), reason=f"docker image {IMAGE} not available")
+async def test_docker_sandbox_shares_workspace(tmp_path):
+    provider = DockerSandboxProvider(IMAGE)
+    sandbox = await provider.claim(request(tmp_path))
+    try:
+        result = await provider.exec(sandbox, ["sh", "-c", "echo hi > out.txt; cat out.txt"])
+        assert result.stdout.strip() == "hi"
+        assert (tmp_path / "out.txt").read_text().strip() == "hi"
+        assert not (await provider.exec(sandbox, ["touch", "/etc/x"])).ok
+    finally:
+        await provider.release(sandbox)

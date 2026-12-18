@@ -1,0 +1,57 @@
+from datetime import timedelta
+
+import pytest
+from pydantic import ValidationError
+
+from epochvane.resources import AgentModel, AgentProfile, parse_resource
+
+
+def test_parses_kind_by_discriminator():
+    resource = parse_resource(
+        {
+            "apiVersion": "epochvane.io/v1alpha1",
+            "kind": "AgentModel",
+            "metadata": {"name": "coder"},
+            "spec": {"providerRef": "mac-studio", "model": "coder"},
+        }
+    )
+    assert isinstance(resource, AgentModel)
+    assert resource.spec.provider_ref.name == "mac-studio"
+    assert resource.key == ("AgentModel", "default", "coder")
+
+
+def test_parses_durations():
+    profile = parse_resource(
+        {
+            "kind": "AgentProfile",
+            "metadata": {"name": "p"},
+            "spec": {
+                "roles": {"planner": {"runtimeRef": "r", "modelRef": "m"}},
+                "limits": {"maxRunDuration": "4h"},
+            },
+        }
+    )
+    assert isinstance(profile, AgentProfile)
+    assert profile.spec.limits.max_run_duration == timedelta(hours=4)
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"kind": "Unknown", "metadata": {"name": "x"}, "spec": {}},
+        {
+            "apiVersion": "other/v1",
+            "kind": "AgentModel",
+            "metadata": {"name": "x"},
+            "spec": {"providerRef": "p", "model": "m"},
+        },
+        {
+            "kind": "AgentModel",
+            "metadata": {"name": "x"},
+            "spec": {"providerRef": "p", "model": "m", "typo": 1},
+        },
+    ],
+)
+def test_rejects_invalid_documents(document):
+    with pytest.raises(ValidationError):
+        parse_resource(document)

@@ -1,0 +1,9 @@
+{
+  "id": "epochvane",
+  "name": "Epochvane Bridge",
+  "description": "Start, follow and steer durable Epochvane agent runs",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.21.6"
+  }
+}

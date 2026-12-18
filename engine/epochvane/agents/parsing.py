@@ -1,0 +1,44 @@
+from pydantic import BaseModel, ValidationError
+
+from epochvane.resources.base import Model
+
+from .contract import Plan, PlannedTask, Review
+
+
+class ReplyFormatError(ValueError):
+    pass
+
+
+class _TaskReply(Model):
+    title: str
+    instructions: str
+
+
+class _PlanReply(Model):
+    summary: str
+    tasks: tuple[_TaskReply, ...]
+
+
+def parse_json[T: BaseModel](text: str, model: type[T]) -> T:
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end < start:
+        raise ReplyFormatError(f"no JSON object in reply: {text[:200]!r}")
+    try:
+        return model.model_validate_json(text[start : end + 1])
+    except ValidationError as error:
+        raise ReplyFormatError(str(error)) from error
+
+
+def parse_plan(text: str) -> Plan:
+    reply = parse_json(text, _PlanReply)
+    if not reply.tasks:
+        raise ReplyFormatError("plan has no tasks")
+    tasks = tuple(
+        PlannedTask(id=f"task-{index:02d}", title=task.title, instructions=task.instructions)
+        for index, task in enumerate(reply.tasks, start=1)
+    )
+    return Plan(summary=reply.summary, tasks=tasks)
+
+
+def parse_review(text: str) -> Review:
+    return parse_json(text, Review)

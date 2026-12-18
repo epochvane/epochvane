@@ -1,0 +1,29 @@
+[project]
+name = "epochvane"
+version = "0.1.0"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+description = "Durable agents. Governed execution."
+dependencies = [
+  "pydantic>=2.9",
+  "pyyaml>=6",
+  "temporalio>=1.38",
+  "typer>=0.12",
+  "fastapi>=0.115",
+  "uvicorn>=0.32",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.6", "httpx>=0.27", "pillow>=10.1"]
+
+[project.scripts]
+epochvane = "epochvane.cli.main:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"

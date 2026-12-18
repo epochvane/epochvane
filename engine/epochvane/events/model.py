@@ -1,0 +1,26 @@
+from datetime import datetime
+from typing import Any, Literal
+
+from epochvane.resources.base import Model
+
+EventKind = Literal[
+    "phase",
+    "decision.requested",
+    "decision.answered",
+    "agent.text",
+    "agent.tool",
+    "validation",
+    "review",
+    "publication",
+]
+
+
+class RunEvent(Model):
+    run: str
+    at: datetime
+    kind: EventKind
+    message: str
+    role: str | None = None
+    step: str | None = None
+    data: dict[str, Any] = {}
+    seq: int = 0

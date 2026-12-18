@@ -1,0 +1,12 @@
+apiVersion: epochvane.io/v1alpha1
+kind: AgentRun
+metadata:
+  name: slugify-truncate
+  namespace: epochvane
+spec:
+  projectRef: platform-ops
+  objective: |
+    Add an optional `maxLength` argument to `slugify` that truncates the slug
+    without leaving a trailing hyphen. Cover it with tests.
+  publication:
+    mode: DraftMergeRequest
