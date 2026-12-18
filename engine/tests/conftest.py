@@ -8,6 +8,15 @@ EXAMPLES = ROOT / "examples" / "standalone"
 SEED = ROOT / "examples" / "seed-demo-repo.sh"
 
 
+@pytest.fixture(autouse=True)
+def plain_terminal(monkeypatch):
+    for name in ("GITHUB_ACTIONS", "FORCE_COLOR", "TTY_COMPATIBLE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setenv("TERM", "dumb")
+    monkeypatch.setenv("COLUMNS", "200")
+
+
 @pytest.fixture
 def examples_dir() -> Path:
     return EXAMPLES
