@@ -1,4 +1,5 @@
 import asyncio
+import os
 import uuid
 from collections import Counter
 from enum import StrEnum
@@ -10,7 +11,7 @@ import uvicorn
 
 from epochvane.api import create_app
 from epochvane.config import EnvSecretResolver, YamlConfigurationProvider
-from epochvane.events import JsonlEventStore
+from epochvane.events import JsonlEventStore, Redactor
 from epochvane.models import ModelProxy
 from epochvane.orchestration import (
     AgentRunWorkflow,
@@ -136,7 +137,7 @@ def worker(
         runtimes={"scripted": ScriptedRuntime(), "opencode": OpenCodeRuntime()},
         sandboxes=_sandboxes(sandbox, image, sandbox_network, limits),
         workspaces=workspaces.resolve(),
-        events=JsonlEventStore(events.resolve()),
+        events=JsonlEventStore(events.resolve(), redactor=environment_redactor()),
         gateway=proxy,
     )
 
@@ -223,3 +224,12 @@ def _with_uid(agent_run: AgentRun) -> AgentRun:
         return agent_run
     metadata = agent_run.metadata.model_copy(update={"uid": str(uuid.uuid4())})
     return agent_run.model_copy(update={"metadata": metadata})
+
+
+SECRET_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
+
+
+def environment_redactor(environ: dict[str, str] | None = None) -> Redactor:
+    source = os.environ if environ is None else environ
+    secrets = [value for name, value in source.items() if name.endswith(SECRET_SUFFIXES)]
+    return Redactor().with_secrets(*secrets)
