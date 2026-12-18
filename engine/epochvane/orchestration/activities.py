@@ -23,7 +23,7 @@ from epochvane.events import EventKind, EventSink, RunEvent
 from epochvane.resolution import PLANNER, RunSnapshot
 from epochvane.runtimes import AgentActivity, AgentRequest, RuntimeAdapter, Shell
 from epochvane.sandboxes import Sandbox, SandboxProvider, SandboxRequest
-from epochvane.scm import Git, Workspace, open_pull_request
+from epochvane.scm import Git, LegacyWorkspaceError, Workspace, open_pull_request
 
 from .contract import Publication, ReviewInput, StepInput, TaskInput
 
@@ -57,12 +57,15 @@ class RunActivities:
     @activity.defn(name="prepare_workspace")
     async def prepare_workspace(self, snapshot: RunSnapshot) -> Workspace:
         repository = snapshot.project.repository
-        return await self._git.clone(
-            repository.url,
-            repository.default_branch,
-            snapshot.branch,
-            self._workspaces / snapshot.uid,
-        )
+        try:
+            return await self._git.clone(
+                repository.url,
+                repository.default_branch,
+                snapshot.branch,
+                self._workspaces / snapshot.uid,
+            )
+        except LegacyWorkspaceError as error:
+            raise ApplicationError(str(error), non_retryable=True) from error
 
     @activity.defn(name="plan")
     async def plan(self, step: StepInput) -> Plan:
@@ -174,6 +177,7 @@ class RunActivities:
             run=step.snapshot.uid,
             step=step_name,
             workspace=step.workspace.path,
+            read_only_paths=(step.workspace.git_dir,),
         )
         sandbox = await self._sandboxes.claim(request)
         try:

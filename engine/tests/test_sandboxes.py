@@ -72,3 +72,11 @@ async def test_docker_sandbox_shares_workspace(tmp_path):
         assert not (await provider.exec(sandbox, ["touch", "/etc/x"])).ok
     finally:
         await provider.release(sandbox)
+
+
+def test_docker_mounts_read_only_paths_at_the_same_location(tmp_path):
+    git_dir = str(tmp_path / "ws.git")
+    with_git = request(tmp_path).model_copy(update={"read_only_paths": (git_dir,)})
+    args = DockerSandboxProvider(IMAGE).run_args("epochvane-x", with_git)
+    assert args[args.index(f"{git_dir}:{git_dir}:ro") - 1] == "--volume"
+    assert f"{tmp_path}:/workspace" in args

@@ -23,3 +23,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Signed releases: multi-arch OCI sandbox image with SBOM, provenance and cosign keyless
   signature; build provenance attestations for release artefacts.
 - CLI: `validate`, `resolve`, `run`, `status`, `decide`, `worker`, `serve`, `logs`.
+
+### Security
+- Run workspaces keep their git directory outside the sandbox mount (`<workspaces>/<uid>.git`), mounted
+  read-only into Docker sandboxes. Host git always uses the trusted git directory with hooks and
+  fsmonitor disabled, and refuses to stage nested repositories, so an agent can no longer run code on
+  the worker through `.git` hooks, config or a tampered `.git` pointer. Pull request tooling gets the
+  same pinned git environment. Workspaces from older versions are refused with a clear error.

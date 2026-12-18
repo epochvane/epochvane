@@ -222,6 +222,16 @@ paseo plugin install "$PWD"
 | `epochvane serve -c CONFIG` | Run the HTTP API |
 | `epochvane logs UID [-f]` | Print or follow run events |
 
+## Sandbox security
+
+Each run's repository is cloned with its git directory beside the worktree (`<workspaces>/<uid>.git`),
+not inside it. Only the worktree is mounted read-write into the sandbox; the git directory is mounted
+read-only at the same path, so agents can run `git status`, `git diff` and `git log` but cannot plant
+hooks or config. The worker always runs git with an explicit `--git-dir` and `--work-tree`, hooks and
+fsmonitor disabled and submodules ignored, so nothing an agent writes into the worktree (a `.git`
+file or directory, a nested repository) is ever executed on the host. Workspaces created by older
+versions, with a `.git` directory inside the worktree, are refused; delete them and start the run again.
+
 ## Development
 
 `make help` lists every target.

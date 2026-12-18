@@ -5,6 +5,7 @@ import uuid
 
 import pytest
 import pytest_asyncio
+from temporalio.client import WorkflowFailureError
 from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.testing import WorkflowEnvironment
 
@@ -24,6 +25,15 @@ from epochvane.runtimes import AgentReply, ScriptedRuntime
 from epochvane.sandboxes import LocalSandboxProvider
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
+
+
+class RecordingSandboxes(LocalSandboxProvider):
+    def __init__(self) -> None:
+        self.requests = []
+
+    async def claim(self, request):
+        self.requests.append(request)
+        return await super().claim(request)
 
 
 class SkepticalRuntime(ScriptedRuntime):
@@ -74,10 +84,10 @@ def event_store(tmp_path) -> JsonlEventStore:
 
 @pytest.fixture
 def make_worker(env, tmp_path, event_store):
-    def build(runtime=None):
+    def build(runtime=None, sandboxes=None):
         activities = RunActivities(
             runtimes={"scripted": runtime or ScriptedRuntime()},
-            sandboxes=LocalSandboxProvider(),
+            sandboxes=sandboxes or LocalSandboxProvider(),
             secrets=EnvSecretResolver({}),
             workspaces=tmp_path / "workspaces",
             events=event_store,
@@ -170,3 +180,31 @@ async def test_start_is_idempotent(env, make_worker, snapshot_for):
         second = await start_run(env.client, snapshot, worker.task_queue)
         assert first.result_run_id == second.result_run_id
         await first.terminate()
+
+
+async def test_sandboxes_get_the_git_dir_read_only(env, make_worker, snapshot_for, tmp_path):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
+    sandboxes = RecordingSandboxes()
+    async with make_worker(sandboxes=sandboxes) as worker:
+        await (await start_run(env.client, snapshot, worker.task_queue)).result()
+
+    git_dir = str(tmp_path / "workspaces" / f"{snapshot.uid}.git")
+    assert sandboxes.requests
+    assert all(r.read_only_paths == (git_dir,) for r in sandboxes.requests)
+
+
+async def test_legacy_workspace_fails_the_run_without_retrying(
+    env, make_worker, snapshot_for, tmp_path
+):
+    snapshot = snapshot_for()
+    (tmp_path / "workspaces" / snapshot.uid / ".git").mkdir(parents=True)
+    async with make_worker() as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+    attempts = [
+        event
+        async for event in handle.fetch_history_events()
+        if event.HasField("activity_task_started_event_attributes")
+    ]
+    assert len(attempts) == 1

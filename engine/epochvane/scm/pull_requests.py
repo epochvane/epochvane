@@ -52,7 +52,7 @@ async def open_pull_request(
     command = pull_request_command(repository, workspace, title, body, draft)
     if command is None:
         return None
-    result = await run_process(command, Path(workspace.path))
+    result = await run_process(command, Path(workspace.path), workspace.git_env)
     if not result.ok:
         raise GitError(f"{command[0]} failed: {result.stderr.strip()}")
     return result.stdout.strip().splitlines()[-1]

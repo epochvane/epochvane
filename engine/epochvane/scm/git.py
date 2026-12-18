@@ -1,12 +1,25 @@
+import asyncio
+import os
 from pathlib import Path
 
 from epochvane.resources.base import Model
 from epochvane.sandboxes import run_process
 
 _IDENTITY = ("-c", "user.name=Epochvane", "-c", "user.email=epochvane@localhost")
+_HARDENING = {
+    "core.hooksPath": "/dev/null",
+    "core.fsmonitor": "false",
+    "diff.ignoreSubmodules": "all",
+    "submodule.recurse": "false",
+}
+_HARDENING_ARGS = tuple(arg for item in _HARDENING.items() for arg in ("-c", "=".join(item)))
 
 
 class GitError(RuntimeError):
+    pass
+
+
+class LegacyWorkspaceError(GitError):
     pass
 
 
@@ -15,34 +28,80 @@ class Workspace(Model):
     branch: str
     base: str
 
+    @property
+    def git_dir(self) -> str:
+        worktree = Path(self.path)
+        return str(worktree.with_name(f"{worktree.name}.git"))
+
+    @property
+    def git_env(self) -> dict[str, str]:
+        config = {
+            f"GIT_CONFIG_{part}_{index}": value
+            for index, item in enumerate(_HARDENING.items())
+            for part, value in zip(("KEY", "VALUE"), item, strict=True)
+        }
+        return {
+            "GIT_DIR": self.git_dir,
+            "GIT_WORK_TREE": self.path,
+            "GIT_CONFIG_COUNT": str(len(_HARDENING)),
+            **config,
+        }
+
 
 class Git:
     async def clone(self, url: str, base_branch: str, branch: str, dest: Path) -> Workspace:
-        if not (dest / ".git").is_dir():
+        workspace = Workspace(path=str(dest), branch=branch, base="")
+        if (dest / ".git").is_dir():
+            raise LegacyWorkspaceError(
+                f"{dest} has an in-tree .git directory from an older Epochvane whose hooks and "
+                "config an agent could have altered; delete it and start the run again"
+            )
+        if not Path(workspace.git_dir).is_dir():
             dest.parent.mkdir(parents=True, exist_ok=True)
-            await self._run(dest.parent, "clone", "--branch", base_branch, url, str(dest))
-            await self._run(dest, "checkout", "-b", branch)
-        base = await self._run(dest, "rev-parse", f"origin/{base_branch}")
-        return Workspace(path=str(dest), branch=branch, base=base.strip())
+            clone = ("clone", "--separate-git-dir", workspace.git_dir, "--branch", base_branch)
+            await self._exec(dest.parent, "clone", (*clone, url, str(dest)))
+            await self._run(workspace, "checkout", "-b", branch)
+        base = await self._run(workspace, "rev-parse", f"origin/{base_branch}")
+        return workspace.model_copy(update={"base": base.strip()})
 
     async def diff(self, workspace: Workspace) -> str:
-        path = Path(workspace.path)
-        await self._run(path, "add", "--all")
-        return await self._run(path, "diff", "--cached", workspace.base)
+        await self._stage(workspace)
+        return await self._run(workspace, "diff", "--cached", workspace.base)
 
     async def commit(self, workspace: Workspace, message: str) -> str | None:
-        path = Path(workspace.path)
-        await self._run(path, "add", "--all")
-        if not await self._run(path, "status", "--porcelain"):
+        await self._stage(workspace)
+        if not await self._run(workspace, "status", "--porcelain"):
             return None
-        await self._run(path, *_IDENTITY, "commit", "--message", message)
-        return (await self._run(path, "rev-parse", "HEAD")).strip()
+        await self._run(workspace, "commit", "--no-verify", "--message", message, config=_IDENTITY)
+        return (await self._run(workspace, "rev-parse", "HEAD")).strip()
 
     async def push(self, workspace: Workspace) -> None:
-        await self._run(Path(workspace.path), "push", "--set-upstream", "origin", workspace.branch)
+        await self._run(
+            workspace, "push", "--no-verify", "--set-upstream", "origin", workspace.branch
+        )
 
-    async def _run(self, cwd: Path, *args: str) -> str:
-        result = await run_process(("git", *args), cwd)
+    async def _stage(self, workspace: Workspace) -> None:
+        nested = await asyncio.to_thread(_nested_repositories, Path(workspace.path))
+        if nested:
+            raise GitError(f"refusing to stage nested git repositories: {', '.join(nested)}")
+        await self._run(workspace, "add", "--all")
+
+    async def _run(
+        self, workspace: Workspace, command: str, *args: str, config: tuple[str, ...] = ()
+    ) -> str:
+        trusted = ("--git-dir", workspace.git_dir, "--work-tree", workspace.path)
+        return await self._exec(Path(workspace.path), command, (*trusted, *config, command, *args))
+
+    async def _exec(self, cwd: Path, command: str, args: tuple[str, ...]) -> str:
+        result = await run_process(("git", *_HARDENING_ARGS, *args), cwd)
         if not result.ok:
-            raise GitError(f"git {args[0]} failed: {result.stderr.strip()}")
+            raise GitError(f"git {command} failed: {result.stderr.strip()}")
         return result.stdout
+
+
+def _nested_repositories(worktree: Path) -> list[str]:
+    return sorted(
+        os.path.relpath(directory, worktree)
+        for directory, dirs, files in os.walk(worktree)
+        if directory != str(worktree) and ".git" in (*dirs, *files)
+    )

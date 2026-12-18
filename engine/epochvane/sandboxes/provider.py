@@ -10,6 +10,7 @@ class SandboxRequest(Model):
     run: str
     step: str
     workspace: str
+    read_only_paths: tuple[str, ...] = ()
 
     @property
     def name(self) -> str:
