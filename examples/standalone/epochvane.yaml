@@ -1,7 +1,7 @@
 apiVersion: epochvane.io/v1alpha1
 kind: ModelProvider
 metadata:
-  name: mac-studio
+  name: gateway
   namespace: epochvane
 spec:
   type: OpenAICompatible
@@ -21,7 +21,7 @@ metadata:
   namespace: epochvane
 spec:
   providerRef:
-    name: mac-studio
+    name: gateway
   model: coder
   capabilities:
     toolCalling: true
@@ -35,7 +35,7 @@ metadata:
   name: local-planner
   namespace: epochvane
 spec:
-  providerRef: mac-studio
+  providerRef: gateway
   model: planner
 ---
 apiVersion: epochvane.io/v1alpha1

@@ -1,7 +1,7 @@
 apiVersion: epochvane.io/v1alpha1
 kind: ModelProvider
 metadata:
-  name: mac-studio
+  name: gateway
   namespace: epochvane
 spec:
   type: OpenAICompatible
@@ -17,7 +17,7 @@ metadata:
   name: coder
   namespace: epochvane
 spec:
-  providerRef: mac-studio
+  providerRef: gateway
   model: ${EPOCHVANE_MODEL:-gpt-4.1-mini}
   capabilities:
     toolCalling: true

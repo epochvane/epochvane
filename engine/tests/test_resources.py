@@ -12,11 +12,11 @@ def test_parses_kind_by_discriminator():
             "apiVersion": "epochvane.io/v1alpha1",
             "kind": "AgentModel",
             "metadata": {"name": "coder"},
-            "spec": {"providerRef": "mac-studio", "model": "coder"},
+            "spec": {"providerRef": "gateway", "model": "coder"},
         }
     )
     assert isinstance(resource, AgentModel)
-    assert resource.spec.provider_ref.name == "mac-studio"
+    assert resource.spec.provider_ref.name == "gateway"
     assert resource.key == ("AgentModel", "default", "coder")
 
 
