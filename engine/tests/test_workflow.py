@@ -3,13 +3,16 @@ import json
 import subprocess
 import uuid
 
+import httpx
 import pytest
 import pytest_asyncio
+from temporalio.client import WorkflowFailureError
 from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.testing import WorkflowEnvironment
 
 from epochvane.config import EnvSecretResolver, YamlConfigurationProvider
 from epochvane.events import JsonlEventStore
+from epochvane.models import ModelProxy
 from epochvane.orchestration import (
     AgentRunWorkflow,
     Decision,
@@ -20,10 +23,38 @@ from epochvane.orchestration import (
 )
 from epochvane.resolution import RunResolver, RunSnapshot
 from epochvane.resources import AgentRun
-from epochvane.runtimes import AgentReply, ScriptedRuntime
+from epochvane.runtimes import AgentActivity, AgentReply, ScriptedRuntime
 from epochvane.sandboxes import LocalSandboxProvider
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
+
+
+class RecordingSandboxes(LocalSandboxProvider):
+    def __init__(self) -> None:
+        self.requests = []
+
+    async def claim(self, request):
+        self.requests.append(request)
+        return await super().claim(request)
+
+
+class ProxyCallingRuntime(ScriptedRuntime):
+    def __init__(self, proxy: ModelProxy) -> None:
+        self.proxy = proxy
+        self.tokens = []
+
+    async def run(self, request, sandbox, shell):
+        self.tokens.append(request.token)
+        await request.on_activity(AgentActivity("text", f"my key is {request.token}"))
+        transport = httpx.ASGITransport(app=self.proxy.app)
+        async with httpx.AsyncClient(transport=transport) as client:
+            headers = {"Authorization": f"Bearer {request.token}"}
+            response = await client.get(f"{request.endpoint}/models", headers=headers)
+        assert response.status_code == 200
+        reply = await super().run(request, sandbox, shell)
+        if request.role == "implementer":
+            return AgentReply(text=f"{reply.text}, token {request.token}")
+        return reply
 
 
 class SkepticalRuntime(ScriptedRuntime):
@@ -74,13 +105,13 @@ def event_store(tmp_path) -> JsonlEventStore:
 
 @pytest.fixture
 def make_worker(env, tmp_path, event_store):
-    def build(runtime=None):
+    def build(runtime=None, sandboxes=None, gateway=None):
         activities = RunActivities(
             runtimes={"scripted": runtime or ScriptedRuntime()},
-            sandboxes=LocalSandboxProvider(),
-            secrets=EnvSecretResolver({}),
+            sandboxes=sandboxes or LocalSandboxProvider(),
             workspaces=tmp_path / "workspaces",
             events=event_store,
+            gateway=gateway or ModelProxy(EnvSecretResolver({}), "http://proxy"),
         )
         return build_worker(env.client, activities, task_queue=f"test-{uuid.uuid4()}")
 
@@ -170,3 +201,59 @@ async def test_start_is_idempotent(env, make_worker, snapshot_for):
         second = await start_run(env.client, snapshot, worker.task_queue)
         assert first.result_run_id == second.result_run_id
         await first.terminate()
+
+
+async def test_sandboxes_get_the_git_dir_read_only(env, make_worker, snapshot_for, tmp_path):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
+    sandboxes = RecordingSandboxes()
+    async with make_worker(sandboxes=sandboxes) as worker:
+        await (await start_run(env.client, snapshot, worker.task_queue)).result()
+
+    git_dir = str(tmp_path / "workspaces" / f"{snapshot.uid}.git")
+    assert sandboxes.requests
+    assert all(r.read_only_paths == (git_dir,) for r in sandboxes.requests)
+
+
+async def test_legacy_workspace_fails_the_run_without_retrying(
+    env, make_worker, snapshot_for, tmp_path
+):
+    snapshot = snapshot_for()
+    (tmp_path / "workspaces" / snapshot.uid / ".git").mkdir(parents=True)
+    async with make_worker() as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+    attempts = [
+        event
+        async for event in handle.fetch_history_events()
+        if event.HasField("activity_task_started_event_attributes")
+    ]
+    assert len(attempts) == 1
+
+
+async def test_model_credentials_never_reach_history_or_events(
+    env, make_worker, snapshot_for, event_store
+):
+    key = "sk-history-secret-key-0123456789"
+    seen = []
+
+    def upstream(request):
+        seen.append(request.headers["authorization"])
+        return httpx.Response(200, json={"data": []})
+
+    secrets = EnvSecretResolver({"MODEL_CREDENTIALS_API_KEY": key})
+    proxy = ModelProxy(secrets, "http://proxy", transport=httpx.MockTransport(upstream))
+    runtime = ProxyCallingRuntime(proxy)
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
+    async with make_worker(runtime, gateway=proxy) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        assert (await handle.result()).phase == Phase.COMPLETED
+
+    assert seen and set(seen) == {f"Bearer {key}"}
+    assert len(set(runtime.tokens)) == len(runtime.tokens) >= 3
+    history = b"".join([event.SerializeToString() async for event in handle.fetch_history_events()])
+    events = "".join(event.model_dump_json() for event in event_store.read(snapshot.uid))
+    for secret in (key, *runtime.tokens):
+        assert secret.encode() not in history
+        assert secret not in events
+    assert "my key is [redacted]" in events

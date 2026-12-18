@@ -16,8 +16,13 @@ def make_request(read_only: bool = False) -> AgentRequest:
         prompt="do it",
         read_only=read_only,
         model=AgentModelSpec(provider_ref="p", model="coder", context_window=1000),
-        provider=ModelProviderSpec(type="OpenAICompatible", endpoint="http://llm/v1"),
-        api_key="secret",
+        provider=ModelProviderSpec(
+            type="OpenAICompatible",
+            endpoint="http://llm/v1",
+            credentials={"secretRef": {"name": "model-credentials", "key": "api-key"}},
+        ),
+        endpoint="http://proxy:8788/v1",
+        token="epv_run_token",
         timeout=timedelta(minutes=1),
     )
 
@@ -53,7 +58,7 @@ def test_errors_and_empty_replies_raise(stream):
 def test_config_maps_provider_model_and_permissions():
     config = opencode_config(make_request(read_only=True))
     provider = config["provider"]["epochvane"]
-    assert provider["options"] == {"baseURL": "http://llm/v1", "apiKey": "secret"}
+    assert provider["options"] == {"baseURL": "http://proxy:8788/v1", "apiKey": "epv_run_token"}
     assert provider["models"]["coder"]["limit"]["context"] == 1000
     assert config["permission"]["edit"] == "deny"
 
@@ -88,3 +93,11 @@ async def test_run_invokes_opencode_through_shell():
     assert json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]["epochvane"]
     assert env["XDG_CONFIG_HOME"] == "/tmp/epochvane-opencode"
     assert seen == [("tool", "write a.js"), ("text", "ok")]
+
+
+def test_config_never_carries_the_real_endpoint_or_credentials():
+    request = make_request()
+    text = json.dumps(opencode_config(request))
+    assert "http://llm" not in text
+    assert "model-credentials" not in text
+    assert "epv_run_token" not in repr(request)

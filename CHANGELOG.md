@@ -23,3 +23,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Signed releases: multi-arch OCI sandbox image with SBOM, provenance and cosign keyless
   signature; build provenance attestations for release artefacts.
 - CLI: `validate`, `resolve`, `run`, `status`, `decide`, `worker`, `serve`, `logs`.
+- `--namespace` (`TEMPORAL_NAMESPACE`, default `default`) on `run`, `status`, `decide`, `worker` and
+  `serve` selects the Temporal namespace.
+
+### Changed
+- Epochvane Bridge requires Paseo `>=0.21.4` (was `>=0.21.6`) and is typechecked against the 0.21.4
+  plugin API, which it fully supports.
+
+### Security
+- Run workspaces keep their git directory outside the sandbox mount (`<workspaces>/<uid>.git`), mounted
+  read-only into Docker sandboxes. Host git always uses the trusted git directory with hooks and
+  fsmonitor disabled, and refuses to stage nested repositories, so an agent can no longer run code on
+  the worker through `.git` hooks, config or a tampered `.git` pointer. Pull request tooling gets the
+  same pinned git environment. Workspaces from older versions are refused with a clear error.
+- `epochvane worker --sandbox-network`, `--sandbox-cpus` and `--sandbox-memory`
+  (`EPOCHVANE_SANDBOX_NETWORK`, `EPOCHVANE_SANDBOX_CPUS`, `EPOCHVANE_SANDBOX_MEMORY`) choose the Docker
+  network and resource limits for sandboxes instead of always using `bridge`.
+- Model credentials no longer enter sandboxes. The worker runs a credential-injecting model proxy
+  (`--model-proxy-listen`, `--model-proxy-url`; `EPOCHVANE_MODEL_PROXY_LISTEN`,
+  `EPOCHVANE_MODEL_PROXY_URL`) behind the new `models.ModelGateway` port. Each agent step gets a
+  per-run token, revoked when its sandbox is released; the OpenCode config carries only the proxy URL
+  and that token. The proxy allows only the endpoint's host and path, replaces inbound auth headers,
+  refuses redirects, streams SSE and scrubs credentials from upstream errors. Docker workers require
+  `--model-proxy-url`. `httpx` is now a runtime dependency.
+- `epochvane worker --sandbox docker` refuses Docker's default `bridge` network unless
+  `--allow-bridge-network` (`EPOCHVANE_ALLOW_BRIDGE_NETWORK`) is set, refuses the `host` network, and
+  fails fast when the configured network does not exist. The README quick start uses an internal
+  network with the model proxy.
+- Run events are redacted before they are stored: credential-shaped strings and the values of the
+  worker's secret-named environment variables are masked, so they never reach the API or the Bridge.
+- The README and agent guide now state that tool access policies are not yet enforced inside agent
+  runtimes, and document how to upgrade a worker without failing in-flight runs.

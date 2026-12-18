@@ -1,4 +1,5 @@
 import asyncio
+import os
 import uuid
 from collections import Counter
 from enum import StrEnum
@@ -10,7 +11,8 @@ import uvicorn
 
 from epochvane.api import create_app
 from epochvane.config import EnvSecretResolver, YamlConfigurationProvider
-from epochvane.events import JsonlEventStore
+from epochvane.events import JsonlEventStore, Redactor
+from epochvane.models import ModelProxy
 from epochvane.orchestration import (
     AgentRunWorkflow,
     Decision,
@@ -22,12 +24,19 @@ from epochvane.orchestration import (
 from epochvane.resolution import RunResolver, RunSnapshot
 from epochvane.resources import AgentRun
 from epochvane.runtimes import OpenCodeRuntime, ScriptedRuntime
-from epochvane.sandboxes import DockerSandboxProvider, LocalSandboxProvider, SandboxProvider
+from epochvane.sandboxes import (
+    DockerLimits,
+    DockerSandboxProvider,
+    LocalSandboxProvider,
+    SandboxProvider,
+    docker_network_exists,
+)
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False)
 
 ConfigOption = Annotated[list[Path], typer.Option("--config", "-c", exists=True)]
 AddressOption = Annotated[str, typer.Option(envvar="TEMPORAL_ADDRESS")]
+NamespaceOption = Annotated[str, typer.Option(envvar="TEMPORAL_NAMESPACE")]
 EventsOption = Annotated[Path, typer.Option(envvar="EPOCHVANE_EVENTS")]
 DEFAULT_EVENTS = Path(".epochvane/events")
 
@@ -51,20 +60,29 @@ def resolve(run_file: Path, config: ConfigOption) -> None:
 
 
 @app.command()
-def run(run_file: Path, config: ConfigOption, address: AddressOption = "localhost:7233") -> None:
+def run(
+    run_file: Path,
+    config: ConfigOption,
+    address: AddressOption = "localhost:7233",
+    namespace: NamespaceOption = "default",
+) -> None:
     snapshot = _snapshot(run_file, config)
 
     async def start() -> None:
-        handle = await start_run(await connect(address), snapshot)
+        handle = await start_run(await connect(address, namespace), snapshot)
         typer.echo(handle.id)
 
     asyncio.run(start())
 
 
 @app.command()
-def status(workflow_id: str, address: AddressOption = "localhost:7233") -> None:
+def status(
+    workflow_id: str,
+    address: AddressOption = "localhost:7233",
+    namespace: NamespaceOption = "default",
+) -> None:
     async def query() -> None:
-        client = await connect(address)
+        client = await connect(address, namespace)
         result = await client.get_workflow_handle(workflow_id).query(AgentRunWorkflow.status)
         typer.echo(result.model_dump_json(by_alias=True, indent=2))
 
@@ -78,9 +96,10 @@ def decide(
     approve: Annotated[bool, typer.Option("--approve/--reject")],
     comment: str = "",
     address: AddressOption = "localhost:7233",
+    namespace: NamespaceOption = "default",
 ) -> None:
     async def signal() -> None:
-        client = await connect(address)
+        client = await connect(address, namespace)
         await client.get_workflow_handle(workflow_id).signal(
             AgentRunWorkflow.decide, Decision(id=decision_id, approved=approve, comment=comment)
         )
@@ -94,18 +113,45 @@ def worker(
     events: EventsOption = DEFAULT_EVENTS,
     sandbox: SandboxKind = SandboxKind.LOCAL,
     image: str = "epochvane/capsule:dev",
+    sandbox_network: Annotated[str, typer.Option(envvar="EPOCHVANE_SANDBOX_NETWORK")] = "bridge",
+    sandbox_cpus: Annotated[str, typer.Option(envvar="EPOCHVANE_SANDBOX_CPUS")] = DockerLimits.cpus,
+    sandbox_memory: Annotated[
+        str, typer.Option(envvar="EPOCHVANE_SANDBOX_MEMORY")
+    ] = DockerLimits.memory,
+    model_proxy_listen: Annotated[
+        str, typer.Option(envvar="EPOCHVANE_MODEL_PROXY_LISTEN")
+    ] = "127.0.0.1:8788",
+    model_proxy_url: Annotated[str | None, typer.Option(envvar="EPOCHVANE_MODEL_PROXY_URL")] = None,
+    allow_bridge_network: Annotated[
+        bool, typer.Option(envvar="EPOCHVANE_ALLOW_BRIDGE_NETWORK")
+    ] = False,
     address: AddressOption = "localhost:7233",
+    namespace: NamespaceOption = "default",
 ) -> None:
+    proxy_host, proxy_port = _listen_address(model_proxy_listen)
+    if sandbox is SandboxKind.DOCKER:
+        _check_sandbox_network(sandbox_network, allow_bridge_network)
+    if model_proxy_url is None and sandbox is SandboxKind.DOCKER:
+        raise typer.BadParameter(
+            "set --model-proxy-url to an address sandboxes can reach, such as the sandbox "
+            "network's gateway, and bind --model-proxy-listen to it",
+            param_hint="--model-proxy-url",
+        )
+    proxy = ModelProxy(EnvSecretResolver(), model_proxy_url or f"http://{model_proxy_listen}")
+    limits = DockerLimits(cpus=sandbox_cpus, memory=sandbox_memory)
     activities = RunActivities(
         runtimes={"scripted": ScriptedRuntime(), "opencode": OpenCodeRuntime()},
-        sandboxes=_sandboxes(sandbox, image),
-        secrets=EnvSecretResolver(),
+        sandboxes=_sandboxes(sandbox, image, sandbox_network, limits),
         workspaces=workspaces.resolve(),
-        events=JsonlEventStore(events.resolve()),
+        events=JsonlEventStore(events.resolve(), redactor=environment_redactor()),
+        gateway=proxy,
     )
 
     async def serve() -> None:
-        await build_worker(await connect(address), activities).run()
+        engine = build_worker(await connect(address, namespace), activities)
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(proxy.serve(proxy_host, proxy_port))
+            tasks.create_task(engine.run())
 
     asyncio.run(serve())
 
@@ -117,10 +163,11 @@ def serve(
     host: str = "127.0.0.1",
     port: int = 8787,
     address: AddressOption = "localhost:7233",
+    namespace: NamespaceOption = "default",
 ) -> None:
     async def main() -> None:
         api = create_app(
-            await connect(address),
+            await connect(address, namespace),
             YamlConfigurationProvider(*config),
             JsonlEventStore(events.resolve()),
         )
@@ -153,9 +200,36 @@ def logs(
     asyncio.run(tail())
 
 
-def _sandboxes(kind: SandboxKind, image: str) -> SandboxProvider:
+def _listen_address(value: str) -> tuple[str, int]:
+    host, _, port = value.rpartition(":")
+    if not host or not port.isdigit():
+        raise typer.BadParameter(
+            f"expected HOST:PORT, got {value}", param_hint="--model-proxy-listen"
+        )
+    return host.strip("[]"), int(port)
+
+
+def _check_sandbox_network(network: str, allow_bridge: bool) -> None:
+    hint = "see 'Sandbox network' in the README for hardened setups"
+    if network == "host":
+        raise typer.BadParameter(f"sandboxes must not share the host network; {hint}")
+    if network == "bridge" and not allow_bridge:
+        raise typer.BadParameter(
+            "the default 'bridge' network lets sandboxes reach the host's LAN and services; "
+            f"use a dedicated --sandbox-network ({hint}) or pass --allow-bridge-network",
+            param_hint="--sandbox-network",
+        )
+    if not docker_network_exists(network):
+        raise typer.BadParameter(
+            f"docker network {network!r} does not exist", param_hint="--sandbox-network"
+        )
+
+
+def _sandboxes(
+    kind: SandboxKind, image: str, network: str, limits: DockerLimits
+) -> SandboxProvider:
     if kind is SandboxKind.DOCKER:
-        return DockerSandboxProvider(image)
+        return DockerSandboxProvider(image, network, limits)
     return LocalSandboxProvider()
 
 
@@ -172,3 +246,12 @@ def _with_uid(agent_run: AgentRun) -> AgentRun:
         return agent_run
     metadata = agent_run.metadata.model_copy(update={"uid": str(uuid.uuid4())})
     return agent_run.model_copy(update={"metadata": metadata})
+
+
+SECRET_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
+
+
+def environment_redactor(environ: dict[str, str] | None = None) -> Redactor:
+    source = os.environ if environ is None else environ
+    secrets = [value for name, value in source.items() if name.endswith(SECRET_SUFFIXES)]
+    return Redactor().with_secrets(*secrets)

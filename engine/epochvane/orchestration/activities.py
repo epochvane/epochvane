@@ -1,5 +1,5 @@
 from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -18,12 +18,12 @@ from epochvane.agents import (
     planner_prompt,
     reviewer_prompt,
 )
-from epochvane.config import SecretResolver
-from epochvane.events import EventKind, EventSink, RunEvent
-from epochvane.resolution import PLANNER, RunSnapshot
+from epochvane.events import EventKind, EventSink, Redactor, RunEvent
+from epochvane.models import GatewayError, ModelGateway
+from epochvane.resolution import PLANNER, ResolvedRole, RunSnapshot
 from epochvane.runtimes import AgentActivity, AgentRequest, RuntimeAdapter, Shell
 from epochvane.sandboxes import Sandbox, SandboxProvider, SandboxRequest
-from epochvane.scm import Git, Workspace, open_pull_request
+from epochvane.scm import Git, LegacyWorkspaceError, Workspace, open_pull_request
 
 from .contract import Publication, ReviewInput, StepInput, TaskInput
 
@@ -38,15 +38,15 @@ class RunActivities:
         self,
         runtimes: Mapping[str, RuntimeAdapter],
         sandboxes: SandboxProvider,
-        secrets: SecretResolver,
         workspaces: Path,
         events: EventSink,
         git: Git | None = None,
+        gateway: ModelGateway | None = None,
     ) -> None:
         self._events = events
         self._runtimes = runtimes
         self._sandboxes = sandboxes
-        self._secrets = secrets
+        self._gateway = gateway
         self._workspaces = workspaces
         self._git = git or Git()
 
@@ -57,12 +57,15 @@ class RunActivities:
     @activity.defn(name="prepare_workspace")
     async def prepare_workspace(self, snapshot: RunSnapshot) -> Workspace:
         repository = snapshot.project.repository
-        return await self._git.clone(
-            repository.url,
-            repository.default_branch,
-            snapshot.branch,
-            self._workspaces / snapshot.uid,
-        )
+        try:
+            return await self._git.clone(
+                repository.url,
+                repository.default_branch,
+                snapshot.branch,
+                self._workspaces / snapshot.uid,
+            )
+        except LegacyWorkspaceError as error:
+            raise ApplicationError(str(error), non_retryable=True) from error
 
     @activity.defn(name="plan")
     async def plan(self, step: StepInput) -> Plan:
@@ -127,23 +130,47 @@ class RunActivities:
         if runtime is None:
             message = f"unknown runtime adapter {role.runtime.adapter}"
             raise ApplicationError(message, non_retryable=True)
-        credentials = role.provider.credentials
-        request = AgentRequest(
-            role=role_name,
-            prompt=prompt,
-            read_only=role_name != IMPLEMENTER,
-            model=role.model,
-            provider=role.provider,
-            api_key=self._secrets.resolve(credentials.secret_ref) if credentials else None,
-            timeout=AGENT_TIMEOUT,
-            on_activity=partial(self._relay, step, role_name, step_name),
-        )
-        async with self._sandbox(step, role_name, step_name) as (sandbox, shell):
-            return (await runtime.run(request, sandbox, shell)).text
+        async with (
+            self._model_access(step, role) as (endpoint, token),
+            self._sandbox(step, role_name, step_name) as (sandbox, shell),
+        ):
+            mask = Redactor().with_secrets(token) if token else Redactor()
+            request = AgentRequest(
+                role=role_name,
+                prompt=prompt,
+                read_only=role_name != IMPLEMENTER,
+                model=role.model,
+                provider=role.provider,
+                endpoint=endpoint,
+                token=token,
+                timeout=AGENT_TIMEOUT,
+                on_activity=partial(self._relay, step, role_name, step_name, mask),
+            )
+            return mask.text((await runtime.run(request, sandbox, shell)).text)
 
-    async def _relay(self, step: StepInput, role: str, step_name: str, item: AgentActivity) -> None:
+    @asynccontextmanager
+    async def _model_access(
+        self, step: StepInput, role: ResolvedRole
+    ) -> AsyncIterator[tuple[str, str | None]]:
+        if self._gateway is None:
+            if role.provider.credentials:
+                message = f"model provider {role.provider_name} needs the model proxy"
+                raise ApplicationError(message, non_retryable=True)
+            yield role.provider.endpoint, None
+            return
+        lease = self._gateway.lease(step.snapshot.uid, role.provider_name, role.provider)
+        async with AsyncExitStack() as stack:
+            try:
+                access = await stack.enter_async_context(lease)
+            except GatewayError as error:
+                raise ApplicationError(str(error), non_retryable=True) from error
+            yield access.base_url, access.token
+
+    async def _relay(
+        self, step: StepInput, role: str, step_name: str, mask: Redactor, item: AgentActivity
+    ) -> None:
         if item.message.strip():
-            await self._emit(step, f"agent.{item.kind}", item.message, role, step_name)
+            await self._emit(step, f"agent.{item.kind}", mask.text(item.message), role, step_name)
 
     async def _emit(
         self,
@@ -174,6 +201,7 @@ class RunActivities:
             run=step.snapshot.uid,
             step=step_name,
             workspace=step.workspace.path,
+            read_only_paths=(step.workspace.git_dir,),
         )
         sandbox = await self._sandboxes.claim(request)
         try:

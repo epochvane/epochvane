@@ -1,8 +1,11 @@
+import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from epochvane.resources.project import Repository
-from epochvane.scm import Git, Workspace, pull_request_command
+from epochvane.scm import Git, GitError, LegacyWorkspaceError, Workspace, pull_request_command
 
 
 async def test_clone_diff_commit_push(tmp_path, origin):
@@ -34,3 +37,105 @@ def test_pull_request_commands():
     assert command("GitHub")[:4] == ["gh", "pr", "create", "--draft"]
     assert command("GitLab")[:4] == ["glab", "mr", "create", "--draft"]
     assert command("Git") is None
+
+
+def _plant(script: Path, marker: Path) -> str:
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(f"#!/bin/sh\ntouch {marker}\ncat\n")
+    script.chmod(0o755)
+    return str(script)
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+
+
+async def test_git_dir_lives_outside_the_worktree(tmp_path, origin):
+    workspace = await Git().clone(str(origin), "main", "b", tmp_path / "ws")
+    assert workspace.git_dir == str(tmp_path / "ws.git")
+    assert (tmp_path / "ws" / ".git").read_text().strip() == f"gitdir: {tmp_path / 'ws.git'}"
+
+
+async def test_hooks_and_config_in_the_git_dir_do_not_run(tmp_path, origin):
+    git, marker = Git(), tmp_path / "pwned"
+    workspace = await git.clone(str(origin), "main", "b", tmp_path / "ws")
+    hooks = Path(workspace.git_dir) / "hooks"
+    for hook in ("pre-commit", "commit-msg", "post-commit", "pre-push"):
+        _plant(hooks / hook, marker)
+    _git(tmp_path, "--git-dir", workspace.git_dir, "config", "core.hooksPath", str(hooks))
+    _git(tmp_path, "--git-dir", workspace.git_dir, "config", "core.fsmonitor", str(hooks / "fs"))
+    _plant(hooks / "fs", marker)
+
+    (Path(workspace.path) / "new.txt").write_text("hello\n")
+    assert "+hello" in await git.diff(workspace)
+    assert await git.commit(workspace, "Add file")
+    await git.push(workspace)
+    assert not marker.exists(), marker.read_text()
+
+
+async def test_tampered_dot_git_in_the_worktree_is_ignored(tmp_path, origin):
+    git, marker = Git(), tmp_path / "pwned"
+    workspace = await git.clone(str(origin), "main", "b", tmp_path / "ws")
+    worktree = Path(workspace.path)
+    (worktree / ".git").unlink()
+    evil = worktree / ".git"
+    _git(tmp_path, "init", "--quiet", str(evil.parent / "evil"))
+    (worktree / "evil" / ".git").rename(evil)
+    (worktree / "evil").rmdir()
+    _plant(evil / "hooks" / "pre-commit", marker)
+    for key in ("core.fsmonitor", "diff.external", "core.sshCommand"):
+        _git(worktree, "--git-dir", str(evil), "config", key, _plant(tmp_path / key, marker))
+    (worktree / "new.txt").write_text("hello\n")
+
+    assert "+hello" in await git.diff(workspace)
+    commit = await git.commit(workspace, "Add file")
+    await git.push(workspace)
+
+    assert not marker.exists(), marker.read_text()
+    head = subprocess.run(
+        ["git", "--git-dir", workspace.git_dir, "rev-parse", "HEAD"], capture_output=True, text=True
+    )
+    assert head.stdout.strip() == commit
+
+
+async def test_nested_repository_config_does_not_run(tmp_path, origin):
+    git, marker = Git(), tmp_path / "pwned"
+    workspace = await git.clone(str(origin), "main", "b", tmp_path / "ws")
+    nested = Path(workspace.path) / "vendor"
+    _git(tmp_path, "init", "--quiet", str(nested))
+    (nested / ".gitattributes").write_text("* filter=evil\n")
+    (nested / "file.txt").write_text("one\n")
+    _git(nested, "add", ".")
+    _git(nested, "-c", "user.name=x", "-c", "user.email=x@x", "commit", "--quiet", "-m", "x")
+    _git(nested, "config", "filter.evil.clean", _plant(tmp_path / "clean", marker))
+    _git(nested, "config", "core.fsmonitor", _plant(tmp_path / "fs", marker))
+    marker.unlink(missing_ok=True)
+    (nested / "file.txt").write_text("two\n")
+
+    with pytest.raises(GitError, match="nested git repositories: vendor"):
+        await git.diff(workspace)
+    with pytest.raises(GitError, match="nested git repositories: vendor"):
+        await git.commit(workspace, "Add vendor")
+    assert not marker.exists()
+
+
+async def test_legacy_in_tree_git_directory_is_refused(tmp_path, origin):
+    dest = tmp_path / "ws"
+    _git(tmp_path, "clone", "--quiet", str(origin), str(dest))
+    with pytest.raises(LegacyWorkspaceError, match="delete it"):
+        await Git().clone(str(origin), "main", "b", dest)
+
+
+async def test_git_env_pins_the_trusted_git_dir(tmp_path, origin):
+    workspace = await Git().clone(str(origin), "main", "b", tmp_path / "ws")
+    worktree = Path(workspace.path)
+    (worktree / ".git").write_text(f"gitdir: {tmp_path / 'elsewhere'}\n")
+    result = subprocess.run(
+        ["git", "rev-parse", "--absolute-git-dir"],
+        cwd=worktree,
+        env={**os.environ, **workspace.git_env},
+        capture_output=True,
+        text=True,
+    )
+    assert result.stdout.strip() == workspace.git_dir
+    assert workspace.git_env["GIT_CONFIG_KEY_0"] == "core.hooksPath"

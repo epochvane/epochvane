@@ -13,6 +13,7 @@ from epochvane.api import create_app
 from epochvane.api.app import _sse
 from epochvane.config import EnvSecretResolver, YamlConfigurationProvider
 from epochvane.events import JsonlEventStore, RunEvent
+from epochvane.models import ModelProxy
 from epochvane.orchestration import RunActivities, build_worker
 from epochvane.runtimes import ScriptedRuntime
 from epochvane.sandboxes import LocalSandboxProvider
@@ -36,9 +37,9 @@ async def api(env, config_dir, tmp_path):
     activities = RunActivities(
         runtimes={"scripted": ScriptedRuntime()},
         sandboxes=LocalSandboxProvider(),
-        secrets=EnvSecretResolver({}),
         workspaces=tmp_path / "workspaces",
         events=events,
+        gateway=ModelProxy(EnvSecretResolver({}), "http://proxy"),
     )
     app = create_app(env.client, YamlConfigurationProvider(config_dir), events, task_queue=queue)
     async with build_worker(env.client, activities, task_queue=queue):

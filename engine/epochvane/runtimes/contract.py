@@ -41,7 +41,8 @@ class AgentRequest:
     read_only: bool
     model: AgentModelSpec
     provider: ModelProviderSpec
-    api_key: str | None
+    endpoint: str
+    token: str | None
     timeout: timedelta
     on_activity: ActivityHandler = _ignore
 

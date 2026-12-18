@@ -1,3 +1,4 @@
+import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
@@ -56,6 +57,9 @@ class DockerSandboxProvider:
         await self._docker_run("rm", "--force", sandbox.name)
 
     def run_args(self, name: str, request: SandboxRequest) -> list[str]:
+        read_only = [
+            arg for path in request.read_only_paths for arg in ("--volume", f"{path}:{path}:ro")
+        ]
         return [
             "run",
             "--detach",
@@ -85,6 +89,7 @@ class DockerSandboxProvider:
             str(self._limits.pids),
             "--volume",
             f"{request.workspace}:{WORKSPACE}",
+            *read_only,
             "--workdir",
             WORKSPACE,
             self._image,
@@ -97,3 +102,8 @@ class DockerSandboxProvider:
         if check and not result.ok:
             raise SandboxError(f"docker {args[0]} failed: {result.stderr.strip()}")
         return result
+
+
+def docker_network_exists(network: str, docker: str = "docker") -> bool:
+    probe = subprocess.run([docker, "network", "inspect", network], capture_output=True)
+    return probe.returncode == 0

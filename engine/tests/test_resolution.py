@@ -22,7 +22,7 @@ def test_resolves_profile_from_project_default(resolver):
 
     assert snapshot.profile_name == "private-development"
     assert snapshot.roles["implementer"].model_name == "local-coder"
-    assert snapshot.roles["implementer"].provider_name == "mac-studio"
+    assert snapshot.roles["implementer"].provider_name == "gateway"
     assert snapshot.workflow_id == "epochvane/epochvane/uid-1"
 
 
