@@ -23,7 +23,7 @@ from epochvane.orchestration import (
 )
 from epochvane.resolution import RunResolver, RunSnapshot
 from epochvane.resources import AgentRun
-from epochvane.runtimes import AgentReply, ScriptedRuntime
+from epochvane.runtimes import AgentActivity, AgentReply, ScriptedRuntime
 from epochvane.sandboxes import LocalSandboxProvider
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
@@ -45,12 +45,16 @@ class ProxyCallingRuntime(ScriptedRuntime):
 
     async def run(self, request, sandbox, shell):
         self.tokens.append(request.token)
+        await request.on_activity(AgentActivity("text", f"my key is {request.token}"))
         transport = httpx.ASGITransport(app=self.proxy.app)
         async with httpx.AsyncClient(transport=transport) as client:
             headers = {"Authorization": f"Bearer {request.token}"}
             response = await client.get(f"{request.endpoint}/models", headers=headers)
         assert response.status_code == 200
-        return await super().run(request, sandbox, shell)
+        reply = await super().run(request, sandbox, shell)
+        if request.role == "implementer":
+            return AgentReply(text=f"{reply.text}, token {request.token}")
+        return reply
 
 
 class SkepticalRuntime(ScriptedRuntime):
@@ -252,3 +256,4 @@ async def test_model_credentials_never_reach_history_or_events(
     for secret in (key, *runtime.tokens):
         assert secret.encode() not in history
         assert secret not in events
+    assert "my key is [redacted]" in events

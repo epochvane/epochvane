@@ -18,7 +18,7 @@ from epochvane.agents import (
     planner_prompt,
     reviewer_prompt,
 )
-from epochvane.events import EventKind, EventSink, RunEvent
+from epochvane.events import EventKind, EventSink, Redactor, RunEvent
 from epochvane.models import GatewayError, ModelGateway
 from epochvane.resolution import PLANNER, ResolvedRole, RunSnapshot
 from epochvane.runtimes import AgentActivity, AgentRequest, RuntimeAdapter, Shell
@@ -134,6 +134,7 @@ class RunActivities:
             self._model_access(step, role) as (endpoint, token),
             self._sandbox(step, role_name, step_name) as (sandbox, shell),
         ):
+            mask = Redactor().with_secrets(token) if token else Redactor()
             request = AgentRequest(
                 role=role_name,
                 prompt=prompt,
@@ -143,9 +144,9 @@ class RunActivities:
                 endpoint=endpoint,
                 token=token,
                 timeout=AGENT_TIMEOUT,
-                on_activity=partial(self._relay, step, role_name, step_name),
+                on_activity=partial(self._relay, step, role_name, step_name, mask),
             )
-            return (await runtime.run(request, sandbox, shell)).text
+            return mask.text((await runtime.run(request, sandbox, shell)).text)
 
     @asynccontextmanager
     async def _model_access(
@@ -165,9 +166,11 @@ class RunActivities:
                 raise ApplicationError(str(error), non_retryable=True) from error
             yield access.base_url, access.token
 
-    async def _relay(self, step: StepInput, role: str, step_name: str, item: AgentActivity) -> None:
+    async def _relay(
+        self, step: StepInput, role: str, step_name: str, mask: Redactor, item: AgentActivity
+    ) -> None:
         if item.message.strip():
-            await self._emit(step, f"agent.{item.kind}", item.message, role, step_name)
+            await self._emit(step, f"agent.{item.kind}", mask.text(item.message), role, step_name)
 
     async def _emit(
         self,
