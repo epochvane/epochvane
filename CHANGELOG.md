@@ -23,6 +23,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Signed releases: multi-arch OCI sandbox image with SBOM, provenance and cosign keyless
   signature; build provenance attestations for release artefacts.
 - CLI: `validate`, `resolve`, `run`, `status`, `decide`, `worker`, `serve`, `logs`.
+- `--namespace` (`TEMPORAL_NAMESPACE`, default `default`) on `run`, `status`, `decide`, `worker` and
+  `serve` selects the Temporal namespace.
 
 ### Security
 - Run workspaces keep their git directory outside the sandbox mount (`<workspaces>/<uid>.git`), mounted

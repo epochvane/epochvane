@@ -222,6 +222,9 @@ paseo plugin install "$PWD"
 | `epochvane serve -c CONFIG` | Run the HTTP API |
 | `epochvane logs UID [-f]` | Print or follow run events |
 
+Commands that talk to Temporal (`run`, `status`, `decide`, `worker`, `serve`) take `--address`
+(`TEMPORAL_ADDRESS`, default `localhost:7233`) and `--namespace` (`TEMPORAL_NAMESPACE`, default `default`).
+
 ### Worker options
 
 | Option | Environment | Default | Purpose |
@@ -234,6 +237,7 @@ paseo plugin install "$PWD"
 | `--workspaces` | | `.epochvane/workspaces` | Where run workspaces are cloned |
 | `--events` | `EPOCHVANE_EVENTS` | `.epochvane/events` | Run event store |
 | `--address` | `TEMPORAL_ADDRESS` | `localhost:7233` | Temporal frontend |
+| `--namespace` | `TEMPORAL_NAMESPACE` | `default` | Temporal namespace |
 
 ## Sandbox security
 

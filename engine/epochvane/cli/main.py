@@ -33,6 +33,7 @@ app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False)
 
 ConfigOption = Annotated[list[Path], typer.Option("--config", "-c", exists=True)]
 AddressOption = Annotated[str, typer.Option(envvar="TEMPORAL_ADDRESS")]
+NamespaceOption = Annotated[str, typer.Option(envvar="TEMPORAL_NAMESPACE")]
 EventsOption = Annotated[Path, typer.Option(envvar="EPOCHVANE_EVENTS")]
 DEFAULT_EVENTS = Path(".epochvane/events")
 
@@ -56,20 +57,29 @@ def resolve(run_file: Path, config: ConfigOption) -> None:
 
 
 @app.command()
-def run(run_file: Path, config: ConfigOption, address: AddressOption = "localhost:7233") -> None:
+def run(
+    run_file: Path,
+    config: ConfigOption,
+    address: AddressOption = "localhost:7233",
+    namespace: NamespaceOption = "default",
+) -> None:
     snapshot = _snapshot(run_file, config)
 
     async def start() -> None:
-        handle = await start_run(await connect(address), snapshot)
+        handle = await start_run(await connect(address, namespace), snapshot)
         typer.echo(handle.id)
 
     asyncio.run(start())
 
 
 @app.command()
-def status(workflow_id: str, address: AddressOption = "localhost:7233") -> None:
+def status(
+    workflow_id: str,
+    address: AddressOption = "localhost:7233",
+    namespace: NamespaceOption = "default",
+) -> None:
     async def query() -> None:
-        client = await connect(address)
+        client = await connect(address, namespace)
         result = await client.get_workflow_handle(workflow_id).query(AgentRunWorkflow.status)
         typer.echo(result.model_dump_json(by_alias=True, indent=2))
 
@@ -83,9 +93,10 @@ def decide(
     approve: Annotated[bool, typer.Option("--approve/--reject")],
     comment: str = "",
     address: AddressOption = "localhost:7233",
+    namespace: NamespaceOption = "default",
 ) -> None:
     async def signal() -> None:
-        client = await connect(address)
+        client = await connect(address, namespace)
         await client.get_workflow_handle(workflow_id).signal(
             AgentRunWorkflow.decide, Decision(id=decision_id, approved=approve, comment=comment)
         )
@@ -105,6 +116,7 @@ def worker(
         str, typer.Option(envvar="EPOCHVANE_SANDBOX_MEMORY")
     ] = DockerLimits.memory,
     address: AddressOption = "localhost:7233",
+    namespace: NamespaceOption = "default",
 ) -> None:
     limits = DockerLimits(cpus=sandbox_cpus, memory=sandbox_memory)
     activities = RunActivities(
@@ -116,7 +128,7 @@ def worker(
     )
 
     async def serve() -> None:
-        await build_worker(await connect(address), activities).run()
+        await build_worker(await connect(address, namespace), activities).run()
 
     asyncio.run(serve())
 
@@ -128,10 +140,11 @@ def serve(
     host: str = "127.0.0.1",
     port: int = 8787,
     address: AddressOption = "localhost:7233",
+    namespace: NamespaceOption = "default",
 ) -> None:
     async def main() -> None:
         api = create_app(
-            await connect(address),
+            await connect(address, namespace),
             YamlConfigurationProvider(*config),
             JsonlEventStore(events.resolve()),
         )

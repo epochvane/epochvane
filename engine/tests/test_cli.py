@@ -33,6 +33,15 @@ def test_resolve_mints_uid_and_prints_snapshot(examples_dir):
     assert snapshot["profileName"] == "private-development"
 
 
+ENV = (
+    "TEMPORAL_ADDRESS",
+    "TEMPORAL_NAMESPACE",
+    "EPOCHVANE_SANDBOX_NETWORK",
+    "EPOCHVANE_SANDBOX_CPUS",
+    "EPOCHVANE_SANDBOX_MEMORY",
+)
+
+
 class Recorder:
     def __init__(self) -> None:
         self.calls = {}
@@ -48,9 +57,20 @@ class Recorder:
 @pytest.fixture
 def offline(monkeypatch):
     recorder = Recorder()
+    for name in ENV:
+        monkeypatch.delenv(name, raising=False)
 
     async def connect(address, namespace="default"):
         recorder.calls["connect"] = ((address, namespace), {})
+        return Client()
+
+    class Handle:
+        async def signal(self, *_):
+            return None
+
+    class Client:
+        def get_workflow_handle(self, workflow_id):
+            return Handle()
 
     class Worker:
         async def run(self):
@@ -90,3 +110,24 @@ def test_worker_sandbox_options_override_env(offline, tmp_path):
     assert result.exit_code == 0, result.output
     _, network, limits = offline.calls["docker"][0]
     assert (network, limits.cpus, limits.memory) == ("none", "1", "512m")
+
+
+def test_commands_connect_to_the_configured_namespace(offline, tmp_path):
+    worker = ["worker", "--workspaces", str(tmp_path)]
+    decide = ["decide", "wf", "plan-1", "--approve"]
+    for args in (worker, decide):
+        result = runner.invoke(app, args, env={"TEMPORAL_NAMESPACE": "epochvane"})
+        assert result.exit_code == 0, result.output
+        assert offline.calls["connect"][0] == ("localhost:7233", "epochvane")
+
+    result = runner.invoke(app, [*decide, "--namespace", "other"])
+    assert offline.calls["connect"][0] == ("localhost:7233", "other")
+    runner.invoke(app, decide)
+    assert offline.calls["connect"][0] == ("localhost:7233", "default")
+
+
+def test_namespace_option_is_offered_by_every_connecting_command():
+    for command in ("run", "status", "decide", "worker", "serve"):
+        result = runner.invoke(app, [command, "--help"], env={"COLUMNS": "200"})
+        assert "--namespace" in result.output
+        assert "TEMPORAL_NAMESPACE" in result.output
