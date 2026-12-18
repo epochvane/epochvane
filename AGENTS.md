@@ -19,7 +19,8 @@ Lower layers never import higher ones.
 ## Invariants
 - Workflow code is deterministic: no I/O, clocks or randomness outside activities.
 - Secrets are resolved inside activities and never enter workflow payloads or history.
-- Runs execute against the immutable `RunSnapshot`; tool policy is evaluated live and defaults to deny.
+- Runs execute against the immutable `RunSnapshot`; tool policy defaults to deny. Runtimes do not route tool calls through `ToolAccessEvaluator` yet, so never weaken a runtime's own permission config.
+- Events pass through the store's `Redactor`; never write run output anywhere that bypasses it.
 - Git operations (clone, commit, push, PR) are trusted and run on the worker, never inside a sandbox.
 - Agent runtimes only ever touch the run workspace through a `SandboxProvider`.
 - Model credentials stay on the worker. Sandboxes see only the model gateway URL and a per-run token.

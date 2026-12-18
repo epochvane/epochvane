@@ -46,3 +46,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   and that token. The proxy allows only the endpoint's host and path, replaces inbound auth headers,
   refuses redirects, streams SSE and scrubs credentials from upstream errors. Docker workers require
   `--model-proxy-url`. `httpx` is now a runtime dependency.
+- Run events are redacted before they are stored: credential-shaped strings and the values of the
+  worker's secret-named environment variables are masked, so they never reach the API or the Bridge.
+- The README and agent guide now state that tool access policies are not yet enforced inside agent
+  runtimes, and document how to upgrade a worker without failing in-flight runs.

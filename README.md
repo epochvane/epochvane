@@ -16,7 +16,7 @@ It runs standalone with plain YAML files, or on Kubernetes with the same resourc
 | | |
 | --- | --- |
 | **Durable** | Runs are Temporal workflows. Workers can restart and approvals can wait for days without losing progress. |
-| **Governed** | Every run executes against a frozen snapshot of its configuration. Tool access is default-deny. Humans approve the plan and the publish. |
+| **Governed** | Every run executes against a frozen snapshot of its configuration. Humans approve the plan and the publish. Tool access policies are default-deny (enforcement in agent runtimes is in progress). |
 | **Isolated** | Agents only run inside sandboxes. Git and model credentials, pushes and PR creation stay with the trusted worker. |
 | **Verified** | A change is done only when your project's tests pass **and** a reviewer agent approves, within a bounded number of repair rounds. |
 | **Swappable** | Interfaces, configuration, agent runtimes, models, sandboxes and Git hosts sit behind small ports. |
@@ -327,6 +327,19 @@ iptables -I INPUT -s "$SUBNET" -d "$GATEWAY" -p tcp --dport 8788 -j ACCEPT
 Mirror the rules with `ip6tables` or disable IPv6 on the network, persist them with your
 distribution's firewall tooling, and check them from a sandbox (for example, that a LAN address and
 the host's own addresses are unreachable while the proxy and the internet are).
+
+## Operating notes
+
+- **Tool access.** `ToolAccessPolicy` and `CapabilityLease` are resolved into each run's snapshot and
+  evaluated default-deny, but agent runtimes do not route their tool calls through the evaluator yet.
+  Until they do, the OpenCode runtime is limited by its own permissions: planners and reviewers cannot
+  edit or run commands, and web fetches are always denied.
+- **Event redaction.** Credential-shaped strings, and the values of the worker's `*_API_KEY`, `*_TOKEN`,
+  `*_SECRET` and `*_PASSWORD` environment variables, are masked before an event is stored, so they
+  never reach the API or the Paseo Bridge.
+- **Upgrading the worker.** Workflow versioning is not in place yet, so a worker running changed
+  workflow code can fail runs that started on the old code. Before deploying a new worker, let in-flight
+  runs finish (or reject their pending decisions), then upgrade.
 
 ## Development
 
