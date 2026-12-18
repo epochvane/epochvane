@@ -200,6 +200,11 @@ paseo plugin install "$PWD"
 
 ## HTTP API
 
+> [!WARNING]
+> `epochvane serve` has no authentication yet (tracked in #4). Anyone who can reach it can start runs
+> and approve plans and publishes. Keep it bound to loopback (the default `--host 127.0.0.1`) and do
+> not expose it beyond localhost, or behind a shared proxy or network, until authentication lands.
+
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /projects` | Configured projects |
