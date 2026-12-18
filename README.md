@@ -175,7 +175,10 @@ examples/seed-demo-repo.sh
 make image
 temporal server start-dev --headless &
 
-docker network create --internal --subnet 172.30.0.0/24 epochvane-sandbox
+docker network create --internal --subnet 172.30.0.0/24 \
+  -o com.docker.network.bridge.name=epv-sandbox epochvane-sandbox
+sudo iptables -I INPUT -i epv-sandbox -j DROP     # sandboxes reach only the proxy on the host
+sudo iptables -I INPUT -i epv-sandbox -d 172.30.0.1 -p tcp --dport 8788 -j ACCEPT
 export EPOCHVANE_SANDBOX_NETWORK=epochvane-sandbox
 export EPOCHVANE_MODEL_PROXY_LISTEN=172.30.0.1:8788  # the network's gateway address
 export EPOCHVANE_MODEL_PROXY_URL=http://172.30.0.1:8788
@@ -284,49 +287,57 @@ types are planned.
 The proxy listens on `--model-proxy-listen` (default `127.0.0.1:8788`, unreachable from containers).
 With Docker sandboxes, bind it to the sandbox network's gateway address and set `--model-proxy-url`
 to match; the worker refuses to start with Docker sandboxes and no proxy URL. Find the gateway with
-`docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' <network>`. If the host runs a
-firewall on `INPUT`, allow the proxy port from the sandbox subnet. On Docker Desktop, where the
-host cannot bind the network's gateway, this setup does not apply as is.
+`docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' <network>`. On Docker Desktop,
+where the host cannot bind the network's gateway, this setup does not apply as is.
 
 ### Sandbox network
 
 Docker sandboxes join the `bridge` network by default, which can reach everything the host can,
-including its LAN. On a shared host, point `--sandbox-network` at a dedicated network and size
-`--sandbox-cpus` and `--sandbox-memory` for the host. Two setups work well; both are host setup the
-operator applies, and Epochvane does not enforce or verify them.
+including its LAN. On a shared host, give sandboxes a dedicated network and size `--sandbox-cpus` and
+`--sandbox-memory` for the host. The two setups below are host configuration the operator applies;
+Epochvane does not enforce or verify them. Both need host `INPUT` rules: even an `--internal`
+network gives the host an address on its bridge, so without them a sandbox can reach every host
+service listening on all interfaces. Name the bridge interface so the rules can match it.
 
-**(a) Internal network plus the proxy.** For runs that need no downloads. The network has no route
-out; the only thing sandboxes can reach is the proxy on the gateway address.
+**(a) Internal network plus the proxy (recommended).** No internet access; the only thing sandboxes
+can reach is the model proxy on the network's gateway address. Use it for runs whose validation
+needs no downloads.
 
 ```sh
-docker network create --internal --subnet 172.30.0.0/24 epochvane-sandbox
+docker network create --internal --subnet 172.30.0.0/24 \
+  -o com.docker.network.bridge.name=epv-sandbox epochvane-sandbox
+
+iptables -I INPUT -i epv-sandbox -j DROP
+iptables -I INPUT -i epv-sandbox -d 172.30.0.1 -p tcp --dport 8788 -j ACCEPT
+
 epochvane worker --sandbox docker --sandbox-network epochvane-sandbox \
   --model-proxy-listen 172.30.0.1:8788 --model-proxy-url http://172.30.0.1:8788
 ```
 
-**(b) Internet-only egress plus the proxy.** For validation that installs dependencies (`npm ci`, Go
-modules). Use an ordinary bridge network and add host firewall rules that drop private, link-local
-and CGNAT destinations, and every host address except the proxy port. Docker's `DOCKER-USER` chain
-covers forwarded traffic; traffic to the host itself goes through `INPUT`. For example, with
-`iptables` (`-I` inserts at the top, so the accepts are added last):
+**(b) Internet-only egress plus the proxy.** For validation that downloads dependencies (`npm ci`, Go
+modules). Use an ordinary bridge network with the same `INPUT` rules, plus `DOCKER-USER` rules that
+drop private, link-local and CGNAT destinations, allow DNS to a resolver you choose, and accept
+replies on established connections:
 
 ```sh
-SUBNET=172.31.0.0/24 GATEWAY=172.31.0.1 RESOLVER=<dns-resolver-ip>
-docker network create --subnet "$SUBNET" epochvane-egress
+docker network create --subnet 172.31.0.0/24 \
+  -o com.docker.network.bridge.name=epv-egress epochvane-egress
+
+iptables -I INPUT -i epv-egress -j DROP
+iptables -I INPUT -i epv-egress -d 172.31.0.1 -p tcp --dport 8788 -j ACCEPT
 
 for range in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10; do
-  iptables -I DOCKER-USER -s "$SUBNET" -d "$range" -j DROP
+  iptables -I DOCKER-USER -i epv-egress -d "$range" -j DROP
 done
-iptables -I DOCKER-USER -s "$SUBNET" -d "$RESOLVER" -p udp --dport 53 -j ACCEPT   # if needed
-iptables -I DOCKER-USER -s "$SUBNET" -d "$RESOLVER" -p tcp --dport 53 -j ACCEPT
-
-iptables -I INPUT -s "$SUBNET" -j DROP
-iptables -I INPUT -s "$SUBNET" -d "$GATEWAY" -p tcp --dport 8788 -j ACCEPT
+iptables -I DOCKER-USER -i epv-egress -d <resolver-ip> -p udp --dport 53 -j ACCEPT
+iptables -I DOCKER-USER -i epv-egress -d <resolver-ip> -p tcp --dport 53 -j ACCEPT
+iptables -I DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 ```
 
-Mirror the rules with `ip6tables` or disable IPv6 on the network, persist them with your
-distribution's firewall tooling, and check them from a sandbox (for example, that a LAN address and
-the host's own addresses are unreachable while the proxy and the internet are).
+`-I` inserts at the top of a chain, so each accept is added after the drop it must precede. Mirror
+the rules with `ip6tables` or disable IPv6 on the network, persist them with your distribution's
+firewall tooling, and check them from a sandbox: the proxy answers, host services and LAN addresses
+do not, and (in mode b) the internet does.
 
 ## Operating notes
 
