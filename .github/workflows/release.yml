@@ -7,6 +7,11 @@ on:
 permissions:
   contents: write
   packages: write
+  id-token: write
+  attestations: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/epochvane-capsule
 
 jobs:
   release:
@@ -25,7 +30,13 @@ jobs:
           .venv/bin/pip install -e "engine[dev]"
           (cd integrations/paseo && npm ci)
           make dist
+          (cd dist && sha256sum * > SHA256SUMS)
           .venv/bin/python scripts/release.py notes "${GITHUB_REF_NAME}" > release-notes.md
+      - name: Attest artefacts
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -33,15 +44,46 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish sandbox image
+      - id: meta
+        uses: docker/metadata-action@v5
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.title=Epochvane Capsule
+            org.opencontainers.image.description=Sandbox image for Epochvane agent runs
+            org.opencontainers.image.licenses=Apache-2.0
+          annotations: |
+            org.opencontainers.image.title=Epochvane Capsule
+            org.opencontainers.image.description=Sandbox image for Epochvane agent runs
+            org.opencontainers.image.licenses=Apache-2.0
+      - id: build
+        name: Publish sandbox image
         uses: docker/build-push-action@v6
         with:
           context: worker-images/base
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/epochvane-capsule:${{ github.ref_name }}
-            ghcr.io/${{ github.repository_owner }}/epochvane-capsule:latest
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          provenance: mode=max
+          sbom: true
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign image
+        run: cosign sign --yes "${IMAGE}@${{ steps.build.outputs.digest }}"
+      - name: Attest image
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
       - name: GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -20,4 +20,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Run event stream (JSONL store, SSE) and `epochvane logs`.
 - HTTP API (`epochvane serve`) for projects, runs, decisions and events.
 - Epochvane Bridge, a Paseo plugin to start runs, follow live activity, answer decisions and receive notifications.
+- Signed releases: multi-arch OCI sandbox image with SBOM, provenance and cosign keyless
+  signature; build provenance attestations for release artefacts.
 - CLI: `validate`, `resolve`, `run`, `status`, `decide`, `worker`, `serve`, `logs`.

@@ -41,22 +41,22 @@ sequenceDiagram
     participant UI as Paseo · CLI · API
     participant Core as Epochvane workflow
     participant Git as Trusted worker
-    participant Box as Sandbox
+    participant Capsule as Capsule sandbox
     participant AI as Agents and models
 
     You->>UI: "Add a maxLength option to slugify"
     UI->>Core: AgentRun (project, objective)
     Core->>Core: Resolve config into a frozen snapshot
-    Core->>Git: Clone repo onto a epochvane/ branch
-    Core->>Box: Claim sandbox over the workspace
-    Box->>AI: Planner reads the code (read-only)
+    Core->>Git: Clone repo onto an epochvane/ branch
+    Core->>Capsule: Claim sandbox over the workspace
+    Capsule->>AI: Planner reads the code (read-only)
     AI-->>Core: Plan as structured JSON
     Core-->>You: Decision needed: plan-1
     You->>Core: Approve
     loop Until tests pass and review approves (max repair rounds)
-        Box->>AI: Implementer edits the workspace
-        Core->>Box: Run project validation commands
-        Box->>AI: Reviewer checks diff and test output
+        Capsule->>AI: Implementer edits the workspace
+        Core->>Capsule: Run project validation commands
+        Capsule->>AI: Reviewer checks diff and test output
         AI-->>Core: Approved, or issues to repair
     end
     Core-->>You: Decision needed: publish-1
@@ -244,6 +244,19 @@ Versions follow [SemVer](https://semver.org) and changes are recorded in [CHANGE
    engine and plugin versions, dates the changelog, commits and tags `vX.Y.Z`.
 3. `make ship` pushes the tag. CI publishes the sandbox image and a GitHub release with the changelog
    notes.
+
+Every release is signed and attested in CI, with no long-lived keys:
+
+- `ghcr.io/epochvane/epochvane-capsule` is a multi-arch OCI index (amd64, arm64) with OCI annotations,
+  an SBOM and SLSA provenance, signed keylessly with [Sigstore cosign](https://docs.sigstore.dev).
+- The wheel, plugin tarball and `SHA256SUMS` carry GitHub build provenance attestations.
+
+```bash
+cosign verify ghcr.io/epochvane/epochvane-capsule:<version> \
+  --certificate-identity-regexp '^https://github.com/epochvane/epochvane/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify epochvane-<version>-py3-none-any.whl --repo epochvane/epochvane
+```
 
 ## Status
 
