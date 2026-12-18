@@ -22,7 +22,12 @@ from epochvane.orchestration import (
 from epochvane.resolution import RunResolver, RunSnapshot
 from epochvane.resources import AgentRun
 from epochvane.runtimes import OpenCodeRuntime, ScriptedRuntime
-from epochvane.sandboxes import DockerSandboxProvider, LocalSandboxProvider, SandboxProvider
+from epochvane.sandboxes import (
+    DockerLimits,
+    DockerSandboxProvider,
+    LocalSandboxProvider,
+    SandboxProvider,
+)
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False)
 
@@ -94,11 +99,17 @@ def worker(
     events: EventsOption = DEFAULT_EVENTS,
     sandbox: SandboxKind = SandboxKind.LOCAL,
     image: str = "epochvane/capsule:dev",
+    sandbox_network: Annotated[str, typer.Option(envvar="EPOCHVANE_SANDBOX_NETWORK")] = "bridge",
+    sandbox_cpus: Annotated[str, typer.Option(envvar="EPOCHVANE_SANDBOX_CPUS")] = DockerLimits.cpus,
+    sandbox_memory: Annotated[
+        str, typer.Option(envvar="EPOCHVANE_SANDBOX_MEMORY")
+    ] = DockerLimits.memory,
     address: AddressOption = "localhost:7233",
 ) -> None:
+    limits = DockerLimits(cpus=sandbox_cpus, memory=sandbox_memory)
     activities = RunActivities(
         runtimes={"scripted": ScriptedRuntime(), "opencode": OpenCodeRuntime()},
-        sandboxes=_sandboxes(sandbox, image),
+        sandboxes=_sandboxes(sandbox, image, sandbox_network, limits),
         secrets=EnvSecretResolver(),
         workspaces=workspaces.resolve(),
         events=JsonlEventStore(events.resolve()),
@@ -153,9 +164,11 @@ def logs(
     asyncio.run(tail())
 
 
-def _sandboxes(kind: SandboxKind, image: str) -> SandboxProvider:
+def _sandboxes(
+    kind: SandboxKind, image: str, network: str, limits: DockerLimits
+) -> SandboxProvider:
     if kind is SandboxKind.DOCKER:
-        return DockerSandboxProvider(image)
+        return DockerSandboxProvider(image, network, limits)
     return LocalSandboxProvider()
 
 

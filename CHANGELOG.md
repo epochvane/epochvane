@@ -30,3 +30,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   fsmonitor disabled, and refuses to stage nested repositories, so an agent can no longer run code on
   the worker through `.git` hooks, config or a tampered `.git` pointer. Pull request tooling gets the
   same pinned git environment. Workspaces from older versions are refused with a clear error.
+- `epochvane worker --sandbox-network`, `--sandbox-cpus` and `--sandbox-memory`
+  (`EPOCHVANE_SANDBOX_NETWORK`, `EPOCHVANE_SANDBOX_CPUS`, `EPOCHVANE_SANDBOX_MEMORY`) choose the Docker
+  network and resource limits for sandboxes instead of always using `bridge`.

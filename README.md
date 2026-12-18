@@ -222,6 +222,19 @@ paseo plugin install "$PWD"
 | `epochvane serve -c CONFIG` | Run the HTTP API |
 | `epochvane logs UID [-f]` | Print or follow run events |
 
+### Worker options
+
+| Option | Environment | Default | Purpose |
+| --- | --- | --- | --- |
+| `--sandbox local\|docker` | | `local` | Sandbox provider |
+| `--image` | | `epochvane/capsule:dev` | Docker sandbox image |
+| `--sandbox-network` | `EPOCHVANE_SANDBOX_NETWORK` | `bridge` | Docker network sandboxes join |
+| `--sandbox-cpus` | `EPOCHVANE_SANDBOX_CPUS` | `2` | CPU limit per sandbox |
+| `--sandbox-memory` | `EPOCHVANE_SANDBOX_MEMORY` | `4g` | Memory limit per sandbox |
+| `--workspaces` | | `.epochvane/workspaces` | Where run workspaces are cloned |
+| `--events` | `EPOCHVANE_EVENTS` | `.epochvane/events` | Run event store |
+| `--address` | `TEMPORAL_ADDRESS` | `localhost:7233` | Temporal frontend |
+
 ## Sandbox security
 
 Each run's repository is cloned with its git directory beside the worktree (`<workspaces>/<uid>.git`),
@@ -231,6 +244,10 @@ hooks or config. The worker always runs git with an explicit `--git-dir` and `--
 fsmonitor disabled and submodules ignored, so nothing an agent writes into the worktree (a `.git`
 file or directory, a nested repository) is ever executed on the host. Workspaces created by older
 versions, with a `.git` directory inside the worktree, are refused; delete them and start the run again.
+
+Docker sandboxes join the `bridge` network by default, which can reach everything the host can,
+including its LAN. On a shared host, point `--sandbox-network` at a dedicated network and size
+`--sandbox-cpus` and `--sandbox-memory` for the host.
 
 ## Development
 
