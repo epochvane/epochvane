@@ -4,6 +4,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       actions:
         patterns: ["*"]
@@ -11,11 +13,26 @@ updates:
     directory: /engine
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+      semver-major-days: 30
   - package-ecosystem: npm
     directory: /integrations/paseo
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+      semver-major-days: 30
+    ignore:
+      - dependency-name: react
+      - dependency-name: react-native
+      - dependency-name: "@types/react"
   - package-ecosystem: docker
     directory: /worker-images/base
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: node
+        update-types: [version-update:semver-major]
