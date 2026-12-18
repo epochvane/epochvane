@@ -28,6 +28,7 @@ from epochvane.resolution import RunResolver, RunSnapshot
 from epochvane.resources import AgentRun
 from epochvane.runtimes import AgentActivity, AgentReply, ScriptedRuntime
 from epochvane.sandboxes import LocalSandboxProvider
+from epochvane.scm import GitError
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
 
@@ -382,3 +383,28 @@ async def test_guidance_at_the_publish_gate_applies_feedback_before_publishing(
     assert [r.task_id for r in status.results] == ["task-01", "feedback-01"]
     assert "Add a changelog entry" in runtime.prompts["implementer"][-1]
     assert status.publication.pushed
+
+
+async def test_unopened_change_request_is_reported(
+    env, make_worker, snapshot_for, origin, event_store, monkeypatch
+):
+    async def refuse(*_args, **_kwargs):
+        raise GitError("glab failed: no GitLab Projects found from remotes")
+
+    monkeypatch.setattr("epochvane.orchestration.activities.open_pull_request", refuse)
+    snapshot = snapshot_for()
+    async with make_worker() as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await answer(handle, "plan-1")
+        await answer(handle, "publish-1")
+        status = await handle.result()
+
+    assert status.phase == Phase.COMPLETED
+    assert status.publication.pushed
+    assert status.publication.url is None
+    assert "no GitLab Projects" in status.publication.error
+    assert "EPOCHVANE.md" in branch_files(origin, snapshot.branch)
+    assert any(
+        e.kind == "publication" and "not opened" in e.message
+        for e in event_store.read(snapshot.uid)
+    )

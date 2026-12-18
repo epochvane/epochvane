@@ -21,7 +21,12 @@ export const runStatus = z.object({
   phase: z.string(),
   pendingDecision: z.object({ id: z.string(), summary: z.string() }).nullable(),
   publication: z
-    .object({ branch: z.string(), pushed: z.boolean(), url: z.string().nullable() })
+    .object({
+      branch: z.string(),
+      pushed: z.boolean(),
+      url: z.string().nullable(),
+      error: z.string().nullish(),
+    })
     .nullable(),
 });
 export type RunStatus = z.infer<typeof runStatus>;
@@ -38,4 +43,9 @@ export const runEvent = z.object({
 });
 export type RunEvent = z.infer<typeof runEvent>;
 
-export const TERMINAL_PHASES = ["Completed", "Rejected", "Failed", "Stopped"] as const;
+export const TERMINAL_PHASES = [
+  "Completed",
+  "Rejected",
+  "Failed",
+  "Stopped",
+] as const;

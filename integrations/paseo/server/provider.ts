@@ -58,23 +58,33 @@ interface Session {
 
 type Emit = (event: ProviderEvent) => void;
 
-export function createEpochvaneProvider(deps: ProviderDeps): ProviderRegistration {
+export function createEpochvaneProvider(
+  deps: ProviderDeps,
+): ProviderRegistration {
   return {
     id: "epochvane",
     label: "Epochvane",
-    description: "Durable, governed agent runs: plan, approve, implement, review and publish",
+    description:
+      "Durable, governed agent runs: plan, approve, implement, review and publish",
     icon: "icon.svg",
     async status() {
       try {
         await deps.api.get("/projects");
         return { available: true };
       } catch (error) {
-        return { available: false, diagnostic: `Epochvane API unreachable: ${message(error)}` };
+        return {
+          available: false,
+          diagnostic: `Epochvane API unreachable: ${message(error)}`,
+        };
       }
     },
     async connect(request) {
-      if (!request.versions.includes(1)) throw new Error("Provider protocol version 1 is required");
-      const capabilities = negotiateProviderCapabilities(request.capabilities, CAPABILITIES);
+      if (!request.versions.includes(1))
+        throw new Error("Provider protocol version 1 is required");
+      const capabilities = negotiateProviderCapabilities(
+        request.capabilities,
+        CAPABILITIES,
+      );
       return new Connection(deps, capabilities).handle;
     },
   };
@@ -95,7 +105,10 @@ class Connection {
       capabilities,
       send: async (input) => {
         if (this.closed) throw new Error("Provider connection is closed");
-        queueMicrotask(() => void this.dispatch(input).catch((error) => this.fail(input, error)));
+        queueMicrotask(
+          () =>
+            void this.dispatch(input).catch((error) => this.fail(input, error)),
+        );
       },
       onEvent: (listener) => {
         this.listeners.add(listener);
@@ -103,7 +116,8 @@ class Connection {
       },
       close: async () => {
         this.closed = true;
-        for (const session of this.sessions.values()) session.active?.abort.abort();
+        for (const session of this.sessions.values())
+          session.active?.abort.abort();
         this.sessions.clear();
         this.listeners.clear();
       },
@@ -128,7 +142,11 @@ class Connection {
       case "session.prompt":
         return this.prompt(this.session(input.sessionId), input.prompt);
       case "session.permission":
-        return this.answer(this.session(input.sessionId), input.permissionId, input.response);
+        return this.answer(
+          this.session(input.sessionId),
+          input.permissionId,
+          input.response,
+        );
       case "session.interrupt":
         await this.stop(this.session(input.sessionId));
         this.emit({ type: "request.completed", requestId: input.requestId });
@@ -144,15 +162,25 @@ class Connection {
       }
       default:
         if ("requestId" in input) {
-          const error = { message: `${input.type} is not supported by Epochvane` };
-          this.emit({ type: "request.failed", requestId: input.requestId, error });
+          const error = {
+            message: `${input.type} is not supported by Epochvane`,
+          };
+          this.emit({
+            type: "request.failed",
+            requestId: input.requestId,
+            error,
+          });
         }
     }
   }
 
-  private async open(input: Extract<ProviderInput, { type: "session.open" }>): Promise<void> {
+  private async open(
+    input: Extract<ProviderInput, { type: "session.open" }>,
+  ): Promise<void> {
     const saved = restore(input.persistence);
-    const projects = await this.deps.api.get<Project[]>("/projects").catch(() => []);
+    const projects = await this.deps.api
+      .get<Project[]>("/projects")
+      .catch(() => []);
     const option = input.config.providerOptions?.project;
     const chosen = typeof option === "string" ? option : saved.project;
     const session: Session = {
@@ -160,7 +188,9 @@ class Connection {
       cwd: input.config.cwd,
       projects,
       runs: saved.runs,
-      project: chosen ?? matchProject(projects, await this.deps.origin(input.config.cwd)),
+      project:
+        chosen ??
+        matchProject(projects, await this.deps.origin(input.config.cwd)),
     };
     this.sessions.set(session.id, session);
     this.emit({
@@ -173,9 +203,17 @@ class Connection {
       title: input.config.title,
       cwd: session.cwd,
     });
-    this.emit({ type: "session.config", sessionId: session.id, config: config(session) });
+    this.emit({
+      type: "session.config",
+      sessionId: session.id,
+      config: config(session),
+    });
     const resume = await this.history(session, input.history === "replay");
-    this.emit({ type: "session.ready", requestId: input.requestId, sessionId: session.id });
+    this.emit({
+      type: "session.ready",
+      requestId: input.requestId,
+      sessionId: session.id,
+    });
     if (resume) await this.resume(session, resume.run, resume.after);
   }
 
@@ -190,22 +228,40 @@ class Connection {
         .events(run, { after: 0, follow: false }, (event) => events.push(event))
         .catch(() => undefined);
       for (const event of events) {
-        if (event.kind === "request") session.objective = event.message.split(FOLLOW_UP)[0];
+        if (event.kind === "request")
+          session.objective = event.message.split(FOLLOW_UP)[0];
         const item = replay ? timelineItem(event) : null;
         if (item)
-          this.emit({ type: "timeline.item", sessionId: session.id, item, timestamp: event.at });
+          this.emit({
+            type: "timeline.item",
+            sessionId: session.id,
+            item,
+            timestamp: event.at,
+          });
       }
-      const terminal = events.some((e) => e.kind === "phase" && isTerminal(e.message));
+      const terminal = events.some(
+        (e) => e.kind === "phase" && isTerminal(e.message),
+      );
       last = { run, after: events.at(-1)?.seq ?? 0, terminal };
     }
     return last && !last.terminal ? last : undefined;
   }
 
-  private async resume(session: Session, run: RunRef, after: number): Promise<void> {
+  private async resume(
+    session: Session,
+    run: RunRef,
+    after: number,
+  ): Promise<void> {
     this.startTurn(session, run, `resume-${run.uid}`, after);
-    const status = await this.deps.api.get<RunStatus>(runPath(run)).catch(() => undefined);
+    const status = await this.deps.api
+      .get<RunStatus>(runPath(run))
+      .catch(() => undefined);
     if (status?.pendingDecision) {
-      this.requestPermission(session, status.pendingDecision.id, status.pendingDecision.summary);
+      this.requestPermission(
+        session,
+        status.pendingDecision.id,
+        status.pendingDecision.summary,
+      );
     }
   }
 
@@ -213,16 +269,25 @@ class Connection {
     session: Session,
     prompt: Extract<ProviderInput, { type: "session.prompt" }>["prompt"],
   ): Promise<void> {
-    const reply = (result: Extract<ProviderEvent, { type: "session.prompt_result" }>["result"]) =>
+    const reply = (
+      result: Extract<
+        ProviderEvent,
+        { type: "session.prompt_result" }
+      >["result"],
+    ) =>
       this.emit({
         type: "session.prompt_result",
         sessionId: session.id,
         clientMessageId: prompt.clientMessageId,
         result,
       });
-    const text = prompt.input.type === "message" ? contentText(prompt.input.content) : "";
+    const text =
+      prompt.input.type === "message" ? contentText(prompt.input.content) : "";
     if (!text)
-      return reply({ type: "failed", error: { message: "Send a message describing the work" } });
+      return reply({
+        type: "failed",
+        error: { message: "Send a message describing the work" },
+      });
 
     const active = session.active;
     if (active && (await this.guide(session, active, text, prompt))) {
@@ -236,8 +301,11 @@ class Connection {
     }
     const project = session.project;
     if (!project) {
-      const choices = session.projects.map((p) => p.name).join(", ") || "none configured";
-      const error = { message: `Choose an Epochvane project in the composer (${choices})` };
+      const choices =
+        session.projects.map((p) => p.name).join(", ") || "none configured";
+      const error = {
+        message: `Choose an Epochvane project in the composer (${choices})`,
+      };
       return reply({ type: "failed", error });
     }
     const run = await this.deps.api.post<RunRef>("/runs", {
@@ -296,11 +364,26 @@ class Connection {
     return true;
   }
 
-  private startTurn(session: Session, run: RunRef, turnId: string, after: number): void {
+  private startTurn(
+    session: Session,
+    run: RunRef,
+    turnId: string,
+    after: number,
+  ): void {
     session.active?.abort.abort();
-    const active: ActiveRun = { run, turnId, after, abort: new AbortController() };
+    const active: ActiveRun = {
+      run,
+      turnId,
+      after,
+      abort: new AbortController(),
+    };
     session.active = active;
-    this.emit({ type: "session.turn", sessionId: session.id, turnId, state: "started" });
+    this.emit({
+      type: "session.turn",
+      sessionId: session.id,
+      turnId,
+      state: "started",
+    });
     void this.follow(session, active);
   }
 
@@ -320,22 +403,38 @@ class Connection {
     }
   }
 
-  private async observe(session: Session, active: ActiveRun, event: RunEvent): Promise<void> {
+  private async observe(
+    session: Session,
+    active: ActiveRun,
+    event: RunEvent,
+  ): Promise<void> {
     if (event.seq <= active.after || session.active !== active) return;
     active.after = event.seq;
     const item = timelineItem(event);
     if (item)
-      this.emit({ type: "timeline.item", sessionId: session.id, item, timestamp: event.at });
+      this.emit({
+        type: "timeline.item",
+        sessionId: session.id,
+        item,
+        timestamp: event.at,
+      });
     if (event.kind === "decision.requested" && event.step) {
       this.requestPermission(session, event.step, event.message);
-    } else if (event.kind === "decision.answered" && event.step === active.permission) {
+    } else if (
+      event.kind === "decision.answered" &&
+      event.step === active.permission
+    ) {
       this.resolvePermission(session, active);
     } else if (event.kind === "phase" && isTerminal(event.message)) {
       await this.finish(session, active, event.message);
     }
   }
 
-  private requestPermission(session: Session, decisionId: string, summary: string): void {
+  private requestPermission(
+    session: Session,
+    decisionId: string,
+    summary: string,
+  ): void {
     const active = session.active;
     if (!active || active.permission === decisionId) return;
     active.permission = decisionId;
@@ -359,7 +458,12 @@ class Connection {
             behavior: "allow",
             variant: "primary",
           },
-          { id: "reject", label: "Reject", behavior: "deny", variant: "danger" },
+          {
+            id: "reject",
+            label: "Reject",
+            behavior: "deny",
+            variant: "danger",
+          },
         ],
       },
     });
@@ -382,7 +486,8 @@ class Connection {
   ): Promise<void> {
     const active = session.active;
     if (!active || active.permission !== permissionId) return;
-    const feedback = response.behavior === "deny" ? response.message?.trim() : undefined;
+    const feedback =
+      response.behavior === "deny" ? response.message?.trim() : undefined;
     if (feedback) {
       await this.deps.api.post(`${runPath(active.run)}/messages`, {
         text: feedback,
@@ -390,7 +495,10 @@ class Connection {
       });
     } else {
       const path = `${runPath(active.run)}/decisions/${encodeURIComponent(permissionId)}`;
-      await this.deps.api.post(path, { approved: response.behavior === "allow", comment: "" });
+      await this.deps.api.post(path, {
+        approved: response.behavior === "allow",
+        comment: "",
+      });
     }
     this.resolvePermission(session, active);
   }
@@ -403,15 +511,29 @@ class Connection {
     });
   }
 
-  private async finish(session: Session, active: ActiveRun, phase: string): Promise<void> {
+  private async finish(
+    session: Session,
+    active: ActiveRun,
+    phase: string,
+  ): Promise<void> {
     active.abort.abort();
     this.resolvePermission(session, active);
     session.active = undefined;
-    const status = await this.deps.api.get<RunStatus>(runPath(active.run)).catch(() => undefined);
+    const status = await this.deps.api
+      .get<RunStatus>(runPath(active.run))
+      .catch(() => undefined);
     const metrics = runMetrics(phase, status);
-    const base = { type: "session.turn" as const, sessionId: session.id, turnId: active.turnId };
+    const base = {
+      type: "session.turn" as const,
+      sessionId: session.id,
+      turnId: active.turnId,
+    };
     if (phase === "Failed") {
-      this.emit({ ...base, state: "failed", error: { message: "The run failed" } });
+      this.emit({
+        ...base,
+        state: "failed",
+        error: { message: "The run failed" },
+      });
     } else if (phase === "Stopped") {
       this.emit({ ...base, state: "canceled" });
     } else {
@@ -428,9 +550,18 @@ class Connection {
   ): void {
     const project = input.changes.providerOptions?.project;
     if (project !== undefined) {
-      if (project !== null && !session.projects.some((p) => p.name === project)) {
-        const error = { message: `Unknown Epochvane project: ${String(project)}` };
-        this.emit({ type: "request.failed", requestId: input.requestId, error });
+      if (
+        project !== null &&
+        !session.projects.some((p) => p.name === project)
+      ) {
+        const error = {
+          message: `Unknown Epochvane project: ${String(project)}`,
+        };
+        this.emit({
+          type: "request.failed",
+          requestId: input.requestId,
+          error,
+        });
         return;
       }
       session.project = project === null ? undefined : String(project);
@@ -440,7 +571,11 @@ class Connection {
         persistence: persistence(session),
       });
     }
-    this.emit({ type: "session.config", sessionId: session.id, config: config(session) });
+    this.emit({
+      type: "session.config",
+      sessionId: session.id,
+      config: config(session),
+    });
     this.emit({ type: "request.completed", requestId: input.requestId });
   }
 
@@ -453,7 +588,11 @@ class Connection {
   private fail(input: ProviderInput, error: unknown): void {
     const details = { message: message(error) };
     if ("requestId" in input) {
-      this.emit({ type: "request.failed", requestId: input.requestId, error: details });
+      this.emit({
+        type: "request.failed",
+        requestId: input.requestId,
+        error: details,
+      });
     } else if (input.type === "session.prompt") {
       this.emit({
         type: "session.prompt_result",
@@ -501,12 +640,19 @@ function config(session: Session): ProviderConfigState {
 
 function persistence(session: Session): ProviderPersistence {
   const runs = session.runs.map(({ namespace, uid }) => ({ namespace, uid }));
-  return { version: 1, data: { runs, ...(session.project ? { project: session.project } : {}) } };
+  return {
+    version: 1,
+    data: { runs, ...(session.project ? { project: session.project } : {}) },
+  };
 }
 
-function restore(saved?: ProviderPersistence): { runs: RunRef[]; project?: string } {
+function restore(saved?: ProviderPersistence): {
+  runs: RunRef[];
+  project?: string;
+} {
   const data = saved?.data;
-  if (!data || typeof data !== "object" || Array.isArray(data)) return { runs: [] };
+  if (!data || typeof data !== "object" || Array.isArray(data))
+    return { runs: [] };
   const runs = Array.isArray(data.runs)
     ? data.runs.flatMap((run) =>
         run &&
@@ -518,7 +664,10 @@ function restore(saved?: ProviderPersistence): { runs: RunRef[]; project?: strin
           : [],
       )
     : [];
-  return { runs, ...(typeof data.project === "string" ? { project: data.project } : {}) };
+  return {
+    runs,
+    ...(typeof data.project === "string" ? { project: data.project } : {}),
+  };
 }
 
 function contentText(content: readonly ProviderContent[]): string {
@@ -549,12 +698,24 @@ function objective(text: string, previous?: string): string {
 
 function runMetrics(phase: string, status?: RunStatus): ProviderMetric[] {
   const metrics: ProviderMetric[] = [
-    { label: "Outcome", value: phase, tone: phase === "Completed" ? "ok" : "warning" },
+    {
+      label: "Outcome",
+      value: phase,
+      tone: phase === "Completed" ? "ok" : "warning",
+    },
   ];
   const publication = status?.publication;
   if (publication) {
     metrics.push({ label: "Branch", value: publication.branch });
-    if (publication.url) metrics.push({ label: "Change request", value: publication.url });
+    if (publication.url)
+      metrics.push({ label: "Change request", value: publication.url });
+    if (publication.error) {
+      metrics.push({
+        label: "Change request",
+        value: "not opened",
+        tone: "warning",
+      });
+    }
   }
   return metrics;
 }
@@ -570,6 +731,8 @@ function message(error: unknown): string {
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
-    signal.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true });
+    signal.addEventListener("abort", () => (clearTimeout(timer), resolve()), {
+      once: true,
+    });
   });
 }

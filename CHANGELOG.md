@@ -22,6 +22,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   removed.
 - `GET /projects` returns each project's name and repository.
 
+### Fixed
+- Opening a pull or merge request names the repository explicitly (`--repo`), so `gh` and `glab`
+  no longer depend on discovering it from the trusted git directory's remotes.
+- A retried publish no longer reports "not pushed" when the commit was made on the first attempt.
+- A change request that cannot be opened is reported in the publication (`error`) and as an event,
+  instead of failing silently.
+- Following run events sends a keep-alive every 15 seconds, so idle streams are not dropped by
+  client timeouts.
+
 ### Security
 - Workflow actions are pinned to commit SHAs, CI runs with a read-only token, and checkouts do not
   keep credentials. Dependabot watches actions, Python, npm and image dependencies.

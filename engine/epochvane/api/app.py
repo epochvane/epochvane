@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 from collections.abc import AsyncIterator, Awaitable
 
@@ -175,10 +176,26 @@ async def _iterate(items: list[RunEvent]) -> AsyncIterator[RunEvent]:
         yield item
 
 
-async def _sse(source: AsyncIterator[RunEvent]) -> AsyncIterator[str]:
-    async for event in source:
-        data = event.model_dump_json(by_alias=True)
-        yield f"id: {event.seq}\nevent: {event.kind}\ndata: {data}\n\n"
+async def _sse(source: AsyncIterator[RunEvent], keepalive: float = 15.0) -> AsyncIterator[str]:
+    events = aiter(source)
+    pending: asyncio.Future[RunEvent] | None = None
+    try:
+        while True:
+            pending = pending or asyncio.ensure_future(anext(events))
+            done, _ = await asyncio.wait({pending}, timeout=keepalive)
+            if not done:
+                yield ": ping\n\n"
+                continue
+            try:
+                event = pending.result()
+            except StopAsyncIteration:
+                return
+            pending = None
+            data = event.model_dump_json(by_alias=True)
+            yield f"id: {event.seq}\nevent: {event.kind}\ndata: {data}\n\n"
+    finally:
+        if pending is not None:
+            pending.cancel()
 
 
 def _workflow_id(namespace: str, uid: str) -> str:

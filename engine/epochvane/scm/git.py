@@ -75,6 +75,10 @@ class Git:
         await self._run(workspace, "commit", "--no-verify", "--message", message, config=_IDENTITY)
         return (await self._run(workspace, "rev-parse", "HEAD")).strip()
 
+    async def unpublished(self, workspace: Workspace) -> str | None:
+        head = (await self._run(workspace, "rev-parse", "HEAD")).strip()
+        return None if head == workspace.base else head
+
     async def push(self, workspace: Workspace) -> None:
         await self._run(
             workspace, "push", "--no-verify", "--set-upstream", "origin", workspace.branch
