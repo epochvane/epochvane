@@ -26,6 +26,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - `--namespace` (`TEMPORAL_NAMESPACE`, default `default`) on `run`, `status`, `decide`, `worker` and
   `serve` selects the Temporal namespace.
 
+### Changed
+- Epochvane Bridge requires Paseo `>=0.21.4` (was `>=0.21.6`) and is typechecked against the 0.21.4
+  plugin API, which it fully supports.
+
 ### Security
 - Run workspaces keep their git directory outside the sandbox mount (`<workspaces>/<uid>.git`), mounted
   read-only into Docker sandboxes. Host git always uses the trusted git directory with hooks and
