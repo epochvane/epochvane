@@ -1,4 +1,4 @@
-FROM node:24-slim
+FROM node:25-slim
 
 ARG OPENCODE_VERSION=1.18.29
 
