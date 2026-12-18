@@ -4,7 +4,6 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 *.egg-info/
-plan.md
 .epochvane/
 dist/
 *.tgz
