@@ -4,6 +4,9 @@ from typing import Any, Literal
 from epochvane.resources.base import Model
 
 EventKind = Literal[
+    "request",
+    "guidance",
+    "interrupted",
     "phase",
     "decision.requested",
     "decision.answered",

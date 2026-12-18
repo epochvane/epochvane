@@ -1,5 +1,5 @@
 import { type PluginSurfaceProps, useSettings } from "@getpaseo/plugin/client";
-import { SettingsCard, SettingsInput, SettingsSection, SettingsSwitch } from "@getpaseo/plugin/client/ui";
+import { SettingsCard, SettingsInput, SettingsSection } from "@getpaseo/plugin/client/ui";
 import { Text } from "react-native";
 import { settingsDefinition } from "../shared/epochvane";
 
@@ -20,10 +20,11 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
           onChangeText={(apiUrl) => void save({ apiUrl: apiUrl.trim() })}
           error={settings.saveError ? String(settings.saveError) : undefined}
         />
-        <SettingsSwitch
-          label="Notify on pending decisions"
-          value={settings.values.notify}
-          onValueChange={(notify) => void save({ notify })}
+        <SettingsInput
+          label="Namespace"
+          hint="Namespace new runs are created in"
+          initialValue={settings.values.namespace}
+          onChangeText={(namespace) => void save({ namespace: namespace.trim() })}
         />
       </SettingsCard>
     </SettingsSection>

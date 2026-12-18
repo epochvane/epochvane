@@ -200,13 +200,26 @@ scripted runtime.
 
 ### Paseo
 
-`integrations/paseo` is Epochvane Bridge, a Paseo plugin. Install it on your daemon, set the API URL in its Connection
-settings, and use the Epochvane sidebar entry to start runs, watch live activity and answer decisions.
+`integrations/paseo` is Epochvane Bridge, a Paseo plugin that adds **Epochvane as an agent
+provider**. Each run is a normal Paseo chat:
+
+- Pick **Epochvane** as the agent in a workspace. The project is matched from the workspace's git
+  remote, or chosen in the composer.
+- Your first message is the request. Agent output, tool use, validation and review stream into the
+  chat, and plan and publish approvals appear as Paseo permission prompts.
+- **Steer** at any time. A message while the agent works is added as guidance to every later step;
+  sending it as a steer interrupts the current step and restarts it with your guidance. A message
+  while a plan or publish decision is pending revises it instead: the plan is redrawn, or your
+  feedback is applied before publishing is asked again.
+- **Stop** ends the run. A message after a run finishes starts a follow-up run in the same chat.
+- Chats survive restarts: reopening replays the run and resumes a run that is still going.
 
 ```sh
 cd integrations/paseo && npm install && npm run typecheck
 paseo plugin install "$PWD"
 ```
+
+Set the API URL (and namespace) under the plugin's Connection settings.
 
 ## HTTP API
 
@@ -222,7 +235,9 @@ paseo plugin install "$PWD"
 | `GET /runs` | Recent runs with status |
 | `GET /runs/{ns}/{uid}` | Run status |
 | `POST /runs/{ns}/{uid}/decisions/{id}` | Answer a decision `{approved, comment}` |
-| `GET /runs/{ns}/{uid}/events` | Server-sent event stream |
+| `POST /runs/{ns}/{uid}/messages` | Send guidance `{text, interrupt?, clientMessageId?}`; revises a pending decision |
+| `POST /runs/{ns}/{uid}/stop` | Stop the run |
+| `GET /runs/{ns}/{uid}/events` | Server-sent events; `?after=N`, `?follow=false` to read and close |
 
 ## CLI
 
@@ -233,11 +248,13 @@ paseo plugin install "$PWD"
 | `epochvane run RUN -c CONFIG` | Start a run and print its workflow id |
 | `epochvane status ID` | Show run phase, progress and pending decision |
 | `epochvane decide ID DECISION --approve/--reject` | Answer a pending decision |
+| `epochvane guide ID TEXT [--interrupt]` | Steer a run; `--interrupt` restarts the running step |
+| `epochvane stop ID` | Stop a run |
 | `epochvane worker [--sandbox local\|docker]` | Run the engine worker |
 | `epochvane serve -c CONFIG` | Run the HTTP API |
 | `epochvane logs UID [-f]` | Print or follow run events |
 
-Commands that talk to Temporal (`run`, `status`, `decide`, `worker`, `serve`) take `--address`
+Commands that talk to Temporal (`run`, `status`, `decide`, `guide`, `stop`, `worker`, `serve`) take `--address`
 (`TEMPORAL_ADDRESS`, default `localhost:7233`) and `--namespace` (`TEMPORAL_NAMESPACE`, default `default`).
 
 ### Worker options

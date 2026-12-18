@@ -33,10 +33,18 @@ async def run_process(
             collect, timeout.total_seconds() if timeout else None
         )
     except TimeoutError:
-        process.kill()
-        await process.wait()
+        await _kill(process)
         return ExecResult(exit_code=TIMEOUT_EXIT_CODE, stdout="", stderr="timed out")
+    except asyncio.CancelledError:
+        await _kill(process)
+        raise
     return ExecResult(exit_code=await process.wait(), stdout=stdout, stderr=stderr)
+
+
+async def _kill(process: asyncio.subprocess.Process) -> None:
+    if process.returncode is None:
+        process.kill()
+    await process.wait()
 
 
 async def _lines(stream: asyncio.StreamReader | None, on_line: LineHandler | None) -> str:

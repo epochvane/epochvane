@@ -1,0 +1,575 @@
+import {
+  negotiateProviderCapabilities,
+  type ProviderConfigState,
+  type ProviderConnection,
+  type ProviderContent,
+  type ProviderEvent,
+  type ProviderInput,
+  type ProviderMetric,
+  type ProviderPermissionResponse,
+  type ProviderPersistence,
+  type ProviderRegistration,
+} from "@getpaseo/plugin/server/provider";
+import { randomUUID } from "node:crypto";
+import {
+  type Project,
+  type RunEvent,
+  type RunRef,
+  type RunStatus,
+  TERMINAL_PHASES,
+} from "../shared/epochvane";
+import { ApiError, type EpochvaneApi, runPath } from "./api";
+import { matchProject } from "./projects";
+import { FOLLOW_UP, guidanceId, requestId, timelineItem } from "./timeline";
+
+const CAPABILITIES = [
+  "prompt.message",
+  "prompt.steer",
+  "session.persistence",
+  "session.metrics",
+  "permission",
+] as const;
+const MODEL = { id: "epochvane", label: "Epochvane run", isDefault: true };
+const RECONNECT_MS = 2000;
+
+export interface ProviderDeps {
+  api: EpochvaneApi;
+  namespace(): Promise<string>;
+  origin(cwd: string): Promise<string | undefined>;
+}
+
+interface ActiveRun {
+  run: RunRef;
+  turnId: string;
+  after: number;
+  abort: AbortController;
+  permission?: string;
+}
+
+interface Session {
+  id: string;
+  cwd: string;
+  project?: string;
+  projects: Project[];
+  runs: RunRef[];
+  objective?: string;
+  active?: ActiveRun;
+}
+
+type Emit = (event: ProviderEvent) => void;
+
+export function createEpochvaneProvider(deps: ProviderDeps): ProviderRegistration {
+  return {
+    id: "epochvane",
+    label: "Epochvane",
+    description: "Durable, governed agent runs: plan, approve, implement, review and publish",
+    icon: "icon.svg",
+    async status() {
+      try {
+        await deps.api.get("/projects");
+        return { available: true };
+      } catch (error) {
+        return { available: false, diagnostic: `Epochvane API unreachable: ${message(error)}` };
+      }
+    },
+    async connect(request) {
+      if (!request.versions.includes(1)) throw new Error("Provider protocol version 1 is required");
+      const capabilities = negotiateProviderCapabilities(request.capabilities, CAPABILITIES);
+      return new Connection(deps, capabilities).handle;
+    },
+  };
+}
+
+class Connection {
+  private readonly listeners = new Set<Emit>();
+  private readonly sessions = new Map<string, Session>();
+  private closed = false;
+  readonly handle: ProviderConnection;
+
+  constructor(
+    private readonly deps: ProviderDeps,
+    private readonly capabilities: readonly string[],
+  ) {
+    this.handle = {
+      version: 1,
+      capabilities,
+      send: async (input) => {
+        if (this.closed) throw new Error("Provider connection is closed");
+        queueMicrotask(() => void this.dispatch(input).catch((error) => this.fail(input, error)));
+      },
+      onEvent: (listener) => {
+        this.listeners.add(listener);
+        return () => this.listeners.delete(listener);
+      },
+      close: async () => {
+        this.closed = true;
+        for (const session of this.sessions.values()) session.active?.abort.abort();
+        this.sessions.clear();
+        this.listeners.clear();
+      },
+    };
+  }
+
+  private emit: Emit = (event) => {
+    if (!this.closed) for (const listener of this.listeners) listener(event);
+  };
+
+  private async dispatch(input: ProviderInput): Promise<void> {
+    switch (input.type) {
+      case "catalog":
+        this.emit({
+          type: "catalog",
+          requestId: input.requestId,
+          catalog: { models: [MODEL], modes: [], defaultModel: MODEL.id },
+        });
+        return;
+      case "session.open":
+        return this.open(input);
+      case "session.prompt":
+        return this.prompt(this.session(input.sessionId), input.prompt);
+      case "session.permission":
+        return this.answer(this.session(input.sessionId), input.permissionId, input.response);
+      case "session.interrupt":
+        await this.stop(this.session(input.sessionId));
+        this.emit({ type: "request.completed", requestId: input.requestId });
+        return;
+      case "session.configure":
+        return this.configure(this.session(input.sessionId), input);
+      case "session.close": {
+        this.sessions.get(input.sessionId)?.active?.abort.abort();
+        this.sessions.delete(input.sessionId);
+        this.emit({ type: "session.closed", sessionId: input.sessionId });
+        this.emit({ type: "request.completed", requestId: input.requestId });
+        return;
+      }
+      default:
+        if ("requestId" in input) {
+          const error = { message: `${input.type} is not supported by Epochvane` };
+          this.emit({ type: "request.failed", requestId: input.requestId, error });
+        }
+    }
+  }
+
+  private async open(input: Extract<ProviderInput, { type: "session.open" }>): Promise<void> {
+    const saved = restore(input.persistence);
+    const projects = await this.deps.api.get<Project[]>("/projects").catch(() => []);
+    const option = input.config.providerOptions?.project;
+    const chosen = typeof option === "string" ? option : saved.project;
+    const session: Session = {
+      id: input.sessionId,
+      cwd: input.config.cwd,
+      projects,
+      runs: saved.runs,
+      project: chosen ?? matchProject(projects, await this.deps.origin(input.config.cwd)),
+    };
+    this.sessions.set(session.id, session);
+    this.emit({
+      type: "session.opened",
+      requestId: input.requestId,
+      sessionId: session.id,
+      capabilities: this.capabilities,
+      restoration: "core",
+      persistence: persistence(session),
+      title: input.config.title,
+      cwd: session.cwd,
+    });
+    this.emit({ type: "session.config", sessionId: session.id, config: config(session) });
+    const resume = await this.history(session, input.history === "replay");
+    this.emit({ type: "session.ready", requestId: input.requestId, sessionId: session.id });
+    if (resume) await this.resume(session, resume.run, resume.after);
+  }
+
+  private async history(
+    session: Session,
+    replay: boolean,
+  ): Promise<{ run: RunRef; after: number } | undefined> {
+    let last: { run: RunRef; after: number; terminal: boolean } | undefined;
+    for (const run of session.runs) {
+      const events: RunEvent[] = [];
+      await this.deps.api
+        .events(run, { after: 0, follow: false }, (event) => events.push(event))
+        .catch(() => undefined);
+      for (const event of events) {
+        if (event.kind === "request") session.objective = event.message.split(FOLLOW_UP)[0];
+        const item = replay ? timelineItem(event) : null;
+        if (item)
+          this.emit({ type: "timeline.item", sessionId: session.id, item, timestamp: event.at });
+      }
+      const terminal = events.some((e) => e.kind === "phase" && isTerminal(e.message));
+      last = { run, after: events.at(-1)?.seq ?? 0, terminal };
+    }
+    return last && !last.terminal ? last : undefined;
+  }
+
+  private async resume(session: Session, run: RunRef, after: number): Promise<void> {
+    this.startTurn(session, run, `resume-${run.uid}`, after);
+    const status = await this.deps.api.get<RunStatus>(runPath(run)).catch(() => undefined);
+    if (status?.pendingDecision) {
+      this.requestPermission(session, status.pendingDecision.id, status.pendingDecision.summary);
+    }
+  }
+
+  private async prompt(
+    session: Session,
+    prompt: Extract<ProviderInput, { type: "session.prompt" }>["prompt"],
+  ): Promise<void> {
+    const reply = (result: Extract<ProviderEvent, { type: "session.prompt_result" }>["result"]) =>
+      this.emit({
+        type: "session.prompt_result",
+        sessionId: session.id,
+        clientMessageId: prompt.clientMessageId,
+        result,
+      });
+    const text = prompt.input.type === "message" ? contentText(prompt.input.content) : "";
+    if (!text)
+      return reply({ type: "failed", error: { message: "Send a message describing the work" } });
+
+    const active = session.active;
+    if (active && (await this.guide(session, active, text, prompt))) {
+      return reply({ type: "steer", turnId: active.turnId });
+    }
+    if (prompt.delivery === "steer") {
+      return reply({
+        type: "failed",
+        error: { message: "There is no running Epochvane run to steer" },
+      });
+    }
+    const project = session.project;
+    if (!project) {
+      const choices = session.projects.map((p) => p.name).join(", ") || "none configured";
+      const error = { message: `Choose an Epochvane project in the composer (${choices})` };
+      return reply({ type: "failed", error });
+    }
+    const run = await this.deps.api.post<RunRef>("/runs", {
+      project,
+      objective: objective(text, session.objective),
+      namespace: await this.deps.namespace(),
+    });
+    session.objective = text;
+    session.runs.push({ namespace: run.namespace, uid: run.uid });
+    this.emit({
+      type: "session.persistence",
+      sessionId: session.id,
+      persistence: persistence(session),
+    });
+    this.emit({
+      type: "timeline.item",
+      sessionId: session.id,
+      item: {
+        type: "user_message",
+        id: requestId(run.uid),
+        text,
+        clientMessageId: prompt.clientMessageId,
+      },
+    });
+    const turnId = `turn-${run.uid}`;
+    reply({ type: "turn", turnId });
+    this.startTurn(session, run, turnId, 0);
+  }
+
+  private async guide(
+    session: Session,
+    active: ActiveRun,
+    text: string,
+    prompt: Extract<ProviderInput, { type: "session.prompt" }>["prompt"],
+  ): Promise<boolean> {
+    try {
+      await this.deps.api.post(`${runPath(active.run)}/messages`, {
+        text,
+        interrupt: prompt.delivery === "steer",
+        clientMessageId: prompt.clientMessageId,
+      });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) return false;
+      throw error;
+    }
+    this.emit({
+      type: "timeline.item",
+      sessionId: session.id,
+      item: {
+        type: "user_message",
+        id: guidanceId(prompt.clientMessageId),
+        text,
+        clientMessageId: prompt.clientMessageId,
+      },
+    });
+    return true;
+  }
+
+  private startTurn(session: Session, run: RunRef, turnId: string, after: number): void {
+    session.active?.abort.abort();
+    const active: ActiveRun = { run, turnId, after, abort: new AbortController() };
+    session.active = active;
+    this.emit({ type: "session.turn", sessionId: session.id, turnId, state: "started" });
+    void this.follow(session, active);
+  }
+
+  private async follow(session: Session, active: ActiveRun): Promise<void> {
+    while (!active.abort.signal.aborted && !this.closed) {
+      try {
+        await this.deps.api.events(
+          active.run,
+          { after: active.after, follow: true, signal: active.abort.signal },
+          (event) => void this.observe(session, active, event),
+        );
+      } catch (error) {
+        if (active.abort.signal.aborted) return;
+        console.error("epochvane: event stream", message(error));
+      }
+      await sleep(RECONNECT_MS, active.abort.signal);
+    }
+  }
+
+  private async observe(session: Session, active: ActiveRun, event: RunEvent): Promise<void> {
+    if (event.seq <= active.after || session.active !== active) return;
+    active.after = event.seq;
+    const item = timelineItem(event);
+    if (item)
+      this.emit({ type: "timeline.item", sessionId: session.id, item, timestamp: event.at });
+    if (event.kind === "decision.requested" && event.step) {
+      this.requestPermission(session, event.step, event.message);
+    } else if (event.kind === "decision.answered" && event.step === active.permission) {
+      this.resolvePermission(session, active);
+    } else if (event.kind === "phase" && isTerminal(event.message)) {
+      await this.finish(session, active, event.message);
+    }
+  }
+
+  private requestPermission(session: Session, decisionId: string, summary: string): void {
+    const active = session.active;
+    if (!active || active.permission === decisionId) return;
+    active.permission = decisionId;
+    const publish = decisionId.startsWith("publish");
+    this.emit({
+      type: "session.permission",
+      sessionId: session.id,
+      request: {
+        id: decisionId,
+        name: publish ? "publish" : "plan",
+        kind: publish ? "other" : "plan",
+        title: publish ? "Publish this change?" : "Approve this plan?",
+        description: publish
+          ? "Approve to commit, push and open the change request. Reply in the chat to request changes instead."
+          : "Approve to start implementing. Reply in the chat to revise the plan instead.",
+        detail: { type: "plan", text: summary },
+        actions: [
+          {
+            id: "approve",
+            label: publish ? "Publish" : "Approve plan",
+            behavior: "allow",
+            variant: "primary",
+          },
+          { id: "reject", label: "Reject", behavior: "deny", variant: "danger" },
+        ],
+      },
+    });
+  }
+
+  private resolvePermission(session: Session, active: ActiveRun): void {
+    if (!active.permission) return;
+    this.emit({
+      type: "session.permission_resolved",
+      sessionId: session.id,
+      permissionId: active.permission,
+    });
+    active.permission = undefined;
+  }
+
+  private async answer(
+    session: Session,
+    permissionId: string,
+    response: ProviderPermissionResponse,
+  ): Promise<void> {
+    const active = session.active;
+    if (!active || active.permission !== permissionId) return;
+    const feedback = response.behavior === "deny" ? response.message?.trim() : undefined;
+    if (feedback) {
+      await this.deps.api.post(`${runPath(active.run)}/messages`, {
+        text: feedback,
+        clientMessageId: randomUUID(),
+      });
+    } else {
+      const path = `${runPath(active.run)}/decisions/${encodeURIComponent(permissionId)}`;
+      await this.deps.api.post(path, { approved: response.behavior === "allow", comment: "" });
+    }
+    this.resolvePermission(session, active);
+  }
+
+  private async stop(session: Session): Promise<void> {
+    const active = session.active;
+    if (!active) return;
+    await this.deps.api.post(`${runPath(active.run)}/stop`).catch((error) => {
+      if (!(error instanceof ApiError && error.status === 409)) throw error;
+    });
+  }
+
+  private async finish(session: Session, active: ActiveRun, phase: string): Promise<void> {
+    active.abort.abort();
+    this.resolvePermission(session, active);
+    session.active = undefined;
+    const status = await this.deps.api.get<RunStatus>(runPath(active.run)).catch(() => undefined);
+    const metrics = runMetrics(phase, status);
+    const base = { type: "session.turn" as const, sessionId: session.id, turnId: active.turnId };
+    if (phase === "Failed") {
+      this.emit({ ...base, state: "failed", error: { message: "The run failed" } });
+    } else if (phase === "Stopped") {
+      this.emit({ ...base, state: "canceled" });
+    } else {
+      this.emit({ ...base, state: "completed", metrics });
+    }
+    if (this.capabilities.includes("session.metrics")) {
+      this.emit({ type: "session.metrics", sessionId: session.id, metrics });
+    }
+  }
+
+  private configure(
+    session: Session,
+    input: Extract<ProviderInput, { type: "session.configure" }>,
+  ): void {
+    const project = input.changes.providerOptions?.project;
+    if (project !== undefined) {
+      if (project !== null && !session.projects.some((p) => p.name === project)) {
+        const error = { message: `Unknown Epochvane project: ${String(project)}` };
+        this.emit({ type: "request.failed", requestId: input.requestId, error });
+        return;
+      }
+      session.project = project === null ? undefined : String(project);
+      this.emit({
+        type: "session.persistence",
+        sessionId: session.id,
+        persistence: persistence(session),
+      });
+    }
+    this.emit({ type: "session.config", sessionId: session.id, config: config(session) });
+    this.emit({ type: "request.completed", requestId: input.requestId });
+  }
+
+  private session(id: string): Session {
+    const session = this.sessions.get(id);
+    if (!session) throw new Error(`Unknown session: ${id}`);
+    return session;
+  }
+
+  private fail(input: ProviderInput, error: unknown): void {
+    const details = { message: message(error) };
+    if ("requestId" in input) {
+      this.emit({ type: "request.failed", requestId: input.requestId, error: details });
+    } else if (input.type === "session.prompt") {
+      this.emit({
+        type: "session.prompt_result",
+        sessionId: input.sessionId,
+        clientMessageId: input.prompt.clientMessageId,
+        result: { type: "failed", error: details },
+      });
+    } else if ("sessionId" in input) {
+      this.emit({
+        type: "session.notice",
+        sessionId: input.sessionId,
+        notice: {
+          id: randomUUID(),
+          severity: "error",
+          title: "Epochvane",
+          description: details.message,
+        },
+      });
+    }
+  }
+}
+
+function config(session: Session): ProviderConfigState {
+  return {
+    model: MODEL.id,
+    models: [MODEL],
+    modes: [],
+    thinkingOptions: [],
+    controls: [
+      {
+        type: "select",
+        key: "project",
+        label: "Project",
+        icon: "FolderGit2",
+        choices: session.projects.map((p) => ({
+          value: p.name,
+          label: p.name,
+          description: p.repository,
+        })),
+      },
+    ],
+    providerOptions: session.project ? { project: session.project } : {},
+  };
+}
+
+function persistence(session: Session): ProviderPersistence {
+  const runs = session.runs.map(({ namespace, uid }) => ({ namespace, uid }));
+  return { version: 1, data: { runs, ...(session.project ? { project: session.project } : {}) } };
+}
+
+function restore(saved?: ProviderPersistence): { runs: RunRef[]; project?: string } {
+  const data = saved?.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return { runs: [] };
+  const runs = Array.isArray(data.runs)
+    ? data.runs.flatMap((run) =>
+        run &&
+        typeof run === "object" &&
+        !Array.isArray(run) &&
+        typeof run.namespace === "string" &&
+        typeof run.uid === "string"
+          ? [{ namespace: run.namespace, uid: run.uid }]
+          : [],
+      )
+    : [];
+  return { runs, ...(typeof data.project === "string" ? { project: data.project } : {}) };
+}
+
+function contentText(content: readonly ProviderContent[]): string {
+  return content
+    .map((part) => {
+      switch (part.type) {
+        case "text":
+          return part.text;
+        case "github_issue":
+        case "forge_issue":
+          return `Issue #${part.number}: ${part.title}\n${part.url}\n\n${part.body ?? ""}`;
+        case "github_pr":
+        case "forge_change_request":
+          return `Change request #${part.number}: ${part.title}\n${part.url}\n\n${part.body ?? ""}`;
+        default:
+          return "";
+      }
+    })
+    .filter((text) => text.trim())
+    .join("\n\n")
+    .trim();
+}
+
+function objective(text: string, previous?: string): string {
+  if (!previous) return text;
+  return `${text}${FOLLOW_UP}${previous.split(FOLLOW_UP)[0]}`;
+}
+
+function runMetrics(phase: string, status?: RunStatus): ProviderMetric[] {
+  const metrics: ProviderMetric[] = [
+    { label: "Outcome", value: phase, tone: phase === "Completed" ? "ok" : "warning" },
+  ];
+  const publication = status?.publication;
+  if (publication) {
+    metrics.push({ label: "Branch", value: publication.branch });
+    if (publication.url) metrics.push({ label: "Change request", value: publication.url });
+  }
+  return metrics;
+}
+
+function isTerminal(phase: string): boolean {
+  return (TERMINAL_PHASES as readonly string[]).includes(phase);
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    signal.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true });
+  });
+}

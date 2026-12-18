@@ -2,6 +2,7 @@ import asyncio
 import json
 import subprocess
 import uuid
+from datetime import timedelta
 
 import httpx
 import pytest
@@ -16,8 +17,10 @@ from epochvane.models import ModelProxy
 from epochvane.orchestration import (
     AgentRunWorkflow,
     Decision,
+    Guidance,
     Phase,
     RunActivities,
+    StopRequest,
     build_worker,
     start_run,
 )
@@ -55,6 +58,29 @@ class ProxyCallingRuntime(ScriptedRuntime):
         if request.role == "implementer":
             return AgentReply(text=f"{reply.text}, token {request.token}")
         return reply
+
+
+class RecordingRuntime(ScriptedRuntime):
+    def __init__(self) -> None:
+        self.prompts: dict[str, list[str]] = {}
+
+    async def run(self, request, sandbox, shell):
+        self.prompts.setdefault(request.role, []).append(request.prompt)
+        return await super().run(request, sandbox, shell)
+
+
+class StallingRuntime(RecordingRuntime):
+    def __init__(self, role: str) -> None:
+        super().__init__()
+        self.role = role
+        self.stalled = asyncio.Event()
+
+    async def run(self, request, sandbox, shell):
+        if request.role == self.role and not self.stalled.is_set():
+            self.prompts.setdefault(request.role, []).append(request.prompt)
+            self.stalled.set()
+            await asyncio.Event().wait()
+        return await super().run(request, sandbox, shell)
 
 
 class SkepticalRuntime(ScriptedRuntime):
@@ -112,8 +138,15 @@ def make_worker(env, tmp_path, event_store):
             workspaces=tmp_path / "workspaces",
             events=event_store,
             gateway=gateway or ModelProxy(EnvSecretResolver({}), "http://proxy"),
+            heartbeat_every=timedelta(milliseconds=50),
         )
-        return build_worker(env.client, activities, task_queue=f"test-{uuid.uuid4()}")
+        return build_worker(
+            env.client,
+            activities,
+            task_queue=f"test-{uuid.uuid4()}",
+            max_heartbeat_throttle_interval=timedelta(milliseconds=100),
+            default_heartbeat_throttle_interval=timedelta(milliseconds=100),
+        )
 
     return build
 
@@ -257,3 +290,95 @@ async def test_model_credentials_never_reach_history_or_events(
         assert secret.encode() not in history
         assert secret not in events
     assert "my key is [redacted]" in events
+
+
+async def wait_for(handle, decision_id: str):
+    for _ in range(100):
+        status = await handle.query(AgentRunWorkflow.status)
+        if status.pending_decision and status.pending_decision.id == decision_id:
+            return status
+        await asyncio.sleep(0.1)
+    raise AssertionError(f"decision {decision_id} never requested")
+
+
+async def test_guidance_at_the_plan_gate_revises_the_plan(
+    env, make_worker, snapshot_for, event_store
+):
+    runtime = RecordingRuntime()
+    snapshot = snapshot_for(approvals={"push": "Denied"})
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await wait_for(handle, "plan-1")
+        await handle.signal(AgentRunWorkflow.guide, Guidance(text="Use British spelling"))
+        status = await answer(handle, "plan-2")
+        assert status.plan_revision == 2
+        assert (await handle.result()).phase == Phase.COMPLETED
+
+    planner, implementer = runtime.prompts["planner"], runtime.prompts["implementer"]
+    assert "Use British spelling" not in planner[0]
+    assert "Use British spelling" in planner[1]
+    assert all("Use British spelling" in prompt for prompt in implementer)
+    events = event_store.read(snapshot.uid)
+    assert events[0].kind == "request" and events[0].message == "Write a report"
+    answers = [e.message for e in events if e.kind == "decision.answered"]
+    assert answers == ["revised", "approved"]
+
+
+async def test_interrupt_restarts_the_running_step_with_guidance(
+    env, make_worker, snapshot_for, event_store
+):
+    runtime = StallingRuntime("implementer")
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await asyncio.wait_for(runtime.stalled.wait(), 10)
+        guidance = Guidance(text="Write it in Markdown", interrupt=True, client_message_id="c1")
+        await handle.signal(AgentRunWorkflow.guide, guidance)
+        status = await handle.result()
+
+    assert status.phase == Phase.COMPLETED
+    first, retried = runtime.prompts["implementer"][:2]
+    assert "Write it in Markdown" not in first
+    assert "Write it in Markdown" in retried
+    kinds = [e.kind for e in event_store.read(snapshot.uid)]
+    assert "interrupted" in kinds
+    guidance_event = next(e for e in event_store.read(snapshot.uid) if e.kind == "guidance")
+    assert guidance_event.data == {"clientMessageId": "c1", "interrupt": True}
+
+
+async def test_stop_ends_a_running_step(env, make_worker, snapshot_for):
+    runtime = StallingRuntime("planner")
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot_for(), worker.task_queue)
+        await asyncio.wait_for(runtime.stalled.wait(), 10)
+        await handle.signal(AgentRunWorkflow.stop, StopRequest())
+        status = await handle.result()
+
+    assert status.phase == Phase.STOPPED
+    assert status.results == ()
+
+
+async def test_stop_at_a_gate(env, make_worker, snapshot_for):
+    async with make_worker() as worker:
+        handle = await start_run(env.client, snapshot_for(), worker.task_queue)
+        await wait_for(handle, "plan-1")
+        await handle.signal(AgentRunWorkflow.stop, StopRequest())
+        assert (await handle.result()).phase == Phase.STOPPED
+
+
+async def test_guidance_at_the_publish_gate_applies_feedback_before_publishing(
+    env, make_worker, snapshot_for, origin
+):
+    runtime = RecordingRuntime()
+    snapshot = snapshot_for(approvals={"plan": "NotRequired"})
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await wait_for(handle, "publish-1")
+        await handle.signal(AgentRunWorkflow.guide, Guidance(text="Add a changelog entry"))
+        await answer(handle, "publish-2")
+        status = await handle.result()
+
+    assert status.phase == Phase.COMPLETED
+    assert [r.task_id for r in status.results] == ["task-01", "feedback-01"]
+    assert "Add a changelog entry" in runtime.prompts["implementer"][-1]
+    assert status.publication.pushed

@@ -1,19 +1,22 @@
-# Epochvane
+# Epochvane Bridge
 
-Start, follow and steer Epochvane agent runs from Paseo.
+Adds Epochvane as an agent provider, so durable, governed Epochvane runs are ordinary Paseo chats.
 
 ## How it works
 
-The plugin talks to an Epochvane API (`epochvane serve`). Runs are executed by the Epochvane engine on Temporal; the plugin never runs agents itself.
+Epochvane runs plan, implement, validate, review and publish work as Temporal workflows on an Epochvane worker, inside isolated sandboxes. This plugin connects Paseo to the Epochvane API (`epochvane serve`); it never runs agents itself.
 
-- **Epochvane screen**: lists recent runs with phase and progress, and starts new runs for any configured project.
-- **Run screen**: shows the run's status, review verdict and publication, a live activity log streamed from the engine, and Approve or Reject buttons when the run is waiting on a decision.
-- **Notifications**: while enabled, the daemon polls the API every 10 seconds and notifies you once per pending decision.
+- **Start**: choose Epochvane as the agent in a workspace. The Epochvane project is matched from the workspace's git remote, or chosen with the Project control in the composer. Your first message becomes the run's request.
+- **Follow**: agent messages, tool use, validation results and the review stream into the chat.
+- **Decide**: plan and publish approvals appear as permission prompts with Approve and Reject.
+- **Steer**: a message while the run works becomes guidance for every later step. Sending it as a steer interrupts the current step and restarts it with your guidance. A message while a decision is pending revises it: the plan is redrawn, or the feedback is applied before publishing is asked again.
+- **Stop**: stopping the agent stops the run. A message after a run finishes starts a follow-up run in the same chat.
+- **Resume**: reopening a chat replays its runs and resumes one that is still going.
 
 ## Setup
 
-Run `epochvane serve` where the daemon can reach it, then set the API URL under the plugin's Connection settings (default `http://127.0.0.1:8787`).
+Run `epochvane serve` where the daemon can reach it, then set the API URL and namespace under the plugin's Connection settings (defaults `http://127.0.0.1:8787` and `epochvane`). Paseo 0.21.4 or later.
 
 ## Data
 
-The plugin sends run objectives and decisions to the configured Epochvane API and receives run status and events from it. Nothing is sent anywhere else.
+The plugin sends your messages, decisions and the workspace's git remote URL (to match a project) to the configured Epochvane API, and receives run status and events from it. Nothing is sent anywhere else. Runs work on the Epochvane worker's own clone of the project, not on the Paseo workspace's files.

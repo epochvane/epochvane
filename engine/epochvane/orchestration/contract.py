@@ -15,12 +15,23 @@ class Phase(StrEnum):
     COMPLETED = "Completed"
     REJECTED = "Rejected"
     FAILED = "Failed"
+    STOPPED = "Stopped"
 
 
 class Decision(Model):
     id: str
     approved: bool
     comment: str = ""
+
+
+class Guidance(Model):
+    text: str
+    interrupt: bool = False
+    client_message_id: str | None = None
+
+
+class StopRequest(Model):
+    reason: str = ""
 
 
 class PendingDecision(Model):
@@ -52,6 +63,7 @@ class RunStatus(Model):
 class StepInput(Model):
     snapshot: RunSnapshot
     workspace: Workspace
+    guidance: tuple[str, ...] = ()
 
 
 class TaskInput(StepInput):
