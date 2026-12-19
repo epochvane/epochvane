@@ -99,3 +99,19 @@ def test_workflow_side_failures_keep_kind_diagnostic_and_session():
 )
 def test_other_activity_failures_are_classified(cause, kind):
     assert failure_of(activity_error(cause), "review", "reviewer", None).kind is kind
+
+
+def test_the_session_id_survives_on_disk_and_only_a_well_formed_one_is_trusted(tmp_path):
+    from epochvane.orchestration import activities
+
+    class Pulse:
+        def remember(self, session):
+            self.session = session
+
+    marker = tmp_path / "plan" / activities.SESSION_MARKER
+    activities._remember_session(Pulse(), marker, "ses_d71dcec95ffeWWR6")
+    assert activities._read_session(marker) == "ses_d71dcec95ffeWWR6"
+    for planted in ("--dangerous-flag", "ses-1 --x", "", "a" * 200):
+        marker.write_text(planted)
+        assert activities._read_session(marker) is None
+    assert activities._read_session(tmp_path / "missing") is None

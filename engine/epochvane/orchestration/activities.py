@@ -1,4 +1,5 @@
 import asyncio
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
@@ -49,6 +50,8 @@ COMMAND_TIMEOUT = timedelta(minutes=10)
 QUIET_NOTICE = timedelta(minutes=2)
 PARTIAL_LIMIT = 2000
 INVALID_REPLY_LIMIT = 3
+SESSION_MARKER = ".epochvane-session"
+_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 
 type _Activity[A, R] = Callable[["RunActivities", A], Awaitable[R]]
 
@@ -200,7 +203,9 @@ class RunActivities:
             message = f"unknown runtime adapter {role.runtime.adapter}"
             raise AgentFailure(FailureKind.INFRASTRUCTURE, message, retryable=False)
         previous = _previous_attempt()
-        session = previous.get("session") or step.resume
+        marker = _state_dir(step.workspace, step_name) / SESSION_MARKER
+        saved = _read_session(marker) if previous else None
+        session = previous.get("session") or saved or step.resume
         if previous and "failure" not in previous:
             await self._announce_lost_attempt(step, role_name, step_name, session)
         async with (
@@ -224,7 +229,7 @@ class RunActivities:
                 timeout=role.timeout or AGENT_TIMEOUT,
                 session_id=session,
                 liveness=liveness,
-                on_session=pulse.remember,
+                on_session=partial(_remember_session, pulse, marker),
                 on_activity=partial(self._relay, step, role_name, step_name, mask, pulse),
             )
             try:
@@ -243,6 +248,7 @@ class RunActivities:
                     failure.retryable = True
                 if session and failure.kind is FailureKind.RUNTIME_CRASH and not liveness.heard:
                     failure.session = pulse.session = None
+                    marker.unlink(missing_ok=True)
                 raise pulse.fail(failure) from None
 
     @asynccontextmanager
@@ -477,6 +483,21 @@ def _attempt_prompt(
     if partial_reply := previous.get("partial"):
         return resumed_prompt(prompt, partial_reply)
     return prompt
+
+
+def _read_session(marker: Path) -> str | None:
+    try:
+        saved = marker.read_text(errors="replace").strip()
+    except OSError:
+        return None
+    return saved if _SESSION_ID.fullmatch(saved) else None
+
+
+def _remember_session(pulse: "_Pulse", marker: Path, session: str) -> None:
+    pulse.remember(session)
+    with suppress(OSError):
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(session)
 
 
 def _state_dir(workspace: Workspace, step_name: str) -> Path:
