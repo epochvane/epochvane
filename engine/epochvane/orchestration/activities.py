@@ -1,9 +1,11 @@
 import asyncio
-from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
+from typing import Any
 
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
@@ -13,25 +15,58 @@ from epochvane.agents import (
     Review,
     TaskResult,
     Validation,
+    continuation_prompt,
     implementer_prompt,
     parse_plan,
     parse_review,
     planner_prompt,
+    resumed_prompt,
     reviewer_prompt,
 )
 from epochvane.events import EventKind, EventSink, Redactor, RunEvent
-from epochvane.models import GatewayError, ModelGateway
-from epochvane.resolution import PLANNER, ResolvedRole, RunSnapshot
-from epochvane.runtimes import AgentActivity, AgentRequest, RuntimeAdapter, Shell
+from epochvane.models import GatewayError, ModelGateway, Traffic
+from epochvane.resolution import IMPLEMENTER, PLANNER, REVIEWER, ResolvedRole, RunSnapshot
+from epochvane.runtimes import (
+    AgentActivity,
+    AgentRequest,
+    FailureKind,
+    Liveness,
+    RuntimeAdapter,
+    RuntimeFailure,
+    Shell,
+    scrub_state,
+    watched,
+)
 from epochvane.sandboxes import Sandbox, SandboxProvider, SandboxRequest
 from epochvane.scm import Git, GitError, LegacyWorkspaceError, Workspace, open_pull_request
 
 from .contract import Publication, ReviewInput, StepInput, TaskInput
+from .failures import AgentFailure, classify
 
-IMPLEMENTER = "implementer"
-REVIEWER = "reviewer"
-AGENT_TIMEOUT = timedelta(minutes=45)
+AGENT_TIMEOUT = timedelta(hours=24)
+STALL_TIMEOUT = timedelta(minutes=30)
 COMMAND_TIMEOUT = timedelta(minutes=10)
+QUIET_NOTICE = timedelta(minutes=2)
+PARTIAL_LIMIT = 2000
+INVALID_REPLY_LIMIT = 3
+
+type _Activity[A, R] = Callable[["RunActivities", A], Awaitable[R]]
+
+
+def _recoverable[A: StepInput, R](role: str) -> Callable[[_Activity[A, R]], _Activity[A, R]]:
+    def decorate(run: _Activity[A, R]) -> _Activity[A, R]:
+        @wraps(run)
+        async def recover(self: "RunActivities", step: A) -> R:
+            try:
+                return await run(self, step)
+            except Exception as error:
+                failure = classify(error).masked(Redactor())
+                await self._report(step, role, failure)
+                raise failure.application_error() from None
+
+        return recover
+
+    return decorate
 
 
 class RunActivities:
@@ -44,8 +79,10 @@ class RunActivities:
         git: Git | None = None,
         gateway: ModelGateway | None = None,
         heartbeat_every: timedelta = timedelta(seconds=10),
+        quiet_notice: timedelta = QUIET_NOTICE,
     ) -> None:
         self._heartbeat_every = heartbeat_every
+        self._quiet_notice = quiet_notice
         self._events = events
         self._runtimes = runtimes
         self._sandboxes = sandboxes
@@ -71,19 +108,24 @@ class RunActivities:
             raise ApplicationError(str(error), non_retryable=True) from error
 
     @activity.defn(name="plan")
+    @_recoverable(PLANNER)
     async def plan(self, step: StepInput) -> Plan:
         prompt = planner_prompt(step.snapshot, step.guidance)
-        reply = await self._agent(step, PLANNER, "plan", prompt)
-        return _parsed(parse_plan, reply)
+        return await self._agent(step, PLANNER, "plan", prompt, parse_plan)
 
     @activity.defn(name="implement")
+    @_recoverable(IMPLEMENTER)
     async def implement(self, task_input: TaskInput) -> TaskResult:
         task = task_input.task
         prompt = implementer_prompt(task_input.snapshot, task, task_input.guidance)
-        reply = await self._agent(task_input, IMPLEMENTER, task.id, prompt)
-        return TaskResult(task_id=task.id, summary=reply[-1000:])
+
+        def result(reply: str) -> TaskResult:
+            return TaskResult(task_id=task.id, summary=reply[-1000:])
+
+        return await self._agent(task_input, IMPLEMENTER, task.id, prompt, result)
 
     @activity.defn(name="validate")
+    @_recoverable(IMPLEMENTER)
     async def validate(self, step: StepInput) -> Validation:
         commands = step.snapshot.project.validation.commands
         reports, passed = [], True
@@ -102,13 +144,13 @@ class RunActivities:
         return Validation(passed=passed, report="\n\n".join(reports) or "no validation commands")
 
     @activity.defn(name="review")
+    @_recoverable(REVIEWER)
     async def review(self, review_input: ReviewInput) -> Review:
         diff = await self._git.diff(review_input.workspace)
         prompt = reviewer_prompt(
             review_input.snapshot, diff, review_input.validation, review_input.guidance
         )
-        reply = await self._agent(review_input, REVIEWER, "review", prompt)
-        review = _parsed(parse_review, reply)
+        review = await self._agent(review_input, REVIEWER, "review", prompt, parse_review)
         verdict = "approved" if review.approved else "changes requested"
         await self._emit(review_input, "review", f"{verdict}: {review.summary}", role=REVIEWER)
         return review
@@ -141,42 +183,69 @@ class RunActivities:
             )
         return Publication(branch=workspace.branch, commit=commit, pushed=True, url=url)
 
-    async def _agent(self, step: StepInput, role_name: str, step_name: str, prompt: str) -> str:
+    async def _agent[T](
+        self,
+        step: StepInput,
+        role_name: str,
+        step_name: str,
+        prompt: str,
+        parse: Callable[[str], T],
+    ) -> T:
         role = step.snapshot.roles.get(role_name)
         if role is None:
-            raise ApplicationError(f"role {role_name} not in profile", non_retryable=True)
+            message = f"role {role_name} not in profile"
+            raise AgentFailure(FailureKind.INFRASTRUCTURE, message, retryable=False)
         runtime = self._runtimes.get(role.runtime.adapter)
         if runtime is None:
             message = f"unknown runtime adapter {role.runtime.adapter}"
-            raise ApplicationError(message, non_retryable=True)
+            raise AgentFailure(FailureKind.INFRASTRUCTURE, message, retryable=False)
+        previous = _previous_attempt()
+        session = previous.get("session") or step.resume
         async with (
-            _Pulse(self._heartbeat_every) as pulse,
-            self._model_access(step, role) as (endpoint, token),
-            self._sandbox(step, role_name, step_name) as (sandbox, shell),
+            _Pulse(self._heartbeat_every, session, previous) as pulse,
+            self._model_access(step, role) as (endpoint, token, traffic),
+            self._sandbox(step, role_name, step_name, token) as (sandbox, shell),
         ):
             mask = Redactor().with_secrets(token) if token else Redactor()
+            liveness = Liveness(traffic)
+            liveness.session = session
+            pulse.narrate(liveness, self._quiet_notice, partial(self._narrate, step, role_name))
             request = AgentRequest(
                 role=role_name,
-                prompt=prompt,
+                prompt=_attempt_prompt(prompt, previous, session, step.guidance),
                 read_only=role_name != IMPLEMENTER,
                 model=role.model,
                 provider=role.provider,
                 endpoint=endpoint,
                 token=token,
-                timeout=AGENT_TIMEOUT,
+                timeout=role.timeout or AGENT_TIMEOUT,
+                session_id=session,
+                liveness=liveness,
+                on_session=pulse.remember,
                 on_activity=partial(self._relay, step, role_name, step_name, mask, pulse),
             )
-            return mask.text((await runtime.run(request, sandbox, shell)).text)
+            try:
+                stall = role.stall_timeout or STALL_TIMEOUT
+                reply = await watched(runtime.run(request, sandbox, shell), liveness, stall)
+                if not reply.text.strip():
+                    message = "agent produced no reply"
+                    raise RuntimeFailure(message, FailureKind.EMPTY_REPLY, session_id=pulse.session)
+                return parse(mask.text(reply.text))
+            except Exception as error:
+                failure = classify(error, pulse.session).masked(mask)
+                if session and failure.kind is FailureKind.RUNTIME_CRASH and not liveness.heard:
+                    failure.session = pulse.session = None
+                raise pulse.fail(failure) from None
 
     @asynccontextmanager
     async def _model_access(
         self, step: StepInput, role: ResolvedRole
-    ) -> AsyncIterator[tuple[str, str | None]]:
+    ) -> AsyncIterator[tuple[str, str | None, Traffic | None]]:
         if self._gateway is None:
             if role.provider.credentials:
                 message = f"model provider {role.provider_name} needs the model proxy"
                 raise ApplicationError(message, non_retryable=True)
-            yield role.provider.endpoint, None
+            yield role.provider.endpoint, None, None
             return
         lease = self._gateway.lease(step.snapshot.uid, role.provider_name, role.provider)
         async with AsyncExitStack() as stack:
@@ -184,7 +253,7 @@ class RunActivities:
                 access = await stack.enter_async_context(lease)
             except GatewayError as error:
                 raise ApplicationError(str(error), non_retryable=True) from error
-            yield access.base_url, access.token
+            yield access.base_url, access.token, access.traffic
 
     async def _relay(
         self,
@@ -197,7 +266,44 @@ class RunActivities:
     ) -> None:
         if message := mask.text(item.message).strip():
             pulse.detail = f"{role}/{step_name}: {message}"[:200]
+            if item.kind == "text":
+                pulse.heard(message)
             await self._emit(step, f"agent.{item.kind}", message, role, step_name)
+
+    async def _narrate(self, step: StepInput, role: str, state: str) -> None:
+        info = activity.info() if activity.in_activity() else None
+        step_name = info.activity_type if info else None
+        await self._emit(
+            step, "agent.thinking", f"{role} is still working: {state}", role, step_name
+        )
+
+    async def _report(self, step: StepInput, role: str, failure: AgentFailure) -> None:
+        info = activity.info() if activity.in_activity() else None
+        attempt = info.attempt if info else 1
+        policy = info.retry_policy if info else None
+        limit = policy.maximum_attempts if policy else 0
+        again = failure.retryable and (limit == 0 or attempt < limit)
+        if again:
+            action = "resuming the session" if failure.session else "retrying"
+            of = f"/{limit}" if limit else ""
+            outcome = f"{action} (attempt {attempt + 1}{of})"
+        else:
+            outcome = f"giving up after {attempt} attempt{'s' if attempt > 1 else ''}"
+        await self._emit(
+            step,
+            "agent.retrying" if again else "agent.failed",
+            f"{failure.message} [{failure.kind}]; {outcome}",
+            role,
+            info.activity_type if info else None,
+            data={
+                "failure": failure.kind.value,
+                "attempt": attempt,
+                "maxAttempts": limit,
+                "retryable": failure.retryable,
+                "resumed": bool(again and failure.session),
+                "diagnostic": failure.diagnostic,
+            },
+        )
 
     async def _emit(
         self,
@@ -206,6 +312,7 @@ class RunActivities:
         message: str,
         role: str | None = None,
         step_name: str | None = None,
+        data: dict[str, Any] | None = None,
     ) -> None:
         await self._events.emit(
             RunEvent(
@@ -215,32 +322,49 @@ class RunActivities:
                 message=message,
                 role=role,
                 step=step_name,
+                data=data or {},
             )
         )
 
     @asynccontextmanager
     async def _sandbox(
-        self, step: StepInput, role_name: str, step_name: str
+        self, step: StepInput, role_name: str, step_name: str, secret: str | None = None
     ) -> AsyncIterator[tuple[Sandbox, Shell]]:
         role = step.snapshot.roles[role_name]
+        state = None if step_name == "validate" else _state_dir(step.workspace, step_name)
+        if state:
+            state.mkdir(parents=True, exist_ok=True)
         request = SandboxRequest(
             template=role.runtime.execution.sandbox_template_ref.name,
             run=step.snapshot.uid,
             step=step_name,
             workspace=step.workspace.path,
             read_only_paths=(step.workspace.git_dir,),
+            state_path=str(state) if state else None,
         )
         sandbox = await self._sandboxes.claim(request)
         try:
             yield sandbox, partial(self._sandboxes.exec, sandbox)
         finally:
             await self._sandboxes.release(sandbox)
+            if state and secret:
+                scrub_state(state, secret)
 
 
 class _Pulse:
-    def __init__(self, every: timedelta) -> None:
+    def __init__(
+        self, every: timedelta, session: str | None = None, previous: dict[str, Any] | None = None
+    ) -> None:
         self._every = every.total_seconds()
         self._task: asyncio.Task[None] | None = None
+        self._liveness: Liveness | None = None
+        self._quiet = 0.0
+        self._told = 0.0
+        self._narrator: Callable[[str], Awaitable[None]] | None = None
+        self._invalid = int((previous or {}).get("invalid", 0))
+        self._failure: dict[str, Any] = {}
+        self.session = session
+        self.partial = str((previous or {}).get("partial", ""))
         self.detail = ""
 
     async def __aenter__(self) -> "_Pulse":
@@ -252,14 +376,79 @@ class _Pulse:
         if self._task:
             self._task.cancel()
 
+    def narrate(
+        self, liveness: Liveness, quiet: timedelta, narrator: Callable[[str], Awaitable[None]]
+    ) -> None:
+        self._liveness, self._quiet, self._narrator = liveness, quiet.total_seconds(), narrator
+
+    def remember(self, session: str) -> None:
+        self.session = session
+        if self._liveness:
+            self._liveness.session = session
+        self._send()
+
+    def heard(self, text: str) -> None:
+        self.partial = f"{self.partial}\n{text}"[-PARTIAL_LIMIT:]
+
+    def fail(self, failure: AgentFailure) -> AgentFailure:
+        invalid = failure.kind is FailureKind.INVALID_REPLY
+        self._invalid = self._invalid + 1 if invalid else 0
+        if self._invalid >= INVALID_REPLY_LIMIT:
+            failure.retryable = False
+        self._failure = {
+            "failure": failure.kind.value,
+            "error": failure.message,
+            "invalid": self._invalid,
+        }
+        self._send()
+        return failure
+
+    def _send(self) -> None:
+        if activity.in_activity():
+            details = {
+                "detail": self.detail,
+                "session": self.session,
+                "partial": self.partial,
+                **self._failure,
+            }
+            activity.heartbeat(details)
+
     async def _beat(self) -> None:
         while True:
-            activity.heartbeat(self.detail)
+            self._send()
+            await self._tell()
             await asyncio.sleep(self._every)
 
+    async def _tell(self) -> None:
+        liveness, narrator = self._liveness, self._narrator
+        if liveness is None or narrator is None or liveness.quiet() < self._quiet:
+            return
+        if time.monotonic() - self._told < self._quiet:
+            return
+        self._told = time.monotonic()
+        with suppress(Exception):
+            await narrator(liveness.describe())
 
-def _parsed[T](parse: Callable[[str], T], reply: str) -> T:
-    try:
-        return parse(reply)
-    except ValueError as error:
-        raise ApplicationError(f"unparseable agent reply: {error}") from error
+
+def _previous_attempt() -> dict[str, Any]:
+    if not activity.in_activity() or activity.info().attempt < 2:
+        return {}
+    details = activity.info().heartbeat_details
+    last = details[-1] if details else None
+    return last if isinstance(last, dict) else {"invalid": activity.info().attempt - 1}
+
+
+def _attempt_prompt(
+    prompt: str, previous: dict[str, Any], session: str | None, guidance: tuple[str, ...]
+) -> str:
+    if session:
+        invalid = previous.get("failure") == FailureKind.INVALID_REPLY
+        return continuation_prompt(guidance, previous.get("error") if invalid else None)
+    if partial_reply := previous.get("partial"):
+        return resumed_prompt(prompt, partial_reply)
+    return prompt
+
+
+def _state_dir(workspace: Workspace, step_name: str) -> Path:
+    path = Path(workspace.path)
+    return path.with_name(f"{path.name}.state") / step_name

@@ -139,3 +139,16 @@ async def test_event_stream_sends_keepalives_while_idle():
     release.set()
     chunks = [chunk async for chunk in stream]
     assert chunks[-1].startswith("id: 1\nevent: phase\n")
+
+
+async def test_decisions_refuse_models_the_gate_does_not_offer(api):
+    run = (await api.post("/runs", json={"project": "platform-ops", "objective": "Do it"})).json()
+    path = f"/runs/{run['namespace']}/{run['uid']}"
+    decision_id = await pending_decision(api, path)
+
+    body = {"approved": True, "model": "anything"}
+    response = await api.post(f"{path}/decisions/{decision_id}", json=body)
+
+    assert response.status_code == 422
+    assert "not permitted" in response.json()["detail"]
+    assert (await api.post(f"{path}/stop")).status_code == 202

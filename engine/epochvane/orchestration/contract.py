@@ -1,9 +1,13 @@
 from enum import StrEnum
+from typing import Literal
 
 from epochvane.agents import PlannedTask, Review, TaskResult, Validation
 from epochvane.resolution import RunSnapshot
 from epochvane.resources.base import Model
+from epochvane.runtimes import FailureKind
 from epochvane.scm import Workspace
+
+GateKind = Literal["approval", "failure", "budget"]
 
 
 class Phase(StrEnum):
@@ -22,6 +26,7 @@ class Decision(Model):
     id: str
     approved: bool
     comment: str = ""
+    model: str | None = None
 
 
 class Guidance(Model):
@@ -34,9 +39,29 @@ class StopRequest(Model):
     reason: str = ""
 
 
+class Failure(Model):
+    kind: FailureKind
+    step: str
+    role: str | None = None
+    model: str | None = None
+    message: str
+    diagnostic: str = ""
+    session: str | None = None
+
+    def describe(self) -> str:
+        subject = f"{self.step} ({self.role}, {self.model})" if self.role else self.step
+        lines = [f"{subject} failed: {self.kind}", self.message]
+        if self.diagnostic:
+            lines.append(f"```\n{self.diagnostic}\n```")
+        return "\n\n".join(lines)
+
+
 class PendingDecision(Model):
     id: str
     summary: str
+    kind: GateKind = "approval"
+    failure: Failure | None = None
+    models: tuple[str, ...] = ()
 
 
 class Publication(Model):
@@ -59,12 +84,15 @@ class RunStatus(Model):
     review: Review | None = None
     publication: Publication | None = None
     results: tuple[TaskResult, ...] = ()
+    failure: Failure | None = None
+    models: dict[str, str] = {}
 
 
 class StepInput(Model):
     snapshot: RunSnapshot
     workspace: Workspace
     guidance: tuple[str, ...] = ()
+    resume: str | None = None
 
 
 class TaskInput(StepInput):

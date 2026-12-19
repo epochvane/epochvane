@@ -1,6 +1,6 @@
 import re
 import secrets
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -14,7 +14,7 @@ from starlette.background import BackgroundTask
 from epochvane.config import SecretResolver
 from epochvane.resources.models import ModelProviderSpec
 
-from .gateway import ModelLease
+from .gateway import ModelLease, Traffic
 
 REDACTED = "[redacted]"
 _STRIPPED_REQUEST = {
@@ -60,6 +60,7 @@ class _Grant:
     provider: ModelProviderSpec
     origin: str
     prefix: str
+    traffic: Traffic
 
     def allows(self, path: str) -> bool:
         segments = path.split("/")
@@ -94,9 +95,10 @@ class ModelProxy:
             raise GatewayError(f"model endpoint needs a scheme, host and path: {provider_name}")
         token = f"epv_{secrets.token_urlsafe(32)}"
         origin = f"{endpoint.scheme}://{endpoint.netloc}"
-        self._grants[token] = _Grant(run, provider_name, provider, origin, f"{base}/")
+        traffic = Traffic()
+        self._grants[token] = _Grant(run, provider_name, provider, origin, f"{base}/", traffic)
         try:
-            yield ModelLease(base_url=f"{self._public_url}{base}", token=token)
+            yield ModelLease(base_url=f"{self._public_url}{base}", token=token, traffic=traffic)
         finally:
             self._grants.pop(token, None)
 
@@ -121,12 +123,15 @@ class ModelProxy:
             headers=self._headers(request, grant),
             content=await request.body(),
         )
+        grant.traffic.opened()
         try:
             upstream = await self._http.send(outbound, stream=True)
         except httpx.HTTPError:
+            grant.traffic.closed()
             return JSONResponse({"error": "upstream unreachable"}, status_code=502)
         if upstream.is_redirect:
             await upstream.aclose()
+            grant.traffic.closed()
             return JSONResponse({"error": "upstream redirect refused"}, status_code=502)
         headers = {
             key: value
@@ -136,10 +141,11 @@ class ModelProxy:
         if upstream.status_code >= 400:
             body = await upstream.aread()
             await upstream.aclose()
+            grant.traffic.closed()
             scrubbed = self._scrub(body.decode(errors="replace"), grant, token)
             return Response(scrubbed, status_code=upstream.status_code, headers=headers)
         return StreamingResponse(
-            upstream.aiter_bytes(),
+            _observed(upstream.aiter_bytes(), grant.traffic),
             status_code=upstream.status_code,
             headers=headers,
             background=BackgroundTask(upstream.aclose),
@@ -164,6 +170,15 @@ class ModelProxy:
         for secret in filter(None, (self._key(grant), token)):
             text = text.replace(secret, REDACTED)
         return _CREDENTIAL_SHAPES.sub(lambda m: f"{m.group(1) or m.group(2) or ''}{REDACTED}", text)
+
+
+async def _observed(chunks: AsyncIterable[bytes], traffic: Traffic) -> AsyncIterator[bytes]:
+    try:
+        async for chunk in chunks:
+            traffic.touch()
+            yield chunk
+    finally:
+        traffic.closed()
 
 
 def _bearer(value: str) -> str | None:

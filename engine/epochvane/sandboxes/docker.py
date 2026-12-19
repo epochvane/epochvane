@@ -7,6 +7,7 @@ from .process import LineHandler, run_process
 from .provider import ExecResult, Sandbox, SandboxRequest
 
 WORKSPACE = "/workspace"
+STATE = "/var/lib/epochvane"
 
 
 class SandboxError(RuntimeError):
@@ -37,7 +38,8 @@ class DockerSandboxProvider:
         name = f"epochvane-{request.name}"
         await self._docker_run("rm", "--force", name)
         await self._docker_run(*self.run_args(name, request), check=True)
-        return Sandbox(name=name, template=request.template, workspace=WORKSPACE)
+        state = STATE if request.state_path else None
+        return Sandbox(name=name, template=request.template, workspace=WORKSPACE, state=state)
 
     async def exec(
         self,
@@ -60,6 +62,7 @@ class DockerSandboxProvider:
         read_only = [
             arg for path in request.read_only_paths for arg in ("--volume", f"{path}:{path}:ro")
         ]
+        state = ["--volume", f"{request.state_path}:{STATE}"] if request.state_path else []
         return [
             "run",
             "--detach",
@@ -90,6 +93,7 @@ class DockerSandboxProvider:
             "--volume",
             f"{request.workspace}:{WORKSPACE}",
             *read_only,
+            *state,
             "--workdir",
             WORKSPACE,
             self._image,

@@ -2,6 +2,7 @@ from .activities import RunActivities
 from .client import TASK_QUEUE, connect, start_run
 from .contract import (
     Decision,
+    Failure,
     Guidance,
     PendingDecision,
     Phase,
@@ -16,6 +17,7 @@ __all__ = [
     "TASK_QUEUE",
     "AgentRunWorkflow",
     "Decision",
+    "Failure",
     "Guidance",
     "PendingDecision",
     "Phase",

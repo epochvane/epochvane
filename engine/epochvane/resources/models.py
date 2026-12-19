@@ -35,6 +35,7 @@ class AgentModelSpec(Model):
     model: str
     capabilities: ModelCapabilities = ModelCapabilities()
     context_window: int | None = None
+    max_output_tokens: int | None = None
     resource_pool_ref: RefField | None = None
 
 

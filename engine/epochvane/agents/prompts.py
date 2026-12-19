@@ -87,3 +87,28 @@ def feedback_task(number: int, notes: tuple[str, ...]) -> PlannedTask:
         title="Apply operator feedback",
         instructions=f"Apply this feedback to the change:\n{feedback}",
     )
+
+
+def continuation_prompt(guidance: tuple[str, ...] = (), rejected: str | None = None) -> str:
+    opening = (
+        f"Your previous reply could not be used: {rejected}"
+        if rejected
+        else "Your previous turn was interrupted or ended without a final answer. "
+        "Continue from where you left off; do not start over."
+    )
+    parts = [opening]
+    if guidance:
+        notes = "\n".join(f"- {note.strip()}" for note in guidance)
+        parts.append(f"{_GUIDANCE}\n{notes}")
+    parts.append(
+        "Give your final answer now, concisely, in exactly the format requested at the start "
+        "of this session."
+    )
+    return "\n\n".join(parts)
+
+
+def resumed_prompt(prompt: str, partial: str) -> str:
+    return (
+        f"{prompt}\n\nA previous attempt at this step was interrupted after producing:\n"
+        f"```\n{partial.strip()}\n```\nBuild on it rather than starting over."
+    )

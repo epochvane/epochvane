@@ -127,6 +127,14 @@ async def test_event_streams_pass_through(proxy, client, upstream):
     assert body == b"".join(chunks)
 
 
+async def test_streamed_bytes_are_recorded_as_lease_traffic(proxy, client, upstream):
+    async with proxy.lease("run-1", "gateway", PROVIDER) as lease:
+        assert lease.traffic.last is None
+        await client.get("/v1/models", headers=bearer(lease.token))
+        assert lease.traffic.last is not None
+        assert lease.traffic.in_flight == 0
+
+
 async def test_upstream_error_bodies_are_scrubbed(proxy, client, upstream):
     async with proxy.lease("run-1", "gateway", PROVIDER) as lease:
         upstream.reply = lambda: httpx.Response(

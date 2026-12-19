@@ -27,18 +27,25 @@ async def run_process(
         stderr=asyncio.subprocess.PIPE,
         limit=16 * 1024 * 1024,
     )
-    collect = asyncio.gather(_lines(process.stdout, on_line), _lines(process.stderr, None))
+    stdout: list[str] = []
+    stderr: list[str] = []
+    collect = asyncio.gather(
+        _lines(process.stdout, stdout, on_line), _lines(process.stderr, stderr, None)
+    )
     try:
-        stdout, stderr = await asyncio.wait_for(
-            collect, timeout.total_seconds() if timeout else None
-        )
+        await asyncio.wait_for(collect, timeout.total_seconds() if timeout else None)
     except TimeoutError:
         await _kill(process)
-        return ExecResult(exit_code=TIMEOUT_EXIT_CODE, stdout="", stderr="timed out")
+        stderr.append("timed out")
+        return ExecResult(
+            exit_code=TIMEOUT_EXIT_CODE, stdout="".join(stdout), stderr="".join(stderr)
+        )
     except asyncio.CancelledError:
         await _kill(process)
         raise
-    return ExecResult(exit_code=await process.wait(), stdout=stdout, stderr=stderr)
+    return ExecResult(
+        exit_code=await process.wait(), stdout="".join(stdout), stderr="".join(stderr)
+    )
 
 
 async def _kill(process: asyncio.subprocess.Process) -> None:
@@ -47,12 +54,12 @@ async def _kill(process: asyncio.subprocess.Process) -> None:
     await process.wait()
 
 
-async def _lines(stream: asyncio.StreamReader | None, on_line: LineHandler | None) -> str:
+async def _lines(
+    stream: asyncio.StreamReader | None, chunks: list[str], on_line: LineHandler | None
+) -> None:
     assert stream is not None
-    chunks = []
     async for raw in stream:
         line = raw.decode(errors="replace")
         chunks.append(line)
         if on_line:
             await on_line(line.rstrip("\n"))
-    return "".join(chunks)

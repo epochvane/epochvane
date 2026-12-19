@@ -1,10 +1,12 @@
 from .contract import Plan, PlannedTask, Review, TaskResult, Validation
 from .parsing import ReplyFormatError, parse_json, parse_plan, parse_review
 from .prompts import (
+    continuation_prompt,
     feedback_task,
     implementer_prompt,
     planner_prompt,
     repair_task,
+    resumed_prompt,
     reviewer_prompt,
 )
 
@@ -15,6 +17,7 @@ __all__ = [
     "Review",
     "TaskResult",
     "Validation",
+    "continuation_prompt",
     "feedback_task",
     "implementer_prompt",
     "parse_json",
@@ -22,5 +25,6 @@ __all__ = [
     "parse_review",
     "planner_prompt",
     "repair_task",
+    "resumed_prompt",
     "reviewer_prompt",
 ]
