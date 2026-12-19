@@ -304,6 +304,8 @@ class AgentRunWorkflow:
         while True:
             self._interrupted = False
             guidance = tuple(g.text for g in self._guidance)
+            if steered:
+                self._guided = len(guidance)
             guided = arg.model_copy(update={"guidance": guidance, "steered": steered})
             handle = workflow.start_activity(
                 name,

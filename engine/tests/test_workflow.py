@@ -390,6 +390,30 @@ async def test_an_interrupt_continues_the_steps_session_with_the_guidance(
     assert "final answer now" not in steered.prompt
 
 
+async def test_guidance_that_interrupted_planning_does_not_revise_the_plan_again(
+    env, make_worker, snapshot_for, event_store
+):
+    started = asyncio.Event()
+
+    async def working(request):
+        request.on_session("ses-8")
+        started.set()
+        await asyncio.Event().wait()
+
+    runtime = Scripted("planner", working)
+    snapshot = snapshot_for(approvals={"push": "Denied"})
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await asyncio.wait_for(started.wait(), 10)
+        await handle.signal(AgentRunWorkflow.guide, Guidance(text="Be brief", interrupt=True))
+        status = await answer(handle, "plan-1")
+        assert status.plan_revision == 1
+        assert (await handle.result()).phase == Phase.COMPLETED
+
+    answers = [e.message for e in event_store.read(snapshot.uid) if e.kind == "decision.answered"]
+    assert answers == ["approved"]
+
+
 async def test_stop_ends_a_running_step(env, make_worker, snapshot_for):
     runtime = StallingRuntime("planner")
     async with make_worker(runtime) as worker:
