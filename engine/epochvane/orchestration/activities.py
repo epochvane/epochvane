@@ -209,7 +209,8 @@ class RunActivities:
             mask = Redactor().with_secrets(token) if token else Redactor()
             liveness = Liveness(traffic)
             liveness.session = session
-            pulse.narrate(liveness, self._quiet_notice, partial(self._narrate, step, role_name))
+            narrate = partial(self._narrate, step, role_name, step_name)
+            pulse.narrate(liveness, self._quiet_notice, narrate)
             request = AgentRequest(
                 role=role_name,
                 prompt=_attempt_prompt(prompt, previous, session, step.guidance),
@@ -233,6 +234,11 @@ class RunActivities:
                 return parse(mask.text(reply.text))
             except Exception as error:
                 failure = classify(error, pulse.session).masked(mask)
+                failure.step = step_name
+                if activity.in_activity() and activity.is_worker_shutdown():
+                    failure.kind = FailureKind.INFRASTRUCTURE
+                    failure.message = f"worker shut down mid-step ({failure.message})"
+                    failure.retryable = True
                 if session and failure.kind is FailureKind.RUNTIME_CRASH and not liveness.heard:
                     failure.session = pulse.session = None
                 raise pulse.fail(failure) from None
@@ -270,9 +276,7 @@ class RunActivities:
                 pulse.heard(message)
             await self._emit(step, f"agent.{item.kind}", message, role, step_name)
 
-    async def _narrate(self, step: StepInput, role: str, state: str) -> None:
-        info = activity.info() if activity.in_activity() else None
-        step_name = info.activity_type if info else None
+    async def _narrate(self, step: StepInput, role: str, step_name: str, state: str) -> None:
         await self._emit(
             step, "agent.thinking", f"{role} is still working: {state}", role, step_name
         )
@@ -294,7 +298,7 @@ class RunActivities:
             "agent.retrying" if again else "agent.failed",
             f"{failure.message} [{failure.kind}]; {outcome}",
             role,
-            info.activity_type if info else None,
+            failure.step or (info.activity_type if info else None),
             data={
                 "failure": failure.kind.value,
                 "attempt": attempt,

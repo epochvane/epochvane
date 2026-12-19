@@ -24,6 +24,7 @@ class AgentFailure(Exception):
         retryable: bool = True,
         diagnostic: str = "",
         session: str | None = None,
+        step: str | None = None,
     ) -> None:
         super().__init__(message)
         self.kind = kind
@@ -31,6 +32,7 @@ class AgentFailure(Exception):
         self.retryable = retryable
         self.diagnostic = diagnostic
         self.session = session
+        self.step = step
 
     def masked(self, mask: Redactor) -> "AgentFailure":
         return AgentFailure(
@@ -39,6 +41,7 @@ class AgentFailure(Exception):
             retryable=self.retryable,
             diagnostic=mask.text(self.diagnostic)[-DIAGNOSTIC_LIMIT:],
             session=self.session,
+            step=self.step,
         )
 
     def application_error(self) -> ApplicationError:

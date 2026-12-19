@@ -7,6 +7,7 @@ from datetime import timedelta
 import httpx
 import pytest
 import pytest_asyncio
+from temporalio import activity
 from temporalio.client import WorkflowFailureError
 from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.testing import WorkflowEnvironment
@@ -545,6 +546,37 @@ async def test_an_empty_reply_is_nudged_for_a_final_answer_in_the_same_session(
     assert "Give your final answer now" in runtime.requests[1].prompt
     [retrying] = kinds(event_store, snapshot, "agent.retrying")
     assert retrying.data["failure"] == "empty_reply"
+
+
+async def test_recovery_events_name_the_task_not_the_activity(
+    env, make_worker, snapshot_for, event_store
+):
+    runtime = Scripted("implementer", stall)
+    roles = {"implementer": {"stall_timeout": timedelta(seconds=1)}}
+    snapshot = snapshot_for(approvals=UNATTENDED, roles=roles)
+    async with make_worker(runtime) as worker:
+        status = await (await start_run(env.client, snapshot, worker.task_queue)).result()
+
+    assert status.phase == Phase.COMPLETED
+    [retrying] = kinds(event_store, snapshot, "agent.retrying")
+    assert retrying.step.startswith("task-")
+
+
+async def test_a_worker_shutdown_mid_step_is_an_infrastructure_failure(
+    env, make_worker, snapshot_for, event_store, monkeypatch
+):
+    shutting_down = iter([True])
+    monkeypatch.setattr(activity, "is_worker_shutdown", lambda: next(shutting_down, False))
+    runtime = Scripted("planner", empty)
+    snapshot = snapshot_for(approvals=UNATTENDED)
+    async with make_worker(runtime) as worker:
+        status = await (await start_run(env.client, snapshot, worker.task_queue)).result()
+
+    assert status.phase == Phase.COMPLETED
+    [retrying] = kinds(event_store, snapshot, "agent.retrying")
+    assert retrying.data["failure"] == "infrastructure"
+    assert retrying.data["resumed"] is True
+    assert "worker shut down" in retrying.message
 
 
 async def failure_gate(handle, decision_id: str = "failure-1"):
