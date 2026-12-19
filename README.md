@@ -143,6 +143,76 @@ Dashed nodes are planned. Each port is a small Python protocol:
 Prompts, plan and review parsing, approvals and repair rounds live in the core. A new runtime adapter
 only has to deliver a prompt and return the reply.
 
+## When an agent fails
+
+A failed agent, step or activity never fails the run. Slow open-weight models and slow local backends
+are expected, so speed never decides whether work survives.
+
+**Automatic recovery comes first.** Every agent step (plan, implement, validate, review) retries
+transient failures indefinitely, with exponential backoff capped at five minutes, and every retry
+**resumes the same OpenCode session**: OpenCode's data directory is persisted per run and step in
+`<workspaces>/<uid>.state/<step>`, mounted into the sandbox, and the retry continues the session with
+a short "continue, then give your final answer" prompt, so the context and the task at hand survive.
+Each automatic retry emits an `agent.retrying` event with the classification, the attempt, whether
+the session was resumed and a redacted diagnostic.
+
+**Stalls, not slowness, are detected.** A step is only treated as stuck when it has produced no
+runtime output **and** the worker's model proxy has seen no request or streamed byte for it for the
+role's `stallTimeout` (default `30m`). A model that is still prefilling, reasoning or streaming is
+never killed. While a step is silent but alive, `agent.thinking` events report it every couple of
+minutes. A role's `timeout` (default `24h`) is only a ceiling for a single attempt; hitting it is a
+transient failure that resumes the session too.
+
+**Only hard failures stop for a decision.** They open a recoverable `failure-N` gate: the run waits in
+`AwaitingDecision` with `pendingDecision.kind = "failure"`, `pendingDecision.failure` (kind, step,
+role, model, message, diagnostic) and `pendingDecision.models` (the other models the role may use).
+The run stays alive: status queries, guidance, steering and stop all work, and guidance given at the
+gate is passed to the retried step. Answer it with:
+
+| Decision `{approved, comment?, model?}` | Effect |
+| --- | --- |
+| `{"approved": true}` | Retry the same step, resuming its session |
+| `{"approved": true, "model": "<AgentModel>"}` | Retry with another model the profile permits for the role; it is kept for the role for the rest of the run. A model the gate does not offer is refused (`422` from the API, a `decision.refused` event from the workflow) and the gate stays open |
+| `{"approved": false}` | Abandon: the run ends in `Failed`, with `status.failure` describing why |
+
+| Classification | Examples | Handling |
+| --- | --- | --- |
+| `timeout` | Stall window or per-attempt ceiling reached | Retried, session resumed |
+| `empty_reply` | No final text, or the turn hit the output token limit | Retried, session resumed with a "final answer now" nudge |
+| `model_error` | Upstream 5xx, 408/409/425/429, connection errors | Retried |
+| `model_error` | 400/401/403/404 (bad request, auth, unknown model) | Gate |
+| `runtime_crash` | OpenCode exits non-zero without an error event | Retried (a session that cannot be resumed is dropped) |
+| `runtime_crash` | An unexpected error in Epochvane itself | Gate |
+| `infrastructure` | Sandbox, Docker, git or filesystem errors; a lost worker | Retried |
+| `infrastructure` | Misconfiguration: unknown role or runtime adapter, model proxy setup | Gate |
+| `invalid_reply` | Unparseable plan or review | Retried with the parse error; gate after 3 in a row |
+
+Activity failures carry the classification as the Temporal error type (`epochvane.<kind>`).
+
+**Fallback models are opt-in.** Give a role a `fallbackModelRef` and a hard failure on its model is
+retried once on the fallback before the gate opens. `alternateModelRefs` adds models a person may
+choose at the gate; models bound to the profile's other roles are always offered.
+
+```yaml
+kind: AgentProfile
+spec:
+  roles:
+    planner:
+      runtimeRef: opencode
+      modelRef: local-planner
+      timeout: 36h          # per-attempt ceiling, default 24h
+      stallTimeout: 45m     # no output and no model traffic for this long, default 30m
+      fallbackModelRef: local-coder
+      alternateModelRefs: [hosted-planner]
+```
+
+`AgentModel.spec.maxOutputTokens` sets OpenCode's output limit (default 8192, applied with
+`contextWindow`); thinking models that spend the limit on reasoning need more.
+
+**`maxRunDuration` is a budget, not a kill switch.** When a run exceeds it, the next agent step opens
+a `budget-N` gate (`pendingDecision.kind = "budget"`): approve to continue for another
+`maxRunDuration`, or reject to end the run in `Failed`.
+
 ## Resources
 
 | Kind | Purpose |
@@ -211,11 +281,15 @@ provider**. Each run is a normal Paseo chat:
   sending it as a steer interrupts the current step and restarts it with your guidance. A message
   while a plan or publish decision is pending revises it instead: the plan is redrawn, or your
   feedback is applied before publishing is asked again.
+- **Failures** never end the chat. Automatic retries show as notes ("resuming the session (attempt
+  2)"), and a hard failure appears as a permission prompt with the classification and a short
+  diagnostic, offering **Retry**, **Retry with** each permitted model, and **Abandon**. You can keep
+  steering while it waits; your guidance reaches the retried step.
 - **Stop** ends the run. A message after a run finishes starts a follow-up run in the same chat.
 - Chats survive restarts: reopening replays the run and resumes a run that is still going.
 
 ```sh
-cd integrations/paseo && npm install && npm run typecheck
+cd integrations/paseo && npm install && npm run typecheck && npm test
 paseo plugin install "$PWD"
 ```
 
@@ -234,7 +308,7 @@ Set the API URL (and namespace) under the plugin's Connection settings.
 | `POST /runs` | Start a run `{project, objective, name?, profile?}` |
 | `GET /runs` | Recent runs with status |
 | `GET /runs/{ns}/{uid}` | Run status |
-| `POST /runs/{ns}/{uid}/decisions/{id}` | Answer a decision `{approved, comment}` |
+| `POST /runs/{ns}/{uid}/decisions/{id}` | Answer a decision `{approved, comment?, model?}`; `model` retries a failed step with another permitted model |
 | `POST /runs/{ns}/{uid}/messages` | Send guidance `{text, interrupt?, clientMessageId?}`; revises a pending decision |
 | `POST /runs/{ns}/{uid}/stop` | Stop the run |
 | `GET /runs/{ns}/{uid}/events` | Server-sent events; `?after=N`, `?follow=false` to read and close |
@@ -247,7 +321,7 @@ Set the API URL (and namespace) under the plugin's Connection settings.
 | `epochvane resolve RUN -c CONFIG` | Print the resolved run snapshot |
 | `epochvane run RUN -c CONFIG` | Start a run and print its workflow id |
 | `epochvane status ID` | Show run phase, progress and pending decision |
-| `epochvane decide ID DECISION --approve/--reject` | Answer a pending decision |
+| `epochvane decide ID DECISION --approve/--reject [--model M]` | Answer a pending decision; `--model` retries a failed step with another permitted model |
 | `epochvane guide ID TEXT [--interrupt]` | Steer a run; `--interrupt` restarts the running step |
 | `epochvane stop ID` | Stop a run |
 | `epochvane worker [--sandbox local\|docker]` | Run the engine worker |
@@ -367,9 +441,15 @@ do not, and (in mode b) the internet does.
 - **Event redaction.** Credential-shaped strings, and the values of the worker's `*_API_KEY`, `*_TOKEN`,
   `*_SECRET` and `*_PASSWORD` environment variables, are masked before an event is stored, so they
   never reach the API or the Paseo Bridge.
-- **Upgrading the worker.** Workflow versioning is not in place yet, so a worker running changed
-  workflow code can fail runs that started on the old code. Before deploying a new worker, let in-flight
-  runs finish (or reject their pending decisions), then upgrade.
+- **Upgrading the worker.** Workflow changes are guarded with Temporal patches (`failure-gates`,
+  `run-budget`), and histories recorded before them are replayed in the test suite, so runs started on
+  older code keep replaying after an upgrade and pick up failure gates for any later failure. Runs
+  started before this release still carry `maxRunDuration` as a Temporal execution timeout and are
+  terminated at it; only new runs get the budget gate. Changes without a patch still need a drain:
+  let in-flight runs finish (or reject their pending decisions) before upgrading.
+- **Agent state.** `<workspaces>/<uid>.state/` holds each step's OpenCode sessions so retries can
+  resume them. It never contains the git directory, and the per-run model token is scrubbed from it
+  after every attempt (the token is also revoked when the attempt ends). Remove it with the workspace.
 
 ## Development
 
@@ -378,7 +458,7 @@ do not, and (in mode b) the internet does.
 | Target | Purpose |
 | --- | --- |
 | `make setup` | Create the venv and install engine and plugin dependencies |
-| `make check` | Lint, tests and plugin typecheck, as CI runs them |
+| `make check` | Lint, tests, plugin typecheck and plugin tests, as CI runs them |
 | `make fmt` | Format Python sources |
 | `make image` | Build the agent sandbox image |
 | `make docs` | Regenerate `docs/assets/flow.gif` |
