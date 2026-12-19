@@ -40,7 +40,14 @@ export function timelineItem(event: RunEvent): ProviderTimelineItem | null {
     case "decision.answered":
       return { type: "notification", id, level: "info", message: answerText(event) };
     case "interrupted":
+    case "decision.refused":
       return { type: "notification", id, level: "warning", message: event.message };
+    case "agent.thinking":
+      return { type: "notification", id, level: "info", message: event.message };
+    case "agent.retrying":
+      return { type: "notification", id, level: "warning", message: retrying(event) };
+    case "agent.failed":
+      return { type: "notification", id, level: "error", message: retrying(event) };
     case "publication":
       return { type: "assistant_message", id, text: `**Published:** ${event.message}` };
     case "phase":
@@ -68,8 +75,15 @@ function phase(id: string, value: string): ProviderTimelineItem | null {
 }
 
 function decisionText(event: RunEvent): string {
-  const subject = event.step?.startsWith("publish") ? "Ready to publish" : "Proposed plan";
+  const subjects: Record<string, string> = { failure: "Step failed", budget: "Run budget used up" };
+  const fallback = event.step?.startsWith("publish") ? "Ready to publish" : "Proposed plan";
+  const subject = subjects[String(event.data.kind)] ?? fallback;
   return `**${subject}** (${event.step})\n\n${event.message}`;
+}
+
+function retrying(event: RunEvent): string {
+  const who = [event.role, event.step].filter(Boolean).join("/");
+  return who ? `${who}: ${event.message}` : event.message;
 }
 
 function answerText(event: RunEvent): string {
@@ -79,7 +93,12 @@ function answerText(event: RunEvent): string {
     rejected: "Rejected",
     revised: "Revising with your feedback",
     stopped: "Stopped",
+    retry: "Retrying",
+    continue: "Continuing",
+    abandoned: "Abandoned",
   };
+  const model = /^retry with (\S+)/.exec(event.message)?.[1];
+  if (model) return `${event.step}: Retrying with ${model}`;
   return `${event.step}: ${labels[verdict] ?? event.message}`;
 }
 

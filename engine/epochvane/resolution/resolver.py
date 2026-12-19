@@ -7,11 +7,13 @@ from epochvane.resources import (
     AgentRuntime,
     ModelProvider,
 )
-from epochvane.resources.profile import RoleBinding
+from epochvane.resources.profile import AgentProfileSpec, RoleBinding
 
-from .snapshot import ResolvedRole, RunSnapshot
+from .snapshot import ResolvedModel, ResolvedRole, RunSnapshot
 
 PLANNER = "planner"
+IMPLEMENTER = "implementer"
+REVIEWER = "reviewer"
 
 
 class ResolutionError(ValueError):
@@ -33,7 +35,7 @@ class RunResolver:
             if PLANNER not in profile.spec.roles:
                 raise ResolutionError(f"AgentProfile {profile_ref.name} has no {PLANNER} role")
             roles = {
-                role: self._resolve_role(binding, project, namespace)
+                role: self._resolve_role(binding, profile.spec, project, namespace)
                 for role, binding in profile.spec.roles.items()
             }
         except ResourceNotFound as error:
@@ -53,21 +55,46 @@ class RunResolver:
         )
 
     def _resolve_role(
-        self, binding: RoleBinding, project: AgentProject, namespace: str
+        self,
+        binding: RoleBinding,
+        profile: AgentProfileSpec,
+        project: AgentProject,
+        namespace: str,
     ) -> ResolvedRole:
         runtime = self._store.get(AgentRuntime, binding.runtime_ref.name, namespace)
-        model = self._store.get(AgentModel, binding.model_ref.name, namespace)
-        provider = self._store.get(ModelProvider, model.spec.provider_ref.name, namespace)
+        primary = self._resolve_model(binding.model_ref.name, namespace)
         project_policies = {ref.name for ref in project.spec.tools.access_policy_refs}
         role_policy = binding.access_policy_ref
         policies = project_policies & {role_policy.name} if role_policy else set()
         return ResolvedRole(
             runtime_name=runtime.metadata.name,
             runtime=runtime.spec,
+            **dict(primary),
+            access_policies=tuple(sorted(policies)),
+            concurrency=binding.concurrency,
+            timeout=binding.timeout,
+            stall_timeout=binding.stall_timeout,
+            alternates=tuple(
+                self._resolve_model(name, namespace) for name in _alternates(binding, profile)
+            ),
+            fallback=binding.fallback_model_ref.name if binding.fallback_model_ref else None,
+        )
+
+    def _resolve_model(self, name: str, namespace: str) -> ResolvedModel:
+        model = self._store.get(AgentModel, name, namespace)
+        provider = self._store.get(ModelProvider, model.spec.provider_ref.name, namespace)
+        return ResolvedModel(
             model_name=model.metadata.name,
             model=model.spec,
             provider_name=provider.metadata.name,
             provider=provider.spec,
-            access_policies=tuple(sorted(policies)),
-            concurrency=binding.concurrency,
         )
+
+
+def _alternates(binding: RoleBinding, profile: AgentProfileSpec) -> list[str]:
+    named = [
+        *(ref.name for ref in binding.alternate_model_refs),
+        *([binding.fallback_model_ref.name] if binding.fallback_model_ref else []),
+        *(other.model_ref.name for other in profile.roles.values()),
+    ]
+    return [name for name in dict.fromkeys(named) if name != binding.model_ref.name]

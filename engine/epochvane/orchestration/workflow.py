@@ -1,6 +1,6 @@
 import asyncio
 from contextlib import suppress
-from datetime import timedelta
+from datetime import datetime, timedelta
 from enum import StrEnum
 from functools import partial
 from typing import Any
@@ -21,12 +21,16 @@ with workflow.unsafe.imports_passed_through():
         repair_task,
     )
     from epochvane.events import EventKind, RunEvent
-    from epochvane.resolution import RunSnapshot
+    from epochvane.resolution import IMPLEMENTER, PLANNER, REVIEWER, RunSnapshot
     from epochvane.resources.profile import Approval
+    from epochvane.runtimes import FailureKind
     from epochvane.scm import Workspace
 
+    from .activities import AGENT_TIMEOUT
     from .contract import (
         Decision,
+        Failure,
+        GateKind,
         Guidance,
         PendingDecision,
         Phase,
@@ -37,12 +41,25 @@ with workflow.unsafe.imports_passed_through():
         StopRequest,
         TaskInput,
     )
+    from .failures import failure_of
+
+FAILURE_GATES = "failure-gates"
+RUN_BUDGET = "run-budget"
+STEER_RESUMES = "steer-resumes"
 
 _RETRY = RetryPolicy(maximum_attempts=3)
+_AGENT_RETRY = RetryPolicy(
+    initial_interval=timedelta(seconds=10),
+    backoff_coefficient=2.0,
+    maximum_interval=timedelta(minutes=5),
+    maximum_attempts=0,
+)
 _SHORT = timedelta(minutes=10)
 _AGENT = timedelta(minutes=50)
+_AGENT_MARGIN = timedelta(minutes=10)
 _HEARTBEAT = timedelta(minutes=1)
 _EMIT = timedelta(seconds=10)
+_STEP_ROLES = {"plan": PLANNER, "implement": IMPLEMENTER, "review": REVIEWER}
 
 
 class Verdict(StrEnum):
@@ -52,6 +69,10 @@ class Verdict(StrEnum):
 
 
 class _Stopped(Exception):
+    pass
+
+
+class _Abandoned(Exception):
     pass
 
 
@@ -65,6 +86,9 @@ class AgentRunWorkflow:
         self._interrupted = False
         self._stopped = False
         self._run = ""
+        self._models: dict[str, str] = {}
+        self._guided = 0
+        self._deadline: datetime | None = None
 
     @workflow.run
     async def run(self, snapshot: RunSnapshot) -> RunStatus:
@@ -73,6 +97,8 @@ class AgentRunWorkflow:
         await self._emit("request", snapshot.run.objective)
         try:
             status = await self._execute(snapshot)
+        except _Abandoned:
+            status = await self._enter(Phase.FAILED, final=True)
         except _Stopped:
             status = await self._enter(Phase.STOPPED)
         await workflow.wait_condition(workflow.all_handlers_finished)
@@ -140,6 +166,7 @@ class AgentRunWorkflow:
                 await self._enter(Phase.PLANNING)
             heard = len(self._guidance)
             plan = await self._agent("plan", step, Plan)
+            heard = max(heard, self._guided)
             revision = self.status().plan_revision + 1
             self._update(plan_revision=revision, total_tasks=len(plan.tasks))
             approval = step.snapshot.approvals.plan
@@ -177,20 +204,11 @@ class AgentRunWorkflow:
     async def _gate(self, subject: str, approval: Approval, summary: str, heard: int) -> Verdict:
         if approval != "Required":
             return Verdict.APPROVED if approval == "NotRequired" else Verdict.REJECTED
-        self._gates[subject] = self._gates.get(subject, 0) + 1
-        decision_id = f"{subject}-{self._gates[subject]}"
-        previous = self.status().phase
-        self._update(pending_decision=PendingDecision(id=decision_id, summary=summary))
-        await self._enter(Phase.AWAITING_DECISION)
-        await self._emit("decision.requested", summary, decision_id)
+        decision_id, previous = await self._request(subject, summary)
         await workflow.wait_condition(
             lambda: decision_id in self._decisions or len(self._guidance) > heard or self._stopped
         )
-        self._update(pending_decision=None)
-        decision = self._decisions.get(decision_id)
-        if decision is None and self._stopped:
-            await self._emit("decision.answered", "stopped", decision_id)
-            raise _Stopped
+        decision = await self._settle(decision_id)
         if decision is None:
             verdict, comment = Verdict.REVISED, ""
         else:
@@ -201,17 +219,101 @@ class AgentRunWorkflow:
             await self._enter(previous)
         return verdict
 
+    async def _resolve(
+        self, kind: GateKind, summary: str, failure: Failure, models: tuple[str, ...] = ()
+    ) -> Decision:
+        data = {
+            "kind": kind,
+            "failure": failure.model_dump(mode="json", by_alias=True),
+            "models": list(models),
+        }
+        decision_id, previous = await self._request(kind, summary, kind, failure, models, data)
+        while True:
+            await workflow.wait_condition(lambda: decision_id in self._decisions or self._stopped)
+            decision = self._decisions.get(decision_id)
+            if decision is None or not decision.approved or decision.model in (None, *models):
+                break
+            del self._decisions[decision_id]
+            choices = ", ".join(models) or "none"
+            refusal = f"{decision.model} is not permitted here; permitted models: {choices}"
+            await self._emit("decision.refused", refusal, decision_id)
+        decision = await self._settle(decision_id)
+        assert decision is not None
+        if not decision.approved:
+            await self._emit("decision.answered", "abandoned", decision_id)
+            return decision
+        answer = "continue" if kind == "budget" else "retry"
+        if decision.model:
+            answer = f"{answer} with {decision.model}"
+        await self._emit("decision.answered", f"{answer} {decision.comment}".strip(), decision_id)
+        await self._enter(previous)
+        return decision
+
+    async def _request(
+        self,
+        subject: str,
+        summary: str,
+        kind: GateKind = "approval",
+        failure: Failure | None = None,
+        models: tuple[str, ...] = (),
+        data: dict[str, Any] | None = None,
+    ) -> tuple[str, Phase]:
+        self._gates[subject] = self._gates.get(subject, 0) + 1
+        decision_id = f"{subject}-{self._gates[subject]}"
+        previous = self.status().phase
+        pending = PendingDecision(
+            id=decision_id, summary=summary, kind=kind, failure=failure, models=models
+        )
+        self._update(pending_decision=pending)
+        await self._enter(Phase.AWAITING_DECISION)
+        await self._emit("decision.requested", summary, decision_id, data)
+        return decision_id, previous
+
+    async def _settle(self, decision_id: str) -> Decision | None:
+        self._update(pending_decision=None)
+        decision = self._decisions.get(decision_id)
+        if decision is None and self._stopped:
+            await self._emit("decision.answered", "stopped", decision_id)
+            raise _Stopped
+        return decision
+
     async def _agent[T](self, name: str, arg: StepInput, result: type[T]) -> T:
+        role = _STEP_ROLES.get(name)
+        fallback: str | None = None
+        while True:
+            await self._within_budget(arg.snapshot)
+            try:
+                return await self._attempt(name, self._routed(arg, role, fallback), result)
+            except ActivityError as error:
+                if not workflow.patched(FAILURE_GATES):
+                    raise
+                model = self._model(arg.snapshot, role, fallback)
+                failure = failure_of(error, name, role, model)
+                arg = arg.model_copy(update={"resume": failure.session})
+                if fallback is None and (fallback := self._fallback(arg.snapshot, role, failure)):
+                    await self._fall_back(failure, fallback)
+                    continue
+                fallback = None
+                await self._recover(arg.snapshot, role, failure)
+
+    async def _attempt[T](self, name: str, arg: StepInput, result: type[T]) -> T:
+        timeout = _AGENT
+        if role := _STEP_ROLES.get(name):
+            timeout = (arg.snapshot.roles[role].timeout or AGENT_TIMEOUT) + _AGENT_MARGIN
+        steered = False
         while True:
             self._interrupted = False
-            guided = arg.model_copy(update={"guidance": tuple(g.text for g in self._guidance)})
+            guidance = tuple(g.text for g in self._guidance)
+            if steered:
+                self._guided = len(guidance)
+            guided = arg.model_copy(update={"guidance": guidance, "steered": steered})
             handle = workflow.start_activity(
                 name,
                 guided,
                 result_type=result,
-                start_to_close_timeout=_AGENT,
+                start_to_close_timeout=timeout,
                 heartbeat_timeout=_HEARTBEAT,
-                retry_policy=_RETRY,
+                retry_policy=_AGENT_RETRY,
                 cancellation_type=ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
             )
             await workflow.wait_condition(partial(self._settled, handle))
@@ -222,13 +324,71 @@ class AgentRunWorkflow:
                 await handle
             if self._stopped:
                 raise _Stopped
+            steered = workflow.patched(STEER_RESUMES)
             await self._emit("interrupted", f"{name} restarted with new guidance")
+
+    def _routed(self, arg: StepInput, role: str | None, fallback: str | None) -> StepInput:
+        model = fallback or (self._models.get(role) if role else None)
+        if role is None or model is None:
+            return arg
+        roles = {**arg.snapshot.roles, role: arg.snapshot.roles[role].using(model)}
+        snapshot = arg.snapshot.model_copy(update={"roles": roles})
+        return arg.model_copy(update={"snapshot": snapshot})
+
+    def _model(self, snapshot: RunSnapshot, role: str | None, fallback: str | None) -> str | None:
+        if role is None:
+            return None
+        return fallback or self._models.get(role) or snapshot.roles[role].model_name
+
+    def _fallback(self, snapshot: RunSnapshot, role: str | None, failure: Failure) -> str | None:
+        if role is None or failure.kind is FailureKind.INFRASTRUCTURE:
+            return None
+        fallback = snapshot.roles[role].fallback
+        return fallback if fallback and fallback != failure.model else None
+
+    async def _fall_back(self, failure: Failure, model: str) -> None:
+        message = f"{failure.step} failed ({failure.kind}): {failure.message}; trying {model}"
+        data = {"failure": failure.kind.value, "fallback": model, "diagnostic": failure.diagnostic}
+        await self._emit("agent.retrying", message, failure.step, data)
+
+    async def _recover(self, snapshot: RunSnapshot, role: str | None, failure: Failure) -> None:
+        self._update(failure=failure)
+        permitted = snapshot.roles[role].permitted_models if role else ()
+        models = tuple(model for model in permitted if model != failure.model)
+        decision = await self._resolve("failure", failure.describe(), failure, models)
+        if not decision.approved:
+            raise _Abandoned
+        self._update(failure=None)
+        self._guided = len(self._guidance)
+        if role and decision.model:
+            self._models[role] = decision.model
+            self._update(models=dict(self._models))
+
+    async def _within_budget(self, snapshot: RunSnapshot) -> None:
+        budget = snapshot.limits.max_run_duration
+        if budget is None:
+            return
+        deadline = self._deadline or workflow.info().start_time + budget
+        if workflow.now() < deadline or not workflow.patched(RUN_BUDGET):
+            return
+        failure = Failure(
+            kind=FailureKind.TIMEOUT,
+            step="budget",
+            message=f"the run has used its {budget} maxRunDuration budget",
+        )
+        self._update(failure=failure)
+        summary = f"{failure.message}. Continue for another {budget}, or abandon the run?"
+        decision = await self._resolve("budget", summary, failure)
+        if not decision.approved:
+            raise _Abandoned
+        self._update(failure=None)
+        self._deadline = workflow.now() + budget
 
     def _settled(self, handle: asyncio.Future[Any]) -> bool:
         return handle.done() or self._interrupted or self._stopped
 
-    async def _enter(self, phase: Phase) -> RunStatus:
-        if self._stopped and phase is not Phase.STOPPED:
+    async def _enter(self, phase: Phase, final: bool = False) -> RunStatus:
+        if self._stopped and phase is not Phase.STOPPED and not final:
             raise _Stopped
         status = self._update(phase=phase)
         await self._emit("phase", phase.value)

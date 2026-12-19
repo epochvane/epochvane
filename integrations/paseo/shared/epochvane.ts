@@ -17,9 +17,29 @@ export type RunRef = z.infer<typeof runRef>;
 export const project = z.object({ name: z.string(), repository: z.string() });
 export type Project = z.infer<typeof project>;
 
+export const failure = z.object({
+  kind: z.string(),
+  step: z.string(),
+  role: z.string().nullish(),
+  model: z.string().nullish(),
+  message: z.string(),
+  diagnostic: z.string().default(""),
+});
+export type Failure = z.infer<typeof failure>;
+
+export const pendingDecision = z.object({
+  id: z.string(),
+  summary: z.string(),
+  kind: z.enum(["approval", "failure", "budget"]).default("approval"),
+  failure: failure.nullish(),
+  models: z.array(z.string()).default([]),
+});
+export type PendingDecision = z.infer<typeof pendingDecision>;
+
 export const runStatus = z.object({
   phase: z.string(),
-  pendingDecision: z.object({ id: z.string(), summary: z.string() }).nullable(),
+  pendingDecision: pendingDecision.nullable(),
+  failure: failure.nullish(),
   publication: z
     .object({
       branch: z.string(),
@@ -49,3 +69,19 @@ export const TERMINAL_PHASES = [
   "Failed",
   "Stopped",
 ] as const;
+
+export function isTerminal(phase: string): boolean {
+  return (TERMINAL_PHASES as readonly string[]).includes(phase);
+}
+
+export function pendingFromEvent(event: RunEvent): PendingDecision | undefined {
+  if (event.kind !== "decision.requested" || !event.step) return undefined;
+  const parsed = pendingDecision.safeParse({
+    ...event.data,
+    id: event.step,
+    summary: event.message,
+  });
+  return parsed.success
+    ? parsed.data
+    : { id: event.step, summary: event.message, kind: "approval", models: [] };
+}

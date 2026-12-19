@@ -43,6 +43,30 @@ async def test_exec_times_out(tmp_path):
     assert result.exit_code == 124
 
 
+async def test_a_timeout_keeps_the_partial_output(tmp_path):
+    provider = LocalSandboxProvider()
+    sandbox = await provider.claim(request(tmp_path))
+    script = "echo started; echo warming >&2; sleep 5"
+    result = await provider.exec(sandbox, ["sh", "-c", script], timeout=timedelta(seconds=1))
+    assert result.exit_code == 124
+    assert result.stdout == "started\n"
+    assert result.stderr == "warming\ntimed out"
+
+
+async def test_local_sandboxes_expose_the_state_path(tmp_path):
+    with_state = request(tmp_path).model_copy(update={"state_path": str(tmp_path / "state")})
+    sandbox = await LocalSandboxProvider().claim(with_state)
+    assert sandbox.state == str(tmp_path / "state")
+
+
+def test_docker_mounts_agent_state_writable_and_apart_from_the_workspace(tmp_path):
+    state = tmp_path / "ws.state" / "plan"
+    with_state = request(tmp_path).model_copy(update={"state_path": str(state)})
+    args = DockerSandboxProvider(IMAGE).run_args("epochvane-x", with_state)
+    mount = f"{state}:/var/lib/epochvane"
+    assert args[args.index(mount) - 1] == "--volume"
+
+
 async def test_claim_requires_existing_workspace(tmp_path):
     with pytest.raises(FileNotFoundError):
         await LocalSandboxProvider().claim(request(tmp_path / "absent"))

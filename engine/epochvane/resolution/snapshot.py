@@ -1,4 +1,5 @@
 import hashlib
+from datetime import timedelta
 
 from epochvane.resources.base import Model
 from epochvane.resources.models import AgentModelSpec, ModelProviderSpec
@@ -6,6 +7,13 @@ from epochvane.resources.profile import Approvals, ProfileLimits
 from epochvane.resources.project import AgentProjectSpec
 from epochvane.resources.run import AgentRunSpec
 from epochvane.resources.runtime import AgentRuntimeSpec
+
+
+class ResolvedModel(Model):
+    model_name: str
+    model: AgentModelSpec
+    provider_name: str
+    provider: ModelProviderSpec
 
 
 class ResolvedRole(Model):
@@ -17,6 +25,20 @@ class ResolvedRole(Model):
     provider: ModelProviderSpec
     access_policies: tuple[str, ...]
     concurrency: int
+    timeout: timedelta | None = None
+    stall_timeout: timedelta | None = None
+    alternates: tuple[ResolvedModel, ...] = ()
+    fallback: str | None = None
+
+    @property
+    def permitted_models(self) -> tuple[str, ...]:
+        return (self.model_name, *(alternate.model_name for alternate in self.alternates))
+
+    def using(self, model_name: str) -> "ResolvedRole":
+        if model_name == self.model_name:
+            return self
+        chosen = next(a for a in self.alternates if a.model_name == model_name)
+        return self.model_copy(update=dict(chosen))
 
 
 class RunSnapshot(Model):

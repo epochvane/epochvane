@@ -6,17 +6,21 @@ import {
   type ProviderEvent,
   type ProviderInput,
   type ProviderMetric,
+  type ProviderPermissionRequest,
   type ProviderPermissionResponse,
   type ProviderPersistence,
   type ProviderRegistration,
 } from "@getpaseo/plugin/server/provider";
 import { randomUUID } from "node:crypto";
 import {
+  type PendingDecision,
   type Project,
   type RunEvent,
   type RunRef,
   type RunStatus,
-  TERMINAL_PHASES,
+  isTerminal,
+  pendingDecision,
+  pendingFromEvent,
 } from "../shared/epochvane";
 import { ApiError, type EpochvaneApi, runPath } from "./api";
 import { matchProject } from "./projects";
@@ -31,11 +35,13 @@ const CAPABILITIES = [
 ] as const;
 const MODEL = { id: "epochvane", label: "Epochvane run", isDefault: true };
 const RECONNECT_MS = 2000;
+const STOP_GRACE_MS = 5000;
 
 export interface ProviderDeps {
   api: EpochvaneApi;
   namespace(): Promise<string>;
   origin(cwd: string): Promise<string | undefined>;
+  stopGraceMs?: number;
 }
 
 interface ActiveRun {
@@ -43,7 +49,7 @@ interface ActiveRun {
   turnId: string;
   after: number;
   abort: AbortController;
-  permission?: string;
+  permission?: PendingDecision;
 }
 
 interface Session {
@@ -54,6 +60,13 @@ interface Session {
   runs: RunRef[];
   objective?: string;
   active?: ActiveRun;
+  parked?: ParkedRun;
+}
+
+interface ParkedRun {
+  run: RunRef;
+  after: number;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 type Emit = (event: ProviderEvent) => void;
@@ -148,7 +161,7 @@ class Connection {
           input.response,
         );
       case "session.interrupt":
-        await this.stop(this.session(input.sessionId));
+        this.park(this.session(input.sessionId));
         this.emit({ type: "request.completed", requestId: input.requestId });
         return;
       case "session.configure":
@@ -253,15 +266,19 @@ class Connection {
     after: number,
   ): Promise<void> {
     this.startTurn(session, run, `resume-${run.uid}`, after);
+    await this.askAgain(session);
+  }
+
+  private async askAgain(session: Session): Promise<void> {
+    const active = session.active;
+    if (!active) return;
     const status = await this.deps.api
-      .get<RunStatus>(runPath(run))
+      .get<RunStatus>(runPath(active.run))
       .catch(() => undefined);
-    if (status?.pendingDecision) {
-      this.requestPermission(
-        session,
-        status.pendingDecision.id,
-        status.pendingDecision.summary,
-      );
+    const pending = pendingDecision.safeParse(status?.pendingDecision);
+    if (pending.success && session.active === active) {
+      active.permission = undefined;
+      this.requestPermission(session, pending.data);
     }
   }
 
@@ -290,8 +307,16 @@ class Connection {
       });
 
     const active = session.active;
-    if (active && (await this.guide(session, active, text, prompt))) {
+    if (active && (await this.guide(session, active.run, text, prompt))) {
       return reply({ type: "steer", turnId: active.turnId });
+    }
+    const parked = this.unpark(session);
+    if (parked && (await this.guide(session, parked.run, text, prompt, true))) {
+      const turnId = `turn-${parked.run.uid}-${prompt.clientMessageId}`;
+      reply({ type: "turn", turnId });
+      this.startTurn(session, parked.run, turnId, parked.after);
+      await this.askAgain(session);
+      return;
     }
     if (prompt.delivery === "steer") {
       return reply({
@@ -337,14 +362,15 @@ class Connection {
 
   private async guide(
     session: Session,
-    active: ActiveRun,
+    run: RunRef,
     text: string,
     prompt: Extract<ProviderInput, { type: "session.prompt" }>["prompt"],
+    interrupt = prompt.delivery === "steer",
   ): Promise<boolean> {
     try {
-      await this.deps.api.post(`${runPath(active.run)}/messages`, {
+      await this.deps.api.post(`${runPath(run)}/messages`, {
         text,
-        interrupt: prompt.delivery === "steer",
+        interrupt,
         clientMessageId: prompt.clientMessageId,
       });
     } catch (error) {
@@ -418,54 +444,29 @@ class Connection {
         item,
         timestamp: event.at,
       });
-    if (event.kind === "decision.requested" && event.step) {
-      this.requestPermission(session, event.step, event.message);
+    const pending = pendingFromEvent(event);
+    if (pending) {
+      this.requestPermission(session, pending);
     } else if (
       event.kind === "decision.answered" &&
-      event.step === active.permission
+      event.step === active.permission?.id
     ) {
       this.resolvePermission(session, active);
+    } else if (event.kind === "decision.refused") {
+      await this.askAgain(session);
     } else if (event.kind === "phase" && isTerminal(event.message)) {
       await this.finish(session, active, event.message);
     }
   }
 
-  private requestPermission(
-    session: Session,
-    decisionId: string,
-    summary: string,
-  ): void {
+  private requestPermission(session: Session, pending: PendingDecision): void {
     const active = session.active;
-    if (!active || active.permission === decisionId) return;
-    active.permission = decisionId;
-    const publish = decisionId.startsWith("publish");
+    if (!active || active.permission?.id === pending.id) return;
+    active.permission = pending;
     this.emit({
       type: "session.permission",
       sessionId: session.id,
-      request: {
-        id: decisionId,
-        name: publish ? "publish" : "plan",
-        kind: publish ? "other" : "plan",
-        title: publish ? "Publish this change?" : "Approve this plan?",
-        description: publish
-          ? "Approve to commit, push and open the change request. Reply in the chat to request changes instead."
-          : "Approve to start implementing. Reply in the chat to revise the plan instead.",
-        detail: { type: "plan", text: summary },
-        actions: [
-          {
-            id: "approve",
-            label: publish ? "Publish" : "Approve plan",
-            behavior: "allow",
-            variant: "primary",
-          },
-          {
-            id: "reject",
-            label: "Reject",
-            behavior: "deny",
-            variant: "danger",
-          },
-        ],
-      },
+      request: permissionRequest(pending),
     });
   }
 
@@ -474,7 +475,7 @@ class Connection {
     this.emit({
       type: "session.permission_resolved",
       sessionId: session.id,
-      permissionId: active.permission,
+      permissionId: active.permission.id,
     });
     active.permission = undefined;
   }
@@ -485,9 +486,13 @@ class Connection {
     response: ProviderPermissionResponse,
   ): Promise<void> {
     const active = session.active;
-    if (!active || active.permission !== permissionId) return;
+    const pending = active?.permission;
+    if (!active || pending?.id !== permissionId) return;
+    const recovery = pending.kind !== "approval";
     const feedback =
-      response.behavior === "deny" ? response.message?.trim() : undefined;
+      response.behavior === "deny" && !recovery
+        ? response.message?.trim()
+        : undefined;
     if (feedback) {
       await this.deps.api.post(`${runPath(active.run)}/messages`, {
         text: feedback,
@@ -495,18 +500,67 @@ class Connection {
       });
     } else {
       const path = `${runPath(active.run)}/decisions/${encodeURIComponent(permissionId)}`;
-      await this.deps.api.post(path, {
-        approved: response.behavior === "allow",
-        comment: "",
-      });
+      try {
+        await this.deps.api.post(path, decisionFor(response));
+      } catch (error) {
+        if (!(error instanceof ApiError && error.status === 422)) throw error;
+        this.notify(session.id, message(error));
+        active.permission = undefined;
+        this.requestPermission(session, pending);
+        return;
+      }
     }
     this.resolvePermission(session, active);
   }
 
-  private async stop(session: Session): Promise<void> {
+  private notify(sessionId: string, description: string): void {
+    this.emit({
+      type: "session.notice",
+      sessionId,
+      notice: {
+        id: randomUUID(),
+        severity: "error",
+        title: "Epochvane",
+        description,
+      },
+    });
+  }
+
+  // Paseo interrupts the turn both for its Stop button and before delivering a message
+  // typed mid-turn. Stopping at once would throw away a durable run because someone
+  // typed, so the run keeps going and is only stopped if no message follows.
+  private park(session: Session): void {
     const active = session.active;
     if (!active) return;
-    await this.deps.api.post(`${runPath(active.run)}/stop`).catch((error) => {
+    active.abort.abort();
+    this.resolvePermission(session, active);
+    session.active = undefined;
+    this.emit({
+      type: "session.turn",
+      sessionId: session.id,
+      turnId: active.turnId,
+      state: "canceled",
+    });
+    this.unpark(session);
+    const timer = setTimeout(() => {
+      if (session.parked?.timer !== timer) return;
+      session.parked = undefined;
+      void this.stop(active.run).catch((error) =>
+        this.notify(session.id, message(error)),
+      );
+    }, this.deps.stopGraceMs ?? STOP_GRACE_MS);
+    session.parked = { run: active.run, after: active.after, timer };
+  }
+
+  private unpark(session: Session): ParkedRun | undefined {
+    const parked = session.parked;
+    if (parked) clearTimeout(parked.timer);
+    session.parked = undefined;
+    return parked;
+  }
+
+  private async stop(run: RunRef): Promise<void> {
+    await this.deps.api.post(`${runPath(run)}/stop`).catch((error) => {
       if (!(error instanceof ApiError && error.status === 409)) throw error;
     });
   }
@@ -529,11 +583,11 @@ class Connection {
       turnId: active.turnId,
     };
     if (phase === "Failed") {
-      this.emit({
-        ...base,
-        state: "failed",
-        error: { message: "The run failed" },
-      });
+      const failure = status?.failure;
+      const reason = failure
+        ? `${failure.step} failed (${failure.kind}): ${failure.message}`
+        : "The run failed";
+      this.emit({ ...base, state: "failed", error: { message: reason } });
     } else if (phase === "Stopped") {
       this.emit({ ...base, state: "canceled" });
     } else {
@@ -601,16 +655,7 @@ class Connection {
         result: { type: "failed", error: details },
       });
     } else if ("sessionId" in input) {
-      this.emit({
-        type: "session.notice",
-        sessionId: input.sessionId,
-        notice: {
-          id: randomUUID(),
-          severity: "error",
-          title: "Epochvane",
-          description: details.message,
-        },
-      });
+      this.notify(input.sessionId, details.message);
     }
   }
 }
@@ -696,6 +741,105 @@ function objective(text: string, previous?: string): string {
   return `${text}${FOLLOW_UP}${previous.split(FOLLOW_UP)[0]}`;
 }
 
+export const RETRY_WITH = "retry:";
+
+export function permissionRequest(
+  pending: PendingDecision,
+): ProviderPermissionRequest {
+  const detail = { type: "plan" as const, text: pending.summary };
+  if (pending.kind === "failure") {
+    const failure = pending.failure;
+    const what = failure
+      ? `${failure.step} failed (${failure.kind})`
+      : "A step failed";
+    return {
+      id: pending.id,
+      name: "failure",
+      kind: "other",
+      title: `${what}. Retry?`,
+      description:
+        "Retry the step, retry it with another permitted model, or abandon the run. Messages you send now reach the retried step.",
+      detail,
+      metadata: { failure: failure?.kind ?? "unknown" },
+      actions: [
+        { id: "retry", label: "Retry", behavior: "allow", variant: "primary" },
+        ...pending.models.map((model) => ({
+          id: `${RETRY_WITH}${model}`,
+          label: `Retry with ${model}`,
+          behavior: "allow" as const,
+          variant: "secondary" as const,
+        })),
+        {
+          id: "abandon",
+          label: "Abandon run",
+          behavior: "deny",
+          variant: "danger",
+        },
+      ],
+    };
+  }
+  if (pending.kind === "budget") {
+    return {
+      id: pending.id,
+      name: "budget",
+      kind: "other",
+      title: "Run budget used up. Continue?",
+      description: "Continue for another budget period, or abandon the run.",
+      detail,
+      actions: [
+        {
+          id: "continue",
+          label: "Continue",
+          behavior: "allow",
+          variant: "primary",
+        },
+        {
+          id: "abandon",
+          label: "Abandon run",
+          behavior: "deny",
+          variant: "danger",
+        },
+      ],
+    };
+  }
+  const publish = pending.id.startsWith("publish");
+  return {
+    id: pending.id,
+    name: publish ? "publish" : "plan",
+    kind: publish ? "other" : "plan",
+    title: publish ? "Publish this change?" : "Approve this plan?",
+    description: publish
+      ? "Approve to commit, push and open the change request. Reply in the chat to request changes instead."
+      : "Approve to start implementing. Reply in the chat to revise the plan instead.",
+    detail,
+    actions: [
+      {
+        id: "approve",
+        label: publish ? "Publish" : "Approve plan",
+        behavior: "allow",
+        variant: "primary",
+      },
+      { id: "reject", label: "Reject", behavior: "deny", variant: "danger" },
+    ],
+  };
+}
+
+export function decisionFor(response: ProviderPermissionResponse): {
+  approved: boolean;
+  comment: string;
+  model?: string;
+} {
+  const action = response.selectedActionId ?? "";
+  if (response.behavior === "allow" && action.startsWith(RETRY_WITH)) {
+    return {
+      approved: true,
+      comment: "",
+      model: action.slice(RETRY_WITH.length),
+    };
+  }
+  return { approved: response.behavior === "allow", comment: "" };
+}
+
 function runMetrics(phase: string, status?: RunStatus): ProviderMetric[] {
   const metrics: ProviderMetric[] = [
     {
@@ -718,10 +862,6 @@ function runMetrics(phase: string, status?: RunStatus): ProviderMetric[] {
     }
   }
   return metrics;
-}
-
-function isTerminal(phase: string): boolean {
-  return (TERMINAL_PHASES as readonly string[]).includes(phase);
 }
 
 function message(error: unknown): string {

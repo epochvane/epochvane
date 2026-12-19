@@ -10,6 +10,10 @@ class RoleBinding(Model):
     model_ref: RefField
     access_policy_ref: RefField | None = None
     concurrency: int = 1
+    timeout: Duration | None = None
+    stall_timeout: Duration | None = None
+    alternate_model_refs: tuple[RefField, ...] = ()
+    fallback_model_ref: RefField | None = None
 
 
 class ProfileLimits(Model):

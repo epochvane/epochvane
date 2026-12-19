@@ -48,6 +48,7 @@ class RunSummary(Model):
 class DecisionRequest(Model):
     approved: bool
     comment: str = ""
+    model: str | None = None
 
 
 class MessageRequest(Model):
@@ -120,7 +121,15 @@ def create_app(
     @app.post("/runs/{namespace}/{uid}/decisions/{decision_id}", status_code=202)
     async def decide(namespace: str, uid: str, decision_id: str, body: DecisionRequest) -> None:
         handle = client.get_workflow_handle(_workflow_id(namespace, uid))
-        decision = Decision(id=decision_id, approved=body.approved, comment=body.comment)
+        if body.model is not None:
+            status = await _status(handle.id)
+            pending = status.pending_decision if status else None
+            if pending and pending.id == decision_id and body.model not in pending.models:
+                choices = ", ".join(pending.models) or "none"
+                raise HTTPException(422, f"model {body.model} is not permitted; choose: {choices}")
+        decision = Decision(
+            id=decision_id, approved=body.approved, comment=body.comment, model=body.model
+        )
         await handle.signal(AgentRunWorkflow.decide, decision)
 
     @app.post("/runs/{namespace}/{uid}/messages", status_code=202)

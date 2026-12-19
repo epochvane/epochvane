@@ -206,3 +206,11 @@ def test_guide_and_stop_signal_the_run(offline):
     assert runner.invoke(app, ["stop", "wf"]).exit_code == 0
     (signal, _), _ = offline.calls["signal"]
     assert signal is main.AgentRunWorkflow.stop
+
+
+def test_decide_can_retry_a_failed_step_with_another_model(offline):
+    args = ["decide", "wf", "failure-1", "--approve", "--model", "local-coder"]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    (_, decision), _ = offline.calls["signal"]
+    assert (decision.id, decision.approved, decision.model) == ("failure-1", True, "local-coder")

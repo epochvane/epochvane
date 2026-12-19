@@ -15,14 +15,49 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   and a lost worker is detected within a minute.
 - Run events start with the original request and include guidance; `?follow=false` reads events
   without following.
+- Failure recovery: a failed agent step never fails the run. Transient failures (stalls, step
+  timeouts, empty or truncated replies, upstream 5xx and rate limits, sandbox and git errors, lost
+  workers) retry indefinitely with backoff capped at five minutes, and each retry resumes the same
+  OpenCode session from state persisted per run and step. Hard failures (auth, unknown model,
+  misconfiguration, three unparseable replies in a row) open a `failure-N` gate offering retry,
+  retry with another permitted model, or abandon.
+- Failures are classified (`timeout`, `empty_reply`, `model_error`, `runtime_crash`,
+  `infrastructure`, `invalid_reply`) and raised as `epochvane.<kind>` errors with a redacted
+  diagnostic: stderr tail, last OpenCode events, error events, exit code and elapsed time.
+- Stall detection from model traffic: the model proxy records each run token's requests and streamed
+  bytes, and a step is only stuck after neither it nor the runtime has shown progress for the role's
+  `stallTimeout` (default `30m`).
+- Events: `agent.retrying`, `agent.failed`, `agent.thinking` (a silent step that is still alive) and
+  `decision.refused`.
+- `AgentProfile` roles accept `timeout` (per-attempt ceiling, default `24h`), `stallTimeout`,
+  `fallbackModelRef` (tried automatically before the gate) and `alternateModelRefs`. `AgentModel`
+  accepts `maxOutputTokens`.
+- Decisions accept `model` (API, `epochvane decide --model`); run status reports `failure` and the
+  per-role `models` chosen at failure gates.
+- Epochvane Bridge shows retries and failures in the chat and presents failure and budget gates as
+  permission prompts; the chat stays usable while they wait.
+- A step whose worker was killed or lost announces its retry (`agent.retrying` with `lost`), and its
+  OpenCode session id is kept in the step's state directory so even a hard-killed attempt resumes.
 
 ### Changed
 - Epochvane Bridge is now a Paseo agent provider: each run is a native chat with permission prompts
   for decisions, steering, stop and resume. The separate runs screens and the decision poller are
   removed.
 - `GET /projects` returns each project's name and repository.
+- `maxRunDuration` is a soft budget: an exceeded run asks to continue or abandon (`budget-N`) instead
+  of being terminated by a Temporal execution timeout.
+- An interrupting message restarts the running step by continuing its agent session with the new
+  guidance, instead of starting the step over.
+- The OpenCode step timeout is now a `24h` ceiling (was `45m`); stalls are detected separately.
+- OpenCode runs with `--thinking`, so reasoning counts as progress, and a step timeout keeps the
+  output produced so far for the diagnostic.
 
 ### Fixed
+- Epochvane Bridge: typing a message while a run worked stopped the run and started a new one,
+  because Paseo interrupts the turn before delivering a typed message. The run now keeps going and
+  the message interrupts the current step; only an interrupt with no message after it stops the run.
+- OpenCode failures no longer discard stderr and stdout, and their diagnostics are redacted with the
+  run's token before they reach events, workflow history or logs.
 - Opening a pull or merge request names the repository explicitly (`--repo`), so `gh` and `glab`
   no longer depend on discovering it from the trusted git directory's remotes.
 - A retried publish no longer reports "not pushed" when the commit was made on the first attempt.

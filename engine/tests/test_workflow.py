@@ -7,6 +7,7 @@ from datetime import timedelta
 import httpx
 import pytest
 import pytest_asyncio
+from temporalio import activity
 from temporalio.client import WorkflowFailureError
 from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.testing import WorkflowEnvironment
@@ -26,7 +27,13 @@ from epochvane.orchestration import (
 )
 from epochvane.resolution import RunResolver, RunSnapshot
 from epochvane.resources import AgentRun
-from epochvane.runtimes import AgentActivity, AgentReply, ScriptedRuntime
+from epochvane.runtimes import (
+    AgentActivity,
+    AgentReply,
+    FailureKind,
+    RuntimeFailure,
+    ScriptedRuntime,
+)
 from epochvane.sandboxes import LocalSandboxProvider
 from epochvane.scm import GitError
 
@@ -109,16 +116,23 @@ async def env():
 def snapshot_for(config_dir):
     store = YamlConfigurationProvider(config_dir).load()
 
-    def build(approvals: dict | None = None, limits: dict | None = None) -> RunSnapshot:
+    def build(
+        approvals: dict | None = None, limits: dict | None = None, roles: dict | None = None
+    ) -> RunSnapshot:
         run = AgentRun(
             metadata={"name": "demo", "namespace": "epochvane", "uid": str(uuid.uuid4())},
             spec={"projectRef": "platform-ops", "objective": "Write a report"},
         )
         snapshot = RunResolver(store).resolve(run)
+        resolved = {
+            name: role.model_copy(update=(roles or {}).get(name, {}))
+            for name, role in snapshot.roles.items()
+        }
         return snapshot.model_copy(
             update={
                 "approvals": snapshot.approvals.model_copy(update=approvals or {}),
                 "limits": snapshot.limits.model_copy(update=limits or {}),
+                "roles": resolved,
             }
         )
 
@@ -132,7 +146,7 @@ def event_store(tmp_path) -> JsonlEventStore:
 
 @pytest.fixture
 def make_worker(env, tmp_path, event_store):
-    def build(runtime=None, sandboxes=None, gateway=None):
+    def build(runtime=None, sandboxes=None, gateway=None, client=None):
         activities = RunActivities(
             runtimes={"scripted": runtime or ScriptedRuntime()},
             sandboxes=sandboxes or LocalSandboxProvider(),
@@ -140,9 +154,10 @@ def make_worker(env, tmp_path, event_store):
             events=event_store,
             gateway=gateway or ModelProxy(EnvSecretResolver({}), "http://proxy"),
             heartbeat_every=timedelta(milliseconds=50),
+            quiet_notice=timedelta(milliseconds=300),
         )
         return build_worker(
-            env.client,
+            client or env.client,
             activities,
             task_queue=f"test-{uuid.uuid4()}",
             max_heartbeat_throttle_interval=timedelta(milliseconds=100),
@@ -347,6 +362,58 @@ async def test_interrupt_restarts_the_running_step_with_guidance(
     assert guidance_event.data == {"clientMessageId": "c1", "interrupt": True}
 
 
+async def test_an_interrupt_continues_the_steps_session_with_the_guidance(
+    env, make_worker, snapshot_for
+):
+    started = asyncio.Event()
+
+    async def working(request):
+        request.on_session("ses-7")
+        started.set()
+        await asyncio.Event().wait()
+
+    runtime = Scripted("implementer", working)
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await asyncio.wait_for(started.wait(), 10)
+        guidance = Guidance(text="Don't touch the schema", interrupt=True)
+        await handle.signal(AgentRunWorkflow.guide, guidance)
+        status = await handle.result()
+
+    assert status.phase == Phase.COMPLETED
+    first, steered = runtime.requests[:2]
+    assert first.session_id is None
+    assert steered.session_id == "ses-7"
+    assert "interrupted you with new guidance" in steered.prompt
+    assert "Don't touch the schema" in steered.prompt
+    assert "final answer now" not in steered.prompt
+
+
+async def test_guidance_that_interrupted_planning_does_not_revise_the_plan_again(
+    env, make_worker, snapshot_for, event_store
+):
+    started = asyncio.Event()
+
+    async def working(request):
+        request.on_session("ses-8")
+        started.set()
+        await asyncio.Event().wait()
+
+    runtime = Scripted("planner", working)
+    snapshot = snapshot_for(approvals={"push": "Denied"})
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await asyncio.wait_for(started.wait(), 10)
+        await handle.signal(AgentRunWorkflow.guide, Guidance(text="Be brief", interrupt=True))
+        status = await answer(handle, "plan-1")
+        assert status.plan_revision == 1
+        assert (await handle.result()).phase == Phase.COMPLETED
+
+    answers = [e.message for e in event_store.read(snapshot.uid) if e.kind == "decision.answered"]
+    assert answers == ["approved"]
+
+
 async def test_stop_ends_a_running_step(env, make_worker, snapshot_for):
     runtime = StallingRuntime("planner")
     async with make_worker(runtime) as worker:
@@ -408,3 +475,357 @@ async def test_unopened_change_request_is_reported(
         e.kind == "publication" and "not opened" in e.message
         for e in event_store.read(snapshot.uid)
     )
+
+
+class Scripted(ScriptedRuntime):
+    def __init__(self, role: str, *behaviours) -> None:
+        self.role = role
+        self.behaviours = list(behaviours)
+        self.requests = []
+
+    async def run(self, request, sandbox, shell):
+        if request.role == self.role:
+            self.requests.append(request)
+            if self.behaviours and (reply := await self.behaviours.pop(0)(request)):
+                return reply
+        return await super().run(request, sandbox, shell)
+
+
+async def stall(request):
+    request.on_session("ses-1")
+    await asyncio.Event().wait()
+
+
+async def empty(request):
+    request.on_session("ses-1")
+    return AgentReply(text="", session_id="ses-1")
+
+
+async def forbidden(request):
+    request.on_session("ses-1")
+    raise RuntimeFailure(
+        "opencode error: APIError: forbidden (status 403)",
+        FailureKind.MODEL_ERROR,
+        retryable=False,
+        diagnostic=f"stderr (tail):\nrequest failed with apiKey {request.token}",
+    )
+
+
+def alive_for(seconds: float):
+    async def behave(request):
+        for _ in range(int(seconds / 0.1)):
+            await asyncio.sleep(0.1)
+            request.liveness.saw_output()
+
+    return behave
+
+
+def chatty_proxy(proxy: ModelProxy, seconds: float):
+    async def behave(request):
+        transport = httpx.ASGITransport(app=proxy.app)
+        headers = {"Authorization": f"Bearer {request.token}"}
+        async with httpx.AsyncClient(transport=transport) as client:
+            for _ in range(int(seconds / 0.2)):
+                await client.get(f"{request.endpoint}/models", headers=headers)
+                await asyncio.sleep(0.2)
+
+    return behave
+
+
+def kinds(event_store, snapshot, kind):
+    return [e for e in event_store.read(snapshot.uid) if e.kind == kind]
+
+
+FAST_STALL = {"planner": {"stall_timeout": timedelta(seconds=1)}}
+UNATTENDED = {"plan": "NotRequired", "push": "Denied"}
+
+
+async def test_a_stalled_step_resumes_its_session(env, make_worker, snapshot_for, event_store):
+    runtime = Scripted("planner", stall)
+    snapshot = snapshot_for(approvals=UNATTENDED, roles=FAST_STALL)
+    async with make_worker(runtime) as worker:
+        status = await (await start_run(env.client, snapshot, worker.task_queue)).result()
+
+    assert status.phase == Phase.COMPLETED
+    first, resumed = runtime.requests
+    assert first.session_id is None
+    assert resumed.session_id == "ses-1"
+    assert "Continue from where you left off" in resumed.prompt
+    [retrying] = kinds(event_store, snapshot, "agent.retrying")
+    assert retrying.data["failure"] == "timeout"
+    assert retrying.data["attempt"] == 1
+    assert retrying.data["resumed"] is True
+    assert "stalled" in retrying.message and "attempt 2" in retrying.message
+
+
+async def test_slow_but_alive_steps_are_never_retried(env, make_worker, snapshot_for, event_store):
+    runtime = Scripted("planner", alive_for(3))
+    snapshot = snapshot_for(approvals=UNATTENDED, roles=FAST_STALL)
+    async with make_worker(runtime) as worker:
+        status = await (await start_run(env.client, snapshot, worker.task_queue)).result()
+
+    assert status.phase == Phase.COMPLETED
+    assert len(runtime.requests) == 1
+    assert not kinds(event_store, snapshot, "agent.retrying")
+
+
+async def test_model_traffic_keeps_a_silent_step_alive_and_visible(
+    env, make_worker, snapshot_for, event_store
+):
+    upstream = httpx.MockTransport(lambda _: httpx.Response(200, json={"data": []}))
+    proxy = ModelProxy(EnvSecretResolver({}), "http://proxy", transport=upstream)
+    runtime = Scripted("planner", chatty_proxy(proxy, 3))
+    snapshot = snapshot_for(approvals=UNATTENDED, roles=FAST_STALL)
+    async with make_worker(runtime, gateway=proxy) as worker:
+        status = await (await start_run(env.client, snapshot, worker.task_queue)).result()
+
+    assert status.phase == Phase.COMPLETED
+    assert len(runtime.requests) == 1
+    thinking = kinds(event_store, snapshot, "agent.thinking")
+    assert thinking and all("model traffic" in e.message for e in thinking)
+
+
+async def test_an_empty_reply_is_nudged_for_a_final_answer_in_the_same_session(
+    env, make_worker, snapshot_for, event_store
+):
+    runtime = Scripted("planner", empty)
+    snapshot = snapshot_for(approvals=UNATTENDED)
+    async with make_worker(runtime) as worker:
+        status = await (await start_run(env.client, snapshot, worker.task_queue)).result()
+
+    assert status.phase == Phase.COMPLETED
+    assert runtime.requests[1].session_id == "ses-1"
+    assert "Give your final answer now" in runtime.requests[1].prompt
+    [retrying] = kinds(event_store, snapshot, "agent.retrying")
+    assert retrying.data["failure"] == "empty_reply"
+
+
+async def test_recovery_events_name_the_task_not_the_activity(
+    env, make_worker, snapshot_for, event_store
+):
+    runtime = Scripted("implementer", stall)
+    roles = {"implementer": {"stall_timeout": timedelta(seconds=1)}}
+    snapshot = snapshot_for(approvals=UNATTENDED, roles=roles)
+    async with make_worker(runtime) as worker:
+        status = await (await start_run(env.client, snapshot, worker.task_queue)).result()
+
+    assert status.phase == Phase.COMPLETED
+    [retrying] = kinds(event_store, snapshot, "agent.retrying")
+    assert retrying.step.startswith("task-")
+
+
+async def test_a_worker_shutdown_mid_step_is_an_infrastructure_failure(
+    env, make_worker, snapshot_for, event_store, monkeypatch
+):
+    shutting_down = iter([True])
+    monkeypatch.setattr(activity, "is_worker_shutdown", lambda: next(shutting_down, False))
+    runtime = Scripted("planner", empty)
+    snapshot = snapshot_for(approvals=UNATTENDED)
+    async with make_worker(runtime) as worker:
+        status = await (await start_run(env.client, snapshot, worker.task_queue)).result()
+
+    assert status.phase == Phase.COMPLETED
+    [retrying] = kinds(event_store, snapshot, "agent.retrying")
+    assert retrying.data["failure"] == "infrastructure"
+    assert retrying.data["resumed"] is True
+    assert "worker shut down" in retrying.message
+
+
+async def test_a_lost_attempt_is_announced_when_its_retry_starts(
+    env, make_worker, snapshot_for, event_store, monkeypatch
+):
+    from epochvane.orchestration import activities
+
+    lost = iter([{"detail": "", "session": "ses-1"}])
+    monkeypatch.setattr(activities, "_previous_attempt", lambda: next(lost, {}))
+    runtime = Scripted("planner")
+    snapshot = snapshot_for(approvals=UNATTENDED)
+    async with make_worker(runtime) as worker:
+        status = await (await start_run(env.client, snapshot, worker.task_queue)).result()
+
+    assert status.phase == Phase.COMPLETED
+    assert runtime.requests[0].session_id == "ses-1"
+    [retrying] = kinds(event_store, snapshot, "agent.retrying")
+    assert retrying.data["lost"] is True and retrying.data["resumed"] is True
+    assert retrying.step == "plan"
+
+
+async def failure_gate(handle, decision_id: str = "failure-1"):
+    status = await wait_for(handle, decision_id)
+    assert status.phase == Phase.AWAITING_DECISION
+    assert status.pending_decision.kind == "failure"
+    return status
+
+
+async def test_a_hard_failure_opens_a_gate_and_retry_succeeds(
+    env, make_worker, snapshot_for, event_store
+):
+    runtime = Scripted("planner", forbidden)
+    snapshot = snapshot_for(approvals=UNATTENDED)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        status = await failure_gate(handle)
+        failure = status.pending_decision.failure
+        assert (failure.kind, failure.step, failure.role) == ("model_error", "plan", "planner")
+        assert failure.model == "local-planner"
+        assert status.failure == failure
+        assert status.pending_decision.models == ("local-coder",)
+        await handle.signal(AgentRunWorkflow.decide, Decision(id="failure-1", approved=True))
+        status = await handle.result()
+
+    assert status.phase == Phase.COMPLETED
+    assert status.failure is None
+    assert len(runtime.requests) == 2
+    assert runtime.requests[1].session_id == "ses-1"
+    [failed] = kinds(event_store, snapshot, "agent.failed")
+    assert failed.data["failure"] == "model_error" and failed.data["retryable"] is False
+    answers = [e.message for e in kinds(event_store, snapshot, "decision.answered")]
+    assert answers == ["retry"]
+
+
+async def test_diagnostics_are_redacted_everywhere(env, make_worker, snapshot_for, event_store):
+    runtime = Scripted("planner", forbidden)
+    snapshot = snapshot_for(approvals=UNATTENDED)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        status = await failure_gate(handle)
+        await handle.signal(AgentRunWorkflow.decide, Decision(id="failure-1", approved=False))
+        await handle.result()
+
+    token = runtime.requests[0].token
+    assert token and "apiKey [redacted]" in status.pending_decision.failure.diagnostic
+    history = b"".join([event.SerializeToString() async for event in handle.fetch_history_events()])
+    events = "".join(event.model_dump_json() for event in event_store.read(snapshot.uid))
+    assert token.encode() not in history
+    assert token not in events
+    assert "apiKey [redacted]" in events
+
+
+async def test_abandoning_a_failure_ends_in_a_reconciled_failed_status(
+    env, make_worker, snapshot_for, event_store
+):
+    runtime = Scripted("planner", forbidden)
+    snapshot = snapshot_for(approvals=UNATTENDED)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await failure_gate(handle)
+        await handle.signal(AgentRunWorkflow.decide, Decision(id="failure-1", approved=False))
+        status = await handle.result()
+        assert await handle.query(AgentRunWorkflow.status) == status
+
+    assert status.phase == Phase.FAILED
+    assert status.pending_decision is None
+    assert status.failure.kind == "model_error"
+    assert "forbidden" in status.failure.message
+    phases = [e.message for e in kinds(event_store, snapshot, "phase")]
+    assert phases[-1] == "Failed"
+
+
+async def test_retry_with_a_permitted_model_switches_the_role(
+    env, make_worker, snapshot_for, event_store
+):
+    runtime = Scripted("planner", forbidden)
+    snapshot = snapshot_for(approvals=UNATTENDED)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await failure_gate(handle)
+        refused = Decision(id="failure-1", approved=True, model="not-in-profile")
+        await handle.signal(AgentRunWorkflow.decide, refused)
+        for _ in range(100):
+            if kinds(event_store, snapshot, "decision.refused"):
+                break
+            await asyncio.sleep(0.1)
+        status = await failure_gate(handle)
+        assert len(runtime.requests) == 1
+        switched = Decision(id="failure-1", approved=True, model="local-coder")
+        await handle.signal(AgentRunWorkflow.decide, switched)
+        status = await handle.result()
+
+    assert status.phase == Phase.COMPLETED
+    assert runtime.requests[1].model.model == "coder"
+    assert status.models == {"planner": "local-coder"}
+    [refusal] = kinds(event_store, snapshot, "decision.refused")
+    assert "not-in-profile is not permitted" in refusal.message
+    answers = [e.message for e in kinds(event_store, snapshot, "decision.answered")]
+    assert answers == ["retry with local-coder"]
+
+
+async def test_guidance_at_a_failure_gate_reaches_the_retried_step(
+    env, make_worker, snapshot_for, event_store
+):
+    runtime = Scripted("planner", forbidden)
+    snapshot = snapshot_for(approvals={"push": "Denied"})
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await failure_gate(handle)
+        steer = Guidance(text="Use British spelling", interrupt=True)
+        await handle.signal(AgentRunWorkflow.guide, steer)
+        status = await failure_gate(handle)
+        await handle.signal(AgentRunWorkflow.decide, Decision(id="failure-1", approved=True))
+        status = await answer(handle, "plan-1")
+        assert status.plan_revision == 1
+        assert (await handle.result()).phase == Phase.COMPLETED
+
+    assert "Use British spelling" in runtime.requests[1].prompt
+
+
+async def test_a_fallback_model_is_tried_before_the_gate(
+    env, make_worker, snapshot_for, event_store
+):
+    runtime = Scripted("planner", forbidden)
+    roles = {"planner": {"fallback": "local-coder"}}
+    snapshot = snapshot_for(approvals=UNATTENDED, roles=roles)
+    async with make_worker(runtime) as worker:
+        status = await (await start_run(env.client, snapshot, worker.task_queue)).result()
+
+    assert status.phase == Phase.COMPLETED
+    assert [r.model.model for r in runtime.requests] == ["planner", "coder"]
+    assert runtime.requests[1].session_id == "ses-1"
+    assert status.models == {}
+    fallback = [e for e in kinds(event_store, snapshot, "agent.retrying") if "fallback" in e.data]
+    assert fallback and fallback[0].data["fallback"] == "local-coder"
+
+
+async def test_an_exhausted_run_budget_asks_instead_of_terminating(
+    env, make_worker, snapshot_for, event_store
+):
+    runtime = Scripted("planner", alive_for(2))
+    snapshot = snapshot_for(approvals=UNATTENDED, limits={"max_run_duration": timedelta(seconds=1)})
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        status = await wait_for(handle, "budget-1")
+        assert status.pending_decision.kind == "budget"
+        assert status.failure.step == "budget"
+        await handle.signal(AgentRunWorkflow.decide, Decision(id="budget-1", approved=True))
+        status = await handle.result()
+
+    assert status.phase == Phase.COMPLETED
+    answers = [e.message for e in kinds(event_store, snapshot, "decision.answered")]
+    assert answers[0] == "continue"
+
+
+async def garbled(request):
+    request.on_session("ses-1")
+    return AgentReply(text="I think the plan is fine", session_id="ses-1")
+
+
+async def test_a_repeatedly_unparseable_reply_opens_the_gate(
+    make_worker, snapshot_for, event_store
+):
+    runtime = Scripted("planner", garbled, garbled, garbled)
+    snapshot = snapshot_for(approvals=UNATTENDED)
+    fresh = await WorkflowEnvironment.start_time_skipping(data_converter=pydantic_data_converter)
+    async with fresh, make_worker(runtime, client=fresh.client) as worker:
+        handle = await start_run(fresh.client, snapshot, worker.task_queue)
+        await fresh.sleep(timedelta(minutes=1))
+        status = await failure_gate(handle)
+        assert status.failure.kind == "invalid_reply"
+        await handle.signal(AgentRunWorkflow.decide, Decision(id="failure-1", approved=True))
+        assert (await handle.result()).phase == Phase.COMPLETED
+
+    assert len(runtime.requests) == 4
+    assert "could not be used" in runtime.requests[1].prompt
+    assert [e.data["failure"] for e in kinds(event_store, snapshot, "agent.retrying")] == [
+        "invalid_reply",
+        "invalid_reply",
+    ]
