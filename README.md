@@ -285,7 +285,10 @@ provider**. Each run is a normal Paseo chat:
   2)"), and a hard failure appears as a permission prompt with the classification and a short
   diagnostic, offering **Retry**, **Retry with** each permitted model, and **Abandon**. You can keep
   steering while it waits; your guidance reaches the retried step.
-- **Stop** ends the run. A message after a run finishes starts a follow-up run in the same chat.
+- **Stop** ends the run. Typing a message while a run works never stops it: Paseo interrupts the
+  turn before delivering a typed message, so the Bridge waits a few seconds before stopping, and a
+  message in that window becomes guidance for the same run. A message after a run finishes starts a
+  follow-up run in the same chat.
 - Chats survive restarts: reopening replays the run and resumes a run that is still going.
 
 ```sh

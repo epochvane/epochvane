@@ -35,11 +35,13 @@ const CAPABILITIES = [
 ] as const;
 const MODEL = { id: "epochvane", label: "Epochvane run", isDefault: true };
 const RECONNECT_MS = 2000;
+const STOP_GRACE_MS = 5000;
 
 export interface ProviderDeps {
   api: EpochvaneApi;
   namespace(): Promise<string>;
   origin(cwd: string): Promise<string | undefined>;
+  stopGraceMs?: number;
 }
 
 interface ActiveRun {
@@ -58,6 +60,13 @@ interface Session {
   runs: RunRef[];
   objective?: string;
   active?: ActiveRun;
+  parked?: ParkedRun;
+}
+
+interface ParkedRun {
+  run: RunRef;
+  after: number;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 type Emit = (event: ProviderEvent) => void;
@@ -152,7 +161,7 @@ class Connection {
           input.response,
         );
       case "session.interrupt":
-        await this.stop(this.session(input.sessionId));
+        this.park(this.session(input.sessionId));
         this.emit({ type: "request.completed", requestId: input.requestId });
         return;
       case "session.configure":
@@ -298,8 +307,16 @@ class Connection {
       });
 
     const active = session.active;
-    if (active && (await this.guide(session, active, text, prompt))) {
+    if (active && (await this.guide(session, active.run, text, prompt))) {
       return reply({ type: "steer", turnId: active.turnId });
+    }
+    const parked = this.unpark(session);
+    if (parked && (await this.guide(session, parked.run, text, prompt, false))) {
+      const turnId = `turn-${parked.run.uid}-${prompt.clientMessageId}`;
+      reply({ type: "turn", turnId });
+      this.startTurn(session, parked.run, turnId, parked.after);
+      await this.askAgain(session);
+      return;
     }
     if (prompt.delivery === "steer") {
       return reply({
@@ -345,14 +362,15 @@ class Connection {
 
   private async guide(
     session: Session,
-    active: ActiveRun,
+    run: RunRef,
     text: string,
     prompt: Extract<ProviderInput, { type: "session.prompt" }>["prompt"],
+    interrupt = prompt.delivery === "steer",
   ): Promise<boolean> {
     try {
-      await this.deps.api.post(`${runPath(active.run)}/messages`, {
+      await this.deps.api.post(`${runPath(run)}/messages`, {
         text,
-        interrupt: prompt.delivery === "steer",
+        interrupt,
         clientMessageId: prompt.clientMessageId,
       });
     } catch (error) {
@@ -508,10 +526,41 @@ class Connection {
     });
   }
 
-  private async stop(session: Session): Promise<void> {
+  // Paseo interrupts the turn both for its Stop button and before delivering a message
+  // typed mid-turn. Stopping at once would throw away a durable run because someone
+  // typed, so the run keeps going and is only stopped if no message follows.
+  private park(session: Session): void {
     const active = session.active;
     if (!active) return;
-    await this.deps.api.post(`${runPath(active.run)}/stop`).catch((error) => {
+    active.abort.abort();
+    this.resolvePermission(session, active);
+    session.active = undefined;
+    this.emit({
+      type: "session.turn",
+      sessionId: session.id,
+      turnId: active.turnId,
+      state: "canceled",
+    });
+    this.unpark(session);
+    const timer = setTimeout(() => {
+      if (session.parked?.timer !== timer) return;
+      session.parked = undefined;
+      void this.stop(active.run).catch((error) =>
+        this.notify(session.id, message(error)),
+      );
+    }, this.deps.stopGraceMs ?? STOP_GRACE_MS);
+    session.parked = { run: active.run, after: active.after, timer };
+  }
+
+  private unpark(session: Session): ParkedRun | undefined {
+    const parked = session.parked;
+    if (parked) clearTimeout(parked.timer);
+    session.parked = undefined;
+    return parked;
+  }
+
+  private async stop(run: RunRef): Promise<void> {
+    await this.deps.api.post(`${runPath(run)}/stop`).catch((error) => {
       if (!(error instanceof ApiError && error.status === 409)) throw error;
     });
   }

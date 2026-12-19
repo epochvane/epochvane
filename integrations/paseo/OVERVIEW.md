@@ -11,7 +11,7 @@ Epochvane runs plan, implement, validate, review and publish work as Temporal wo
 - **Decide**: plan and publish approvals appear as permission prompts with Approve and Reject.
 - **Recover**: a failed step never ends the chat. Automatic retries show as notes, and a failure that needs you appears as a prompt with the classification and a short diagnostic, offering Retry, Retry with each permitted model, and Abandon. A used-up run budget asks to Continue or Abandon. You can keep steering while it waits.
 - **Steer**: a message while the run works becomes guidance for every later step. Sending it as a steer interrupts the current step and restarts it with your guidance. A message while a decision is pending revises it: the plan is redrawn, or the feedback is applied before publishing is asked again.
-- **Stop**: stopping the agent stops the run. A message after a run finishes starts a follow-up run in the same chat.
+- **Stop**: stopping the agent stops the run. Typing a message while the run works never stops it; the message becomes guidance for the same run. A message after a run finishes starts a follow-up run in the same chat.
 - **Resume**: reopening a chat replays its runs and resumes one that is still going.
 
 ## Setup

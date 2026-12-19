@@ -36,6 +36,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   per-role `models` chosen at failure gates.
 - Epochvane Bridge shows retries and failures in the chat and presents failure and budget gates as
   permission prompts; the chat stays usable while they wait.
+- A step whose worker was killed or lost announces its retry (`agent.retrying` with `lost`), and its
+  OpenCode session id is kept in the step's state directory so even a hard-killed attempt resumes.
 
 ### Changed
 - Epochvane Bridge is now a Paseo agent provider: each run is a native chat with permission prompts
@@ -44,6 +46,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - `GET /projects` returns each project's name and repository.
 - `maxRunDuration` is a soft budget: an exceeded run asks to continue or abandon (`budget-N`) instead
   of being terminated by a Temporal execution timeout.
+
+### Fixed
+- Epochvane Bridge: typing a message while a run worked stopped the run and started a new one,
+  because Paseo interrupts the turn before delivering a typed message. The run now keeps going and
+  the message becomes guidance; only an interrupt with no message after it stops the run.
 - The OpenCode step timeout is now a `24h` ceiling (was `45m`); stalls are detected separately.
 - OpenCode runs with `--thinking`, so reasoning counts as progress, and a step timeout keeps the
   output produced so far for the diagnostic.

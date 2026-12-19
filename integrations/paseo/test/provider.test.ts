@@ -85,13 +85,14 @@ class FakeApi {
   }
 }
 
-async function started() {
+async function started(stopGraceMs = 50) {
   const api = new FakeApi();
   const events: ProviderEvent[] = [];
   const provider = createEpochvaneProvider({
     api: api as unknown as EpochvaneApi,
     namespace: async () => "epochvane",
     origin: async () => undefined,
+    stopGraceMs,
   });
   const connection = await provider.connect({
     versions: [1],
@@ -203,6 +204,56 @@ test("a failure gate becomes a decision prompt and keeps the turn open", async (
     path: `${PATH}/decisions/failure-1`,
     body: { approved: true, comment: "", model: "local-coder" },
   });
+  await connection.close();
+});
+
+test("a message typed mid-turn guides the same run instead of stopping it", async () => {
+  const { api, events, send, connection } = await started();
+  api.push("phase", "AwaitingDecision");
+  api.push("decision.requested", PENDING.summary, "failure-1", {
+    kind: "failure",
+    failure: FAILURE,
+    models: ["local-coder"],
+  });
+  api.status = { ...api.status, pendingDecision: PENDING };
+  await settle();
+
+  await send({ type: "session.interrupt", requestId: "i1", sessionId: "s1" });
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "What is the status?" }] },
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  const paths = api.posts.map((post) => post.path);
+  assert.ok(!paths.includes(`${PATH}/stop`));
+  assert.equal(paths.filter((path) => path === "/runs").length, 1);
+  assert.deepEqual(api.posts.at(-1), {
+    path: `${PATH}/messages`,
+    body: { text: "What is the status?", interrupt: false, clientMessageId: "m2" },
+  });
+  assert.deepEqual(
+    turns(events).map((turn) => turn.state),
+    ["started", "canceled", "started"],
+  );
+  assert.deepEqual(
+    permissions(events).map((prompt) => prompt.id),
+    ["failure-1", "failure-1"],
+  );
+  await connection.close();
+});
+
+test("an interrupt with no message after it stops the run", async () => {
+  const { api, send, connection } = await started();
+  await send({ type: "session.interrupt", requestId: "i1", sessionId: "s1" });
+  assert.ok(!api.posts.some((post) => post.path === `${PATH}/stop`));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(api.posts.at(-1)?.path, `${PATH}/stop`);
   await connection.close();
 });
 
