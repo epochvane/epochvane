@@ -579,6 +579,25 @@ async def test_a_worker_shutdown_mid_step_is_an_infrastructure_failure(
     assert "worker shut down" in retrying.message
 
 
+async def test_a_lost_attempt_is_announced_when_its_retry_starts(
+    env, make_worker, snapshot_for, event_store, monkeypatch
+):
+    from epochvane.orchestration import activities
+
+    lost = iter([{"detail": "", "session": "ses-1"}])
+    monkeypatch.setattr(activities, "_previous_attempt", lambda: next(lost, {}))
+    runtime = Scripted("planner")
+    snapshot = snapshot_for(approvals=UNATTENDED)
+    async with make_worker(runtime) as worker:
+        status = await (await start_run(env.client, snapshot, worker.task_queue)).result()
+
+    assert status.phase == Phase.COMPLETED
+    assert runtime.requests[0].session_id == "ses-1"
+    [retrying] = kinds(event_store, snapshot, "agent.retrying")
+    assert retrying.data["lost"] is True and retrying.data["resumed"] is True
+    assert retrying.step == "plan"
+
+
 async def failure_gate(handle, decision_id: str = "failure-1"):
     status = await wait_for(handle, decision_id)
     assert status.phase == Phase.AWAITING_DECISION

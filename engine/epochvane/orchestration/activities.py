@@ -201,6 +201,8 @@ class RunActivities:
             raise AgentFailure(FailureKind.INFRASTRUCTURE, message, retryable=False)
         previous = _previous_attempt()
         session = previous.get("session") or step.resume
+        if previous and "failure" not in previous:
+            await self._announce_lost_attempt(step, role_name, step_name, session)
         async with (
             _Pulse(self._heartbeat_every, session, previous) as pulse,
             self._model_access(step, role) as (endpoint, token, traffic),
@@ -279,6 +281,30 @@ class RunActivities:
     async def _narrate(self, step: StepInput, role: str, step_name: str, state: str) -> None:
         await self._emit(
             step, "agent.thinking", f"{role} is still working: {state}", role, step_name
+        )
+
+    async def _announce_lost_attempt(
+        self, step: StepInput, role: str, step_name: str, session: str | None
+    ) -> None:
+        attempt = activity.info().attempt
+        action = "resuming the session" if session else "retrying"
+        message = (
+            "the previous attempt was lost (worker stopped or unreachable) "
+            f"[{FailureKind.INFRASTRUCTURE}]; {action} (attempt {attempt})"
+        )
+        await self._emit(
+            step,
+            "agent.retrying",
+            message,
+            role,
+            step_name,
+            data={
+                "failure": FailureKind.INFRASTRUCTURE.value,
+                "attempt": attempt - 1,
+                "retryable": True,
+                "resumed": bool(session),
+                "lost": True,
+            },
         )
 
     async def _report(self, step: StepInput, role: str, failure: AgentFailure) -> None:
