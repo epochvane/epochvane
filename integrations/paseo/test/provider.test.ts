@@ -235,7 +235,7 @@ test("a message typed mid-turn guides the same run instead of stopping it", asyn
   assert.equal(paths.filter((path) => path === "/runs").length, 1);
   assert.deepEqual(api.posts.at(-1), {
     path: `${PATH}/messages`,
-    body: { text: "What is the status?", interrupt: false, clientMessageId: "m2" },
+    body: { text: "What is the status?", interrupt: true, clientMessageId: "m2" },
   });
   assert.deepEqual(
     turns(events).map((turn) => turn.state),

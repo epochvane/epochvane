@@ -311,7 +311,7 @@ class Connection {
       return reply({ type: "steer", turnId: active.turnId });
     }
     const parked = this.unpark(session);
-    if (parked && (await this.guide(session, parked.run, text, prompt, false))) {
+    if (parked && (await this.guide(session, parked.run, text, prompt, true))) {
       const turnId = `turn-${parked.run.uid}-${prompt.clientMessageId}`;
       reply({ type: "turn", turnId });
       this.startTurn(session, parked.run, turnId, parked.after);

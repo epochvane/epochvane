@@ -93,6 +93,7 @@ class StepInput(Model):
     workspace: Workspace
     guidance: tuple[str, ...] = ()
     resume: str | None = None
+    steered: bool = False
 
 
 class TaskInput(StepInput):

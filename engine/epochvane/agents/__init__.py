@@ -8,6 +8,7 @@ from .prompts import (
     repair_task,
     resumed_prompt,
     reviewer_prompt,
+    steered_prompt,
 )
 
 __all__ = [
@@ -27,4 +28,5 @@ __all__ = [
     "repair_task",
     "resumed_prompt",
     "reviewer_prompt",
+    "steered_prompt",
 ]

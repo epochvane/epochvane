@@ -277,17 +277,18 @@ provider**. Each run is a normal Paseo chat:
   remote, or chosen in the composer.
 - Your first message is the request. Agent output, tool use, validation and review stream into the
   chat, and plan and publish approvals appear as Paseo permission prompts.
-- **Steer** at any time. A message while the agent works is added as guidance to every later step;
-  sending it as a steer interrupts the current step and restarts it with your guidance. A message
-  while a plan or publish decision is pending revises it instead: the plan is redrawn, or your
-  feedback is applied before publishing is asked again.
+- **Steer** at any time. A message while the agent works interrupts the current step, which
+  continues its agent session with your guidance; the guidance also applies to every later step. A
+  message while a plan or publish decision is pending revises it instead: the plan is redrawn, or
+  your feedback is applied before publishing is asked again.
 - **Failures** never end the chat. Automatic retries show as notes ("resuming the session (attempt
   2)"), and a hard failure appears as a permission prompt with the classification and a short
   diagnostic, offering **Retry**, **Retry with** each permitted model, and **Abandon**. You can keep
   steering while it waits; your guidance reaches the retried step.
 - **Stop** ends the run. Typing a message while a run works never stops it: Paseo interrupts the
   turn before delivering a typed message, so the Bridge waits a few seconds before stopping, and a
-  message in that window becomes guidance for the same run. A message after a run finishes starts a
+  message in that window interrupts the current step instead. The step continues its agent session
+  with your message, so nothing it has done so far is lost. A message after a run finishes starts a
   follow-up run in the same chat.
 - Chats survive restarts: reopening replays the run and resumes a run that is still going.
 
@@ -325,7 +326,7 @@ Set the API URL (and namespace) under the plugin's Connection settings.
 | `epochvane run RUN -c CONFIG` | Start a run and print its workflow id |
 | `epochvane status ID` | Show run phase, progress and pending decision |
 | `epochvane decide ID DECISION --approve/--reject [--model M]` | Answer a pending decision; `--model` retries a failed step with another permitted model |
-| `epochvane guide ID TEXT [--interrupt]` | Steer a run; `--interrupt` restarts the running step |
+| `epochvane guide ID TEXT [--interrupt]` | Steer a run; `--interrupt` makes the running step continue its session with the guidance now |
 | `epochvane stop ID` | Stop a run |
 | `epochvane worker [--sandbox local\|docker]` | Run the engine worker |
 | `epochvane serve -c CONFIG` | Run the HTTP API |

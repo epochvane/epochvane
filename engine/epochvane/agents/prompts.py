@@ -107,6 +107,18 @@ def continuation_prompt(guidance: tuple[str, ...] = (), rejected: str | None = N
     return "\n\n".join(parts)
 
 
+def steered_prompt(guidance: tuple[str, ...]) -> str:
+    notes = "\n".join(f"- {note.strip()}" for note in guidance)
+    return (
+        "The operator interrupted you with new guidance. Take it into account now, revising "
+        "anything you have already done that conflicts with it, then carry on with the task. "
+        "Do not start over.\n\n"
+        f"{_GUIDANCE}\n{notes}\n\n"
+        "When the task is done, give your final answer in exactly the format requested at the "
+        "start of this session."
+    )
+
+
 def resumed_prompt(prompt: str, partial: str) -> str:
     return (
         f"{prompt}\n\nA previous attempt at this step was interrupted after producing:\n"

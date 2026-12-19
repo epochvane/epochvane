@@ -23,6 +23,7 @@ from epochvane.agents import (
     planner_prompt,
     resumed_prompt,
     reviewer_prompt,
+    steered_prompt,
 )
 from epochvane.events import EventKind, EventSink, Redactor, RunEvent
 from epochvane.models import GatewayError, ModelGateway, Traffic
@@ -204,7 +205,7 @@ class RunActivities:
             raise AgentFailure(FailureKind.INFRASTRUCTURE, message, retryable=False)
         previous = _previous_attempt()
         marker = _state_dir(step.workspace, step_name) / SESSION_MARKER
-        saved = _read_session(marker) if previous else None
+        saved = _read_session(marker) if previous or step.steered else None
         session = previous.get("session") or saved or step.resume
         if previous and "failure" not in previous:
             await self._announce_lost_attempt(step, role_name, step_name, session)
@@ -220,7 +221,7 @@ class RunActivities:
             pulse.narrate(liveness, self._quiet_notice, narrate)
             request = AgentRequest(
                 role=role_name,
-                prompt=_attempt_prompt(prompt, previous, session, step.guidance),
+                prompt=_attempt_prompt(prompt, previous, session, step),
                 read_only=role_name != IMPLEMENTER,
                 model=role.model,
                 provider=role.provider,
@@ -475,11 +476,13 @@ def _previous_attempt() -> dict[str, Any]:
 
 
 def _attempt_prompt(
-    prompt: str, previous: dict[str, Any], session: str | None, guidance: tuple[str, ...]
+    prompt: str, previous: dict[str, Any], session: str | None, step: StepInput
 ) -> str:
+    if session and step.steered and not previous:
+        return steered_prompt(step.guidance)
     if session:
         invalid = previous.get("failure") == FailureKind.INVALID_REPLY
-        return continuation_prompt(guidance, previous.get("error") if invalid else None)
+        return continuation_prompt(step.guidance, previous.get("error") if invalid else None)
     if partial_reply := previous.get("partial"):
         return resumed_prompt(prompt, partial_reply)
     return prompt

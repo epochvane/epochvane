@@ -45,6 +45,7 @@ with workflow.unsafe.imports_passed_through():
 
 FAILURE_GATES = "failure-gates"
 RUN_BUDGET = "run-budget"
+STEER_RESUMES = "steer-resumes"
 
 _RETRY = RetryPolicy(maximum_attempts=3)
 _AGENT_RETRY = RetryPolicy(
@@ -299,9 +300,11 @@ class AgentRunWorkflow:
         timeout = _AGENT
         if role := _STEP_ROLES.get(name):
             timeout = (arg.snapshot.roles[role].timeout or AGENT_TIMEOUT) + _AGENT_MARGIN
+        steered = False
         while True:
             self._interrupted = False
-            guided = arg.model_copy(update={"guidance": tuple(g.text for g in self._guidance)})
+            guidance = tuple(g.text for g in self._guidance)
+            guided = arg.model_copy(update={"guidance": guidance, "steered": steered})
             handle = workflow.start_activity(
                 name,
                 guided,
@@ -319,6 +322,7 @@ class AgentRunWorkflow:
                 await handle
             if self._stopped:
                 raise _Stopped
+            steered = workflow.patched(STEER_RESUMES)
             await self._emit("interrupted", f"{name} restarted with new guidance")
 
     def _routed(self, arg: StepInput, role: str | None, fallback: str | None) -> StepInput:

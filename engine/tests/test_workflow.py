@@ -362,6 +362,34 @@ async def test_interrupt_restarts_the_running_step_with_guidance(
     assert guidance_event.data == {"clientMessageId": "c1", "interrupt": True}
 
 
+async def test_an_interrupt_continues_the_steps_session_with_the_guidance(
+    env, make_worker, snapshot_for
+):
+    started = asyncio.Event()
+
+    async def working(request):
+        request.on_session("ses-7")
+        started.set()
+        await asyncio.Event().wait()
+
+    runtime = Scripted("implementer", working)
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await asyncio.wait_for(started.wait(), 10)
+        guidance = Guidance(text="Don't touch the schema", interrupt=True)
+        await handle.signal(AgentRunWorkflow.guide, guidance)
+        status = await handle.result()
+
+    assert status.phase == Phase.COMPLETED
+    first, steered = runtime.requests[:2]
+    assert first.session_id is None
+    assert steered.session_id == "ses-7"
+    assert "interrupted you with new guidance" in steered.prompt
+    assert "Don't touch the schema" in steered.prompt
+    assert "final answer now" not in steered.prompt
+
+
 async def test_stop_ends_a_running_step(env, make_worker, snapshot_for):
     runtime = StallingRuntime("planner")
     async with make_worker(runtime) as worker:
