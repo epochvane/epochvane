@@ -24,6 +24,5 @@ async def start_run(
         id=snapshot.workflow_id,
         task_queue=task_queue,
         id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
-        execution_timeout=snapshot.limits.max_run_duration,
         memo={"name": snapshot.run_name, "project": snapshot.project_name},
     )

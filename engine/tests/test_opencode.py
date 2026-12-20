@@ -1,11 +1,20 @@
+import asyncio
 import json
+import time
 from dataclasses import replace
 from datetime import timedelta
 
 import pytest
 
 from epochvane.resources.models import AgentModelSpec, ModelProviderSpec
-from epochvane.runtimes import AgentRequest, OpenCodeRuntime, RuntimeFailure
+from epochvane.runtimes import (
+    AgentRequest,
+    FailureKind,
+    Liveness,
+    OpenCodeRuntime,
+    RuntimeFailure,
+    watched,
+)
 from epochvane.runtimes.opencode import opencode_config, parse_events
 from epochvane.sandboxes import ExecResult, Sandbox
 
@@ -101,3 +110,138 @@ def test_config_never_carries_the_real_endpoint_or_credentials():
     assert "http://llm" not in text
     assert "model-credentials" not in text
     assert "epv_run_token" not in repr(request)
+
+
+def shell_returning(exit_code: int, stdout: str = "", stderr: str = "", calls: list | None = None):
+    async def shell(argv, env, timeout, on_line):
+        if calls is not None:
+            calls.append((argv, env))
+        for line in stdout.splitlines():
+            await on_line(line)
+        return ExecResult(exit_code=exit_code, stdout=stdout, stderr=stderr)
+
+    return shell
+
+
+async def failure_of(shell, request=None) -> RuntimeFailure:
+    sandbox = Sandbox(name="s", template="t", workspace="/ws")
+    with pytest.raises(RuntimeFailure) as raised:
+        await OpenCodeRuntime().run(request or make_request(), sandbox, shell)
+    return raised.value
+
+
+async def test_the_step_timeout_is_classified_with_a_diagnostic():
+    stdout = events({"type": "step_start"}, {"type": "tool_use", "part": {"tool": "read"}})
+    failure = await failure_of(shell_returning(124, stdout, "partial log\ntimed out"))
+    assert failure.kind is FailureKind.TIMEOUT
+    assert failure.retryable
+    assert failure.session_id == "ses_1"
+    assert "exit code: 124" in failure.diagnostic
+    assert "last events: step_start, tool_use" in failure.diagnostic
+    assert "partial log" in failure.diagnostic
+
+
+@pytest.mark.parametrize(
+    ("error", "retryable"),
+    [
+        ({"name": "APIError", "data": {"message": "overloaded", "statusCode": 503}}, True),
+        ({"name": "APIError", "data": {"message": "slow down", "statusCode": 429}}, True),
+        ({"name": "APIError", "data": {"message": "forbidden", "statusCode": 403}}, False),
+        ({"name": "APIError", "data": {"message": "no such model", "statusCode": 404}}, False),
+        ({"name": "APIError", "data": {"message": "x", "isRetryable": False}}, False),
+        ({"name": "ProviderInitError"}, True),
+    ],
+)
+async def test_model_errors_are_retryable_only_when_transient(error, retryable):
+    failure = await failure_of(shell_returning(1, events({"type": "error", "error": error})))
+    assert failure.kind is FailureKind.MODEL_ERROR
+    assert failure.retryable is retryable
+    assert "error event:" in failure.diagnostic
+
+
+async def test_a_crash_without_error_events_is_a_retryable_runtime_crash():
+    failure = await failure_of(shell_returning(137, "not json\n", "Segmentation fault"))
+    assert failure.kind is FailureKind.RUNTIME_CRASH
+    assert failure.retryable
+    assert "Segmentation fault" in failure.diagnostic
+
+
+async def test_a_truncated_turn_is_an_empty_reply():
+    stdout = events(
+        {"type": "step_start"},
+        {"type": "reasoning", "part": {"text": "hmm"}},
+        {"type": "step_finish", "part": {"reason": "length"}},
+    )
+    failure = await failure_of(shell_returning(0, stdout))
+    assert failure.kind is FailureKind.EMPTY_REPLY
+    assert "output token limit" in str(failure)
+    assert "finish reason: length" in failure.diagnostic
+
+
+async def test_a_retry_continues_the_session_with_persisted_state():
+    calls, sessions, seen = [], [], []
+
+    async def observe(activity):
+        seen.append(activity.kind)
+
+    request = replace(
+        make_request(), session_id="ses_0", on_session=sessions.append, on_activity=observe
+    )
+    stdout = events({"type": "reasoning"}, {"type": "text", "part": {"text": "ok"}})
+    sandbox = Sandbox(name="s", template="t", workspace="/ws", state="/state")
+    reply = await OpenCodeRuntime().run(request, sandbox, shell_returning(0, stdout, calls=calls))
+
+    argv, env = calls[0]
+    assert argv[argv.index("--session") + 1] == "ses_0"
+    assert argv[-1] == "do it"
+    assert env["XDG_DATA_HOME"] == "/state"
+    assert sessions == ["ses_1"]
+    assert seen == ["thinking", "text"]
+    assert reply.session_id == "ses_1"
+
+
+def test_output_limit_comes_from_the_model():
+    request = make_request()
+    model = request.model.model_copy(update={"max_output_tokens": 32000})
+    config = opencode_config(replace(request, model=model))
+    assert config["provider"]["epochvane"]["models"]["coder"]["limit"]["output"] == 32000
+    assert opencode_config(request)["provider"]["epochvane"]["models"]["coder"]["limit"] == {
+        "context": 1000,
+        "output": 8192,
+    }
+
+
+async def test_watched_kills_a_stalled_call_but_not_a_slow_live_one():
+    liveness = Liveness()
+    liveness.session = "ses_9"
+
+    async def alive():
+        for _ in range(6):
+            await asyncio.sleep(0.05)
+            liveness.saw_output()
+        return "done"
+
+    assert await watched(alive(), liveness, timedelta(milliseconds=150)) == "done"
+
+    with pytest.raises(RuntimeFailure) as raised:
+        await watched(asyncio.Event().wait(), Liveness(), timedelta(milliseconds=100))
+    assert raised.value.kind is FailureKind.TIMEOUT
+    assert "stalled" in str(raised.value)
+
+
+async def test_model_traffic_counts_as_liveness():
+    class Traffic:
+        last = None
+        in_flight = 1
+
+    traffic = Traffic()
+    liveness = Liveness(traffic)
+
+    async def streaming():
+        for _ in range(6):
+            await asyncio.sleep(0.05)
+            traffic.last = time.monotonic()
+        return "done"
+
+    assert await watched(streaming(), liveness, timedelta(milliseconds=150)) == "done"
+    assert "1 in flight" in liveness.describe()

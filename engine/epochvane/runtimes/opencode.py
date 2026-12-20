@@ -1,17 +1,31 @@
 import json
+import time
+from collections import deque
+from typing import Any
 
 from epochvane.sandboxes import Sandbox
+from epochvane.sandboxes.process import TIMEOUT_EXIT_CODE
 
-from .contract import AgentActivity, AgentReply, AgentRequest, RuntimeFailure, Shell
+from .contract import (
+    AgentActivity,
+    AgentReply,
+    AgentRequest,
+    FailureKind,
+    RuntimeFailure,
+    Shell,
+)
 
 PROVIDER_ID = "epochvane"
 CONFIG_HOME = "/tmp/epochvane-opencode"
+DEFAULT_OUTPUT_TOKENS = 8192
+STDERR_TAIL = 1500
 
 _PACKAGES = {
     "OpenAICompatible": "@ai-sdk/openai-compatible",
     "OpenAI": "@ai-sdk/openai",
     "Anthropic": "@ai-sdk/anthropic",
 }
+_RETRYABLE_STATUS = {408, 409, 425, 429}
 
 
 class OpenCodeRuntime:
@@ -23,10 +37,13 @@ class OpenCodeRuntime:
             "OPENCODE_CONFIG_CONTENT": json.dumps(opencode_config(request)),
             "XDG_CONFIG_HOME": CONFIG_HOME,
         }
+        if sandbox.state:
+            env["XDG_DATA_HOME"] = sandbox.state
         argv = [
             self._binary,
             "run",
             "--pure",
+            "--thinking",
             "--format",
             "json",
             "--dir",
@@ -35,17 +52,46 @@ class OpenCodeRuntime:
             f"{PROVIDER_ID}/{request.model.model}",
             "--agent",
             "plan" if request.read_only else "build",
+            *(["--session", request.session_id] if request.session_id else []),
             request.prompt,
         ]
+        live = Trace(session=request.session_id)
+        request.liveness.trail = lambda: live.describe(None, _elapsed(request), "")
 
         async def observe(line: str) -> None:
-            if activity := activity_from(line):
+            request.liveness.saw_output()
+            known = live.session
+            event = live.record(line)
+            if event is None:
+                return
+            if live.session and live.session != known:
+                request.on_session(live.session)
+            if activity := activity_of(event):
                 await request.on_activity(activity)
 
         result = await shell(argv, env, request.timeout, observe)
+        trace = Trace.of(result.stdout, session=live.session)
+        diagnostic = trace.describe(result.exit_code, _elapsed(request), result.stderr)
+        if result.exit_code == TIMEOUT_EXIT_CODE:
+            message = f"opencode hit the {request.timeout} step timeout"
+            raise trace.failure(message, FailureKind.TIMEOUT, diagnostic)
+        if trace.errors:
+            raise trace.failure(
+                f"opencode error: {trace.errors[-1]}",
+                FailureKind.MODEL_ERROR,
+                diagnostic,
+                retryable=trace.transient,
+            )
         if not result.ok:
-            raise RuntimeFailure(f"opencode exited {result.exit_code}: {result.stderr[-2000:]}")
-        return parse_events(result.stdout)
+            message = f"opencode exited {result.exit_code}"
+            raise trace.failure(message, FailureKind.RUNTIME_CRASH, diagnostic)
+        if not trace.reply:
+            raise trace.failure(trace.empty_reason(), FailureKind.EMPTY_REPLY, diagnostic)
+        return AgentReply(text=trace.reply, session_id=trace.session)
+
+
+def _elapsed(request: AgentRequest) -> float:
+    return time.monotonic() - request.liveness.started
 
 
 def opencode_config(request: AgentRequest) -> dict:
@@ -55,7 +101,8 @@ def opencode_config(request: AgentRequest) -> dict:
         options["apiKey"] = request.token
     model_options: dict = {"tools": model.capabilities.tool_calling}
     if model.context_window:
-        model_options["limit"] = {"context": model.context_window, "output": 8192}
+        output = model.max_output_tokens or DEFAULT_OUTPUT_TOKENS
+        model_options["limit"] = {"context": model.context_window, "output": output}
     mutation = "deny" if request.read_only else "allow"
     return {
         "provider": {
@@ -70,10 +117,11 @@ def opencode_config(request: AgentRequest) -> dict:
 
 
 def activity_from(line: str) -> AgentActivity | None:
-    try:
-        event = json.loads(line)
-    except json.JSONDecodeError:
-        return None
+    event = _decode(line)
+    return activity_of(event) if event else None
+
+
+def activity_of(event: dict[str, Any]) -> AgentActivity | None:
     part = event.get("part") or {}
     match event.get("type"):
         case "text":
@@ -81,22 +129,114 @@ def activity_from(line: str) -> AgentActivity | None:
         case "tool_use":
             state = part.get("state") or {}
             return AgentActivity("tool", f"{part.get('tool')} {state.get('title') or ''}".strip())
+        case "reasoning" | "step_start" | "step_finish":
+            return AgentActivity("thinking", "")
     return None
 
 
 def parse_events(stream: str) -> AgentReply:
-    texts: list[str] = []
-    session = None
-    for line in filter(None, map(str.strip, stream.splitlines())):
-        event = json.loads(line)
-        session = event.get("sessionID", session)
-        match event.get("type"):
+    trace = Trace.of(stream)
+    if trace.errors:
+        raise trace.failure(f"opencode error: {trace.errors[-1]}", FailureKind.MODEL_ERROR, "")
+    if not trace.reply:
+        raise trace.failure(trace.empty_reason(), FailureKind.EMPTY_REPLY, "")
+    return AgentReply(text=trace.reply, session_id=trace.session)
+
+
+class Trace:
+    def __init__(self, session: str | None = None) -> None:
+        self.session = session
+        self.types: deque[str] = deque(maxlen=12)
+        self.errors: list[str] = []
+        self.transient = True
+        self.finish: str | None = None
+        self._texts: list[str] = []
+
+    @classmethod
+    def of(cls, stream: str, session: str | None = None) -> "Trace":
+        trace = cls(session)
+        for line in stream.splitlines():
+            trace.record(line)
+        return trace
+
+    @property
+    def reply(self) -> str:
+        return "".join(self._texts)
+
+    def record(self, line: str) -> dict[str, Any] | None:
+        event = _decode(line)
+        if event is None:
+            return None
+        kind = str(event.get("type"))
+        self.types.append(kind)
+        self.session = event.get("sessionID") or self.session
+        part = event.get("part") or {}
+        match kind:
             case "step_start":
-                texts = []
+                self._texts = []
             case "text":
-                texts.append(event["part"]["text"])
+                self._texts.append(part.get("text", ""))
+            case "step_finish":
+                self.finish = part.get("reason") or self.finish
             case "error":
-                raise RuntimeFailure(f"opencode error: {json.dumps(event.get('error'))[:2000]}")
-    if not texts:
-        raise RuntimeFailure("opencode produced no reply")
-    return AgentReply(text="".join(texts), session_id=session)
+                error = event.get("error")
+                if not isinstance(error, dict):
+                    error = {"data": {"message": str(error)}}
+                self.errors.append(_describe_error(error))
+                self.transient = self.transient and _transient(error)
+        return event
+
+    def empty_reason(self) -> str:
+        if self.finish == "length":
+            return "opencode produced no reply: the turn hit the output token limit"
+        return "opencode produced no reply"
+
+    def failure(
+        self, message: str, kind: FailureKind, diagnostic: str, retryable: bool = True
+    ) -> RuntimeFailure:
+        return RuntimeFailure(
+            message, kind, retryable=retryable, diagnostic=diagnostic, session_id=self.session
+        )
+
+    def describe(self, exit_code: int | None, elapsed: float, stderr: str) -> str:
+        lines = [
+            f"exit code: {'none (killed)' if exit_code is None else exit_code}",
+            f"elapsed: {elapsed:.0f}s",
+            f"last events: {', '.join(self.types) or 'none'}",
+        ]
+        if self.finish:
+            lines.append(f"finish reason: {self.finish}")
+        lines.extend(f"error event: {error}" for error in self.errors[-3:])
+        if tail := stderr[-STDERR_TAIL:].strip():
+            lines.append(f"stderr (tail):\n{tail}")
+        return "\n".join(lines)
+
+
+def _decode(line: str) -> dict[str, Any] | None:
+    try:
+        event = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    return event if isinstance(event, dict) else None
+
+
+def _data(error: dict[str, Any]) -> dict[str, Any]:
+    data = error.get("data")
+    return data if isinstance(data, dict) else {}
+
+
+def _describe_error(error: dict[str, Any]) -> str:
+    data = _data(error)
+    status = data.get("statusCode")
+    summary = f"{error.get('name') or 'error'}: {data.get('message') or json.dumps(error)}"
+    return f"{summary} (status {status})"[:500] if status else summary[:500]
+
+
+def _transient(error: dict[str, Any]) -> bool:
+    data = _data(error)
+    if isinstance(data.get("isRetryable"), bool):
+        return data["isRetryable"]
+    status = data.get("statusCode")
+    if isinstance(status, int) and 400 <= status < 500:
+        return status in _RETRYABLE_STATUS
+    return True

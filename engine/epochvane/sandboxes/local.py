@@ -10,7 +10,12 @@ class LocalSandboxProvider:
     async def claim(self, request: SandboxRequest) -> Sandbox:
         if not Path(request.workspace).is_dir():
             raise FileNotFoundError(request.workspace)
-        return Sandbox(name=request.name, template=request.template, workspace=request.workspace)
+        return Sandbox(
+            name=request.name,
+            template=request.template,
+            workspace=request.workspace,
+            state=request.state_path,
+        )
 
     async def exec(
         self,

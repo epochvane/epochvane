@@ -1,3 +1,5 @@
+from datetime import timedelta
+
 import pytest
 
 from epochvane.config import YamlConfigurationProvider
@@ -64,3 +66,31 @@ def test_requires_planner_role(examples_dir, tmp_path):
     store = YamlConfigurationProvider(examples_dir, tmp_path).load()
     with pytest.raises(ResolutionError, match="planner"):
         RunResolver(store).resolve(make_run(profileRef="no-planner"))
+
+
+def test_roles_carry_timeouts_and_permitted_models(examples_dir, tmp_path):
+    (tmp_path / "profile.yaml").write_text(
+        "kind: AgentProfile\nmetadata: {name: patient, namespace: epochvane}\n"
+        "spec:\n  roles:\n"
+        "    planner: {runtimeRef: opencode, modelRef: local-planner, timeout: 2h,"
+        " stallTimeout: 45m, fallbackModelRef: local-coder}\n"
+        "    implementer: {runtimeRef: opencode, modelRef: local-coder}\n"
+    )
+    store = YamlConfigurationProvider(examples_dir, tmp_path).load()
+    snapshot = RunResolver(store).resolve(make_run(profileRef="patient"))
+
+    planner, implementer = snapshot.roles["planner"], snapshot.roles["implementer"]
+    assert planner.timeout == timedelta(hours=2)
+    assert planner.stall_timeout == timedelta(minutes=45)
+    assert planner.fallback == "local-coder"
+    assert planner.permitted_models == ("local-planner", "local-coder")
+    assert implementer.timeout is None and implementer.stall_timeout is None
+    assert implementer.permitted_models == ("local-coder", "local-planner")
+    switched = planner.using("local-coder")
+    assert (switched.model_name, switched.model.model) == ("local-coder", "coder")
+    assert switched.timeout == planner.timeout
+
+
+def test_existing_profiles_keep_their_defaults(resolver):
+    role = resolver.resolve(make_run()).roles["reviewer"]
+    assert (role.timeout, role.stall_timeout, role.fallback) == (None, None, None)

@@ -27,8 +27,8 @@ fmt: ## Format Python sources
 test: ## Run the engine test suite
 	$(BIN)/pytest engine
 
-plugin-check: ## Typecheck the Paseo plugin
-	cd $(PLUGIN) && npm run typecheck
+plugin-check: ## Typecheck and test the Paseo plugin
+	cd $(PLUGIN) && npm run typecheck && npm test
 
 check: lint test plugin-check ## Everything CI runs
 

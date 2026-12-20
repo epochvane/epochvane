@@ -97,13 +97,17 @@ def decide(
     decision_id: str,
     approve: Annotated[bool, typer.Option("--approve/--reject")],
     comment: str = "",
+    model: Annotated[
+        str | None, typer.Option(help="Retry a failed step with this permitted AgentModel")
+    ] = None,
     address: AddressOption = "localhost:7233",
     namespace: NamespaceOption = "default",
 ) -> None:
     async def signal() -> None:
         client = await connect(address, namespace)
         await client.get_workflow_handle(workflow_id).signal(
-            AgentRunWorkflow.decide, Decision(id=decision_id, approved=approve, comment=comment)
+            AgentRunWorkflow.decide,
+            Decision(id=decision_id, approved=approve, comment=comment, model=model),
         )
 
     asyncio.run(signal())

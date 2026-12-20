@@ -11,6 +11,7 @@ class SandboxRequest(Model):
     step: str
     workspace: str
     read_only_paths: tuple[str, ...] = ()
+    state_path: str | None = None
 
     @property
     def name(self) -> str:
@@ -21,6 +22,7 @@ class Sandbox(Model):
     name: str
     template: str
     workspace: str
+    state: str | None = None
 
 
 class ExecResult(Model):
