@@ -278,6 +278,10 @@ provider**. Each run is a normal Paseo chat:
 - Pick the **profile** in Paseo's model picker: **Project default** runs with the project's
   `defaultProfileRef`, and every `AgentProfile` is listed with the model each role uses. The choice
   is saved with the chat and applies to the next run it starts.
+- Mix models per role with the **Planner**, **Implementer** and **Reviewer** selectors in the
+  composer. Each offers only the role's permitted models: its own, its `alternateModelRefs` and
+  `fallbackModelRef`, and the other roles' models in the profile. A model reaches a role only if
+  the profile lists it, so list a hosted model only where you mean to send code to it.
 - Your first message is the request. Agent output, tool use, validation and review stream into the
   chat, and plan and publish approvals appear as Paseo permission prompts.
 - **Steer** at any time. A message while the agent works interrupts the current step, which
@@ -318,9 +322,9 @@ Set the API URL (and namespace) under the plugin's Connection settings.
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /projects` | Configured projects |
-| `GET /profiles` | Profiles with each role's model; `?namespace=` (default `epochvane`) |
-| `POST /runs` | Start a run `{project, objective, name?, profile?}` |
+| `GET /projects` | Configured projects with their default profile |
+| `GET /profiles` | Profiles with each role's model and permitted `choices`; `?namespace=` (default `epochvane`) |
+| `POST /runs` | Start a run `{project, objective, name?, profile?, models?}`; `models` maps a role to one of its permitted AgentModels |
 | `GET /runs` | Recent runs with status |
 | `GET /runs/{ns}/{uid}` | Run status |
 | `POST /runs/{ns}/{uid}/decisions/{id}` | Answer a decision `{approved, comment?, model?}`; `model` retries a failed step with another permitted model |
@@ -334,7 +338,7 @@ Set the API URL (and namespace) under the plugin's Connection settings.
 | --- | --- |
 | `epochvane validate PATH...` | Load and validate resources |
 | `epochvane resolve RUN -c CONFIG` | Print the resolved run snapshot |
-| `epochvane run RUN -c CONFIG` | Start a run and print its workflow id |
+| `epochvane run RUN -c CONFIG` | Start a run and print its workflow id; `--model role=AgentModel` (repeatable) picks a permitted model per role |
 | `epochvane status ID` | Show run phase, progress and pending decision |
 | `epochvane decide ID DECISION --approve/--reject [--model M]` | Answer a pending decision; `--model` retries a failed step with another permitted model |
 | `epochvane guide ID TEXT [--interrupt]` | Steer a run; `--interrupt` makes the running step continue its session with the guidance now |

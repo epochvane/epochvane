@@ -41,6 +41,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - `GET /profiles` lists each profile with the model each role uses. Epochvane Bridge offers them in
   Paseo's model picker beside **Project default**; the choice is saved with the chat and applied to
   the next run.
+- Per-role models: `POST /runs` accepts `models` and `epochvane run`/`resolve` take
+  `--model role=AgentModel`, choosing one of the role's permitted models for the whole run; any
+  other model is refused. `GET /profiles` lists each role's permitted `choices` and
+  `GET /projects` each project's default profile. Epochvane Bridge adds Planner, Implementer and
+  Reviewer selectors to the composer.
 - Checkpoints: after each task a commit is recorded on `refs/epochvane/checkpoint` in the run's git
   directory, chained on the previous one, and a `checkpoint` event reports the commit and changed
   files. Epochvane Bridge fast-forwards the chat's worktree to each checkpoint when it is clean and
