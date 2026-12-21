@@ -1,12 +1,15 @@
 import shutil
 import subprocess
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
 from epochvane.sandboxes import (
     DockerSandboxProvider,
     LocalSandboxProvider,
+    Sandbox,
+    SandboxError,
     SandboxRequest,
     docker_network_exists,
 )
@@ -114,3 +117,59 @@ def test_docker_mounts_read_only_paths_at_the_same_location(tmp_path):
 def test_docker_network_exists_reflects_docker_network_inspect():
     assert docker_network_exists("sandboxes", docker="true")
     assert not docker_network_exists("sandboxes", docker="false")
+
+
+def _recording_docker(tmp_path):
+    log = tmp_path / "docker.log"
+    script = tmp_path / "docker"
+    script.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$@" > {log}\n'
+        "while [ $# -gt 0 ]; do\n"
+        '  if [ "$1" = "--env-file" ]; then\n'
+        f'    stat -c %a "$2" 2>/dev/null >> {log} || stat -f %Lp "$2" >> {log}\n'
+        f'    cat "$2" >> {log}; echo "$2" > {log}.path\n'
+        "  fi\n"
+        "  shift\n"
+        "done\n"
+    )
+    script.chmod(0o755)
+    return str(script), log
+
+
+async def test_exec_passes_the_environment_through_a_private_file(tmp_path):
+    docker, log = _recording_docker(tmp_path)
+    provider = DockerSandboxProvider(IMAGE, docker=docker)
+    sandbox = Sandbox(name="epochvane-x", template="t", workspace="/workspace")
+    secret = '{"apiKey":"epv_secret_token"}'
+
+    result = await provider.exec(sandbox, ["true"], {"OPENCODE_CONFIG_CONTENT": secret, "A": "b"})
+
+    assert result.ok
+    recorded = log.read_text().splitlines()
+    argv = recorded[: recorded.index("true") + 1]
+    assert "--env-file" in argv
+    assert "--env" not in argv
+    assert not any("epv_secret_token" in arg for arg in argv)
+    assert recorded[len(argv)] == "600"
+    assert f"OPENCODE_CONFIG_CONTENT={secret}" in recorded
+    assert "A=b" in recorded
+    assert not Path((tmp_path / "docker.log.path").read_text().strip()).exists()
+
+
+async def test_exec_without_environment_has_no_env_file(tmp_path):
+    docker, log = _recording_docker(tmp_path)
+    provider = DockerSandboxProvider(IMAGE, docker=docker)
+    sandbox = Sandbox(name="epochvane-x", template="t", workspace="/workspace")
+    await provider.exec(sandbox, ["true"])
+    assert "--env-file" not in log.read_text().splitlines()
+
+
+@pytest.mark.parametrize("env", [{"A": "one\ntwo"}, {"BAD KEY": "x"}, {"#A": "x"}])
+async def test_environment_that_an_env_file_cannot_carry_is_refused(tmp_path, env):
+    docker, log = _recording_docker(tmp_path)
+    provider = DockerSandboxProvider(IMAGE, docker=docker)
+    sandbox = Sandbox(name="epochvane-x", template="t", workspace="/workspace")
+    with pytest.raises(SandboxError, match="cannot pass environment variable"):
+        await provider.exec(sandbox, ["true"], env)
+    assert not log.exists()
