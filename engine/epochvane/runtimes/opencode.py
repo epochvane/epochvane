@@ -19,6 +19,8 @@ PROVIDER_ID = "epochvane"
 CONFIG_HOME = "/tmp/epochvane-opencode"
 DEFAULT_OUTPUT_TOKENS = 8192
 STDERR_TAIL = 1500
+PROMPT_LIMIT = 120_000
+"""The prompt is one command-line argument, which Linux caps at 128 KiB (MAX_ARG_STRLEN)."""
 
 _PACKAGES = {
     "OpenAICompatible": "@ai-sdk/openai-compatible",
@@ -33,6 +35,13 @@ class OpenCodeRuntime:
         self._binary = binary
 
     async def run(self, request: AgentRequest, sandbox: Sandbox, shell: Shell) -> AgentReply:
+        size = len(request.prompt.encode())
+        if size > PROMPT_LIMIT:
+            message = (
+                f"the prompt is {size} bytes, more than the {PROMPT_LIMIT} one command-line "
+                "argument can carry; shorten the request or guidance"
+            )
+            raise RuntimeFailure(message, FailureKind.RUNTIME_CRASH, retryable=False)
         env = {
             "OPENCODE_CONFIG_CONTENT": json.dumps(opencode_config(request)),
             "XDG_CONFIG_HOME": CONFIG_HOME,
