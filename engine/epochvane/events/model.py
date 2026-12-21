@@ -19,6 +19,7 @@ EventKind = Literal[
     "validation",
     "review",
     "publication",
+    "checkpoint",
 ]
 
 

@@ -126,7 +126,27 @@ class RunActivities:
         def result(reply: str) -> TaskResult:
             return TaskResult(task_id=task.id, summary=reply[-1000:])
 
-        return await self._agent(task_input, IMPLEMENTER, task.id, prompt, result)
+        done = await self._agent(task_input, IMPLEMENTER, task.id, prompt, result)
+        await self._checkpoint(task_input, task.id)
+        return done
+
+    async def _checkpoint(self, step: StepInput, step_name: str) -> None:
+        # a client can follow the changes from this; failing to record it never fails the task
+        try:
+            checkpoint = await self._git.checkpoint(
+                step.workspace, f"epochvane: {step.snapshot.run_name} {step_name}"
+            )
+        except GitError as error:
+            activity.logger.warning("checkpoint after %s failed: %s", step_name, error)
+            return
+        if checkpoint is None:
+            return
+        added = sum(f.added or 0 for f in checkpoint.files)
+        removed = sum(f.removed or 0 for f in checkpoint.files)
+        count = len(checkpoint.files)
+        message = f"{count} file{'s' * (count != 1)} changed (+{added} -{removed})"
+        data = checkpoint.model_dump(mode="json", by_alias=True)
+        await self._emit(step, "checkpoint", message, IMPLEMENTER, step_name, data)
 
     @activity.defn(name="validate")
     @_recoverable(IMPLEMENTER)

@@ -48,7 +48,42 @@ class Workspace(Model):
         }
 
 
+CHECKPOINT_REF = "refs/epochvane/checkpoint"
+
+
+class FileChange(Model):
+    path: str
+    added: int | None
+    removed: int | None
+    """None for binary files."""
+
+
+class Checkpoint(Model):
+    commit: str
+    ref: str = CHECKPOINT_REF
+    git_dir: str
+    files: tuple[FileChange, ...] = ()
+
+
 class Git:
+    async def checkpoint(self, workspace: Workspace, message: str) -> Checkpoint | None:
+        """Record the work so far as a commit on a private ref, each one building on the last,
+        so a client can follow a run's changes. The branch, HEAD and what publish commits are
+        untouched. Returns None when nothing changed since the previous checkpoint."""
+        await self._stage(workspace)
+        tree = (await self._run(workspace, "write-tree")).strip()
+        try:
+            parent = (await self._run(workspace, "rev-parse", "--verify", CHECKPOINT_REF)).strip()
+        except GitError:
+            parent = workspace.base
+        if tree == (await self._run(workspace, "rev-parse", f"{parent}^{{tree}}")).strip():
+            return None
+        args = ("-p", parent, "-m", message, tree)
+        commit = (await self._run(workspace, "commit-tree", *args, config=_IDENTITY)).strip()
+        await self._run(workspace, "update-ref", CHECKPOINT_REF, commit)
+        numstat = await self._run(workspace, "diff", "--numstat", workspace.base, commit)
+        return Checkpoint(commit=commit, git_dir=workspace.git_dir, files=_changes(numstat))
+
     async def clone(self, url: str, base_branch: str, branch: str, dest: Path) -> Workspace:
         workspace = Workspace(path=str(dest), branch=branch, base="")
         if (dest / ".git").is_dir():
@@ -101,6 +136,20 @@ class Git:
         if not result.ok:
             raise GitError(f"git {command} failed: {result.stderr.strip()}")
         return result.stdout
+
+
+def _changes(numstat: str) -> tuple[FileChange, ...]:
+    changes = []
+    for line in numstat.splitlines():
+        added, removed, path = line.split("\t", 2)
+        changes.append(
+            FileChange(
+                path=path,
+                added=None if added == "-" else int(added),
+                removed=None if removed == "-" else int(removed),
+            )
+        )
+    return tuple(changes)
 
 
 def _nested_repositories(worktree: Path) -> list[str]:

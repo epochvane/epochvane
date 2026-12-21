@@ -37,11 +37,26 @@ class FakeApi {
     publication: null,
   };
   reject?: (path: string) => Error | undefined;
+  profiles = [
+    {
+      name: "default",
+      roles: { planner: "big", implementer: "big:fast", reviewer: "big" },
+    },
+    {
+      name: "small",
+      roles: { planner: "small", implementer: "small", reviewer: "small" },
+    },
+  ];
+  profileQueries: string[] = [];
   private listener?: (event: RunEvent) => void;
   private seq = 0;
 
   async get<T>(path: string): Promise<T> {
     if (path === "/projects") return [{ name: "demo", repository: "r" }] as T;
+    if (path.startsWith("/profiles")) {
+      this.profileQueries.push(path);
+      return this.profiles as T;
+    }
     return this.status as T;
   }
 
@@ -395,4 +410,172 @@ test("a used-up budget asks to continue or abandon", () => {
       ["abandon", "deny"],
     ],
   );
+});
+
+async function opened(model?: string) {
+  const api = new FakeApi();
+  const events: ProviderEvent[] = [];
+  const provider = createEpochvaneProvider({
+    api: api as unknown as EpochvaneApi,
+    namespace: async () => "epochvane",
+    origin: async () => undefined,
+  });
+  const connection = await provider.connect({
+    versions: [1],
+    capabilities: ["prompt.message", "session.configure", "session.persistence"],
+  });
+  connection.onEvent((event) => void events.push(event));
+  const send = async (input: ProviderInput) => {
+    await connection.send(input);
+    await settle();
+  };
+  await send({
+    type: "session.open",
+    requestId: "open",
+    sessionId: "s1",
+    history: "skip",
+    config: {
+      cwd: "/repo",
+      env: {},
+      mcpServers: {},
+      settings: {},
+      providerOptions: { project: "demo" },
+      persist: true,
+      ...(model ? { model } : {}),
+    },
+  });
+  const prompt = (id: string) =>
+    send({
+      type: "session.prompt",
+      sessionId: "s1",
+      prompt: {
+        clientMessageId: id,
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "Do it" }] },
+      },
+    });
+  const runs = () =>
+    api.posts
+      .filter((post) => post.path === "/runs")
+      .map((post) => (post.body as { profile?: string }).profile);
+  const configure = (requestId: string, model: string | null) =>
+    send({
+      type: "session.configure",
+      requestId,
+      sessionId: "s1",
+      changes: { model },
+    });
+  return { api, events, send, prompt, runs, configure };
+}
+
+function lastConfig(events: ProviderEvent[]) {
+  const configs = events.flatMap((e) =>
+    e.type === "session.config" ? [e.config] : [],
+  );
+  return configs.at(-1);
+}
+
+test("the catalog offers the project default and each profile", async () => {
+  const { send, events, api } = await opened();
+  await send({ type: "catalog", requestId: "c1" });
+  const catalog = events.find((e) => e.type === "catalog");
+  assert.ok(catalog?.type === "catalog");
+  assert.equal(catalog.catalog.defaultModel, "epochvane");
+  assert.deepEqual(
+    catalog.catalog.models.map((m) => [m.id, m.description]),
+    [
+      ["epochvane", "The profile the Epochvane project names"],
+      ["default", "planner: big · implementer: big:fast · reviewer: big"],
+      ["small", "Every role on small"],
+    ],
+  );
+  assert.ok(api.profileQueries.every((q) => q.endsWith("?namespace=epochvane")));
+});
+
+test("the model a chat opens with is the run's profile", async () => {
+  const { prompt, runs, events } = await opened("small");
+  await prompt("m1");
+  assert.deepEqual(runs(), ["small"]);
+  assert.equal(lastConfig(events)?.model, "small");
+  const saved = events.filter((e) => e.type === "session.persistence").at(-1);
+  assert.ok(saved?.type === "session.persistence");
+  assert.equal((saved.persistence.data as { profile?: string }).profile, "small");
+});
+
+test("the project default sends no profile", async () => {
+  const { prompt, runs } = await opened();
+  await prompt("m1");
+  assert.deepEqual(runs(), [undefined]);
+});
+
+test("changing the model applies to the next run and refuses unknown profiles", async () => {
+  const { prompt, runs, configure, events } = await opened();
+  await configure("r1", "small");
+  assert.ok(events.some((e) => e.type === "request.completed" && e.requestId === "r1"));
+  assert.equal(lastConfig(events)?.model, "small");
+
+  await configure("r2", "nope");
+  const failed = events.find((e) => e.type === "request.failed" && e.requestId === "r2");
+  assert.ok(failed?.type === "request.failed");
+  assert.match(failed.error.message, /Unknown Epochvane profile: nope/);
+  assert.equal(lastConfig(events)?.model, "small");
+
+  await prompt("m1");
+  await configure("r3", null);
+  assert.equal(lastConfig(events)?.model, "epochvane");
+  assert.deepEqual(runs(), ["small"]);
+});
+
+test("each checkpoint is brought into the chat's worktree, or explained once", async () => {
+  const api = new FakeApi();
+  const events: ProviderEvent[] = [];
+  const calls: string[][] = [];
+  let dirty = false;
+  const provider = createEpochvaneProvider({
+    api: api as unknown as EpochvaneApi,
+    namespace: async () => "epochvane",
+    origin: async () => undefined,
+    git: async (cwd, args) => {
+      calls.push([cwd, ...args]);
+      if (args[0] === "status") return dirty ? " M mine.txt\n" : "";
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return "b".repeat(40);
+      return "";
+    },
+  });
+  const connection = await provider.connect({ versions: [1], capabilities: ["prompt.message"] });
+  connection.onEvent((event) => void events.push(event));
+  const send = async (input: ProviderInput) => {
+    await connection.send(input);
+    await settle();
+  };
+  await send({
+    type: "session.open",
+    requestId: "open",
+    sessionId: "s1",
+    history: "skip",
+    config: { cwd: "/repo", env: {}, mcpServers: {}, settings: {}, providerOptions: { project: "demo" }, persist: true },
+  });
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: { clientMessageId: "m1", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "Do it" }] } },
+  });
+  const data = { commit: "c".repeat(40), ref: "refs/epochvane/checkpoint", gitDir: "/runs/r.git", files: [] };
+  api.push("checkpoint", "1 file changed (+2 -0)", "task-01", data);
+  await settle();
+  assert.ok(calls.some((c) => c.includes("merge") && c.includes("c".repeat(40))));
+  assert.ok(calls.every((c) => c[0] === "/repo"));
+  const notes = () =>
+    events.flatMap((e) =>
+      e.type === "timeline.item" && e.item.type === "notification" ? [e.item.message] : [],
+    );
+  assert.ok(notes().includes("task-01 done: 1 file changed (+2 -0)"));
+
+  dirty = true;
+  api.push("checkpoint", "2 files changed", "task-02", data);
+  api.push("checkpoint", "3 files changed", "task-03", data);
+  await settle();
+  const refused = notes().filter((n) => n.startsWith("The run's changes are not shown"));
+  assert.equal(refused.length, 1);
+  assert.match(refused[0], /uncommitted changes/);
 });

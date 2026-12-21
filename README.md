@@ -275,6 +275,9 @@ provider**. Each run is a normal Paseo chat:
 
 - Pick **Epochvane** as the agent in a workspace. The project is matched from the workspace's git
   remote, or chosen in the composer.
+- Pick the **profile** in Paseo's model picker: **Project default** runs with the project's
+  `defaultProfileRef`, and every `AgentProfile` is listed with the model each role uses. The choice
+  is saved with the chat and applies to the next run it starts.
 - Your first message is the request. Agent output, tool use, validation and review stream into the
   chat, and plan and publish approvals appear as Paseo permission prompts.
 - **Steer** at any time. A message while the agent works interrupts the current step, which
@@ -291,6 +294,13 @@ provider**. Each run is a normal Paseo chat:
   with your message, so nothing it has done so far is lost. A message after a run finishes starts a
   follow-up run in the same chat.
 - Chats survive restarts: reopening replays the run and resumes a run that is still going.
+- **Changes show in the workspace.** After each task the engine records a checkpoint commit on
+  `refs/epochvane/checkpoint` in the run's git directory, each one building on the last; the
+  branch and what publish commits are untouched. The Bridge fetches each checkpoint into the chat's
+  worktree and fast-forwards its branch, so Paseo's change counts, file list and diff show the
+  run's work. It never overwrites anything: a worktree with uncommitted changes, or a branch with
+  commits the run does not have, is left alone and the chat says why. This needs the Paseo daemon
+  to read the worker's workspaces, as when both run on the same host.
 
 ```sh
 cd integrations/paseo && npm install && npm run typecheck && npm test
@@ -309,6 +319,7 @@ Set the API URL (and namespace) under the plugin's Connection settings.
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /projects` | Configured projects |
+| `GET /profiles` | Profiles with each role's model; `?namespace=` (default `epochvane`) |
 | `POST /runs` | Start a run `{project, objective, name?, profile?}` |
 | `GET /runs` | Recent runs with status |
 | `GET /runs/{ns}/{uid}` | Run status |

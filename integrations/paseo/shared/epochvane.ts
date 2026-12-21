@@ -17,6 +17,12 @@ export type RunRef = z.infer<typeof runRef>;
 export const project = z.object({ name: z.string(), repository: z.string() });
 export type Project = z.infer<typeof project>;
 
+export const profile = z.object({
+  name: z.string(),
+  roles: z.record(z.string(), z.string()).default({}),
+});
+export type Profile = z.infer<typeof profile>;
+
 export const failure = z.object({
   kind: z.string(),
   step: z.string(),

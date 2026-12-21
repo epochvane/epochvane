@@ -5,7 +5,14 @@ from pathlib import Path
 import pytest
 
 from epochvane.resources.project import Repository
-from epochvane.scm import Git, GitError, LegacyWorkspaceError, Workspace, pull_request_command
+from epochvane.scm import (
+    CHECKPOINT_REF,
+    Git,
+    GitError,
+    LegacyWorkspaceError,
+    Workspace,
+    pull_request_command,
+)
 from epochvane.scm.pull_requests import repository_location
 
 
@@ -27,6 +34,36 @@ async def test_clone_diff_commit_push(tmp_path, origin):
         ["git", "-C", origin, "branch", "--list", "epochvane/test"], capture_output=True, text=True
     )
     assert "epochvane/test" in branches.stdout
+
+
+async def test_checkpoints_chain_on_a_private_ref_and_leave_the_branch(tmp_path, origin):
+    git = Git()
+    workspace = await git.clone(str(origin), "main", "epochvane/test", tmp_path / "ws")
+    assert await git.checkpoint(workspace, "nothing yet") is None
+
+    (Path(workspace.path) / "new.txt").write_text("one\ntwo\n")
+    first = await git.checkpoint(workspace, "task-01")
+    assert first is not None
+    assert first.ref == CHECKPOINT_REF
+    assert first.git_dir == workspace.git_dir
+    assert [(f.path, f.added, f.removed) for f in first.files] == [("new.txt", 2, 0)]
+    assert await git.checkpoint(workspace, "unchanged") is None
+
+    (Path(workspace.path) / "new.txt").write_text("one\n")
+    second = await git.checkpoint(workspace, "task-02")
+    assert second is not None
+    assert [(f.path, f.added, f.removed) for f in second.files] == [("new.txt", 1, 0)]
+
+    def rev(*args: str) -> str:
+        cmd = ["git", "--git-dir", workspace.git_dir, "rev-parse", *args]
+        return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.strip()
+
+    assert rev(f"{second.commit}^") == first.commit
+    assert rev(f"{first.commit}^") == workspace.base
+    assert rev("HEAD") == workspace.base
+    assert await git.unpublished(workspace) is None
+    commit = await git.commit(workspace, "publish")
+    assert rev(f"{commit}^") == workspace.base
 
 
 def test_pull_request_commands():
