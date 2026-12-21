@@ -54,18 +54,66 @@ def implementer_prompt(
     return "\n\n".join(parts)
 
 
+DIFF_BUDGET = 48_000
+"""Bytes of diff a review prompt carries. A large change is reviewed by reading the files: the
+whole diff could exceed the model's context and the size of one command-line argument."""
+
+
 def reviewer_prompt(
-    snapshot: RunSnapshot, diff: str, validation: Validation, guidance: tuple[str, ...] = ()
+    snapshot: RunSnapshot,
+    diff: str,
+    validation: Validation,
+    guidance: tuple[str, ...] = (),
+    budget: int = DIFF_BUDGET,
 ) -> str:
-    return "\n\n".join(
-        [
-            "You are the reviewer. Inspect the change but do not modify anything.",
-            _context(snapshot, guidance),
-            f"Diff against the base branch:\n```diff\n{diff or '(no changes)'}\n```",
-            f"Validation {'passed' if validation.passed else 'FAILED'}:\n{validation.report}",
-            _REVIEW_FORMAT,
-        ]
-    )
+    shown, omitted = fit_diff(diff, budget)
+    parts = [
+        "You are the reviewer. Inspect the change but do not modify anything.",
+        _context(snapshot, guidance),
+        f"Diff against the base branch:\n```diff\n{shown or '(no changes)'}\n```",
+    ]
+    if omitted:
+        listing = "\n".join(f"- {path} (+{added} -{removed})" for path, added, removed in omitted)
+        parts.append(
+            "The change is too large to show in full. These files also changed; read them in "
+            f"the working directory and review them as carefully as the diff above:\n{listing}"
+        )
+    parts += [
+        f"Validation {'passed' if validation.passed else 'FAILED'}:\n{validation.report}",
+        _REVIEW_FORMAT,
+    ]
+    return "\n\n".join(parts)
+
+
+def fit_diff(diff: str, budget: int) -> tuple[str, list[tuple[str, int, int]]]:
+    """The per-file sections of a git diff that fit in `budget` bytes, whole and in order; the
+    rest as (path, added, removed)."""
+    sections: list[str] = []
+    for line in diff.splitlines(keepends=True):
+        if line.startswith("diff --git ") or not sections:
+            sections.append(line)
+        else:
+            sections[-1] += line
+    shown: list[str] = []
+    omitted: list[tuple[str, int, int]] = []
+    used = 0
+    for section in sections:
+        size = len(section.encode())
+        if used + size <= budget:
+            shown.append(section)
+            used += size
+        else:
+            omitted.append(_section_stats(section))
+    return "".join(shown).rstrip("\n"), omitted
+
+
+def _section_stats(section: str) -> tuple[str, int, int]:
+    lines = section.splitlines()
+    header = lines[0] if lines else ""
+    path = header.rsplit(" b/", 1)[-1] if " b/" in header else header
+    added = sum(1 for line in lines if line.startswith("+") and not line.startswith("+++"))
+    removed = sum(1 for line in lines if line.startswith("-") and not line.startswith("---"))
+    return path, added, removed
 
 
 def repair_task(

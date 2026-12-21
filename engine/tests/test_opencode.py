@@ -245,3 +245,18 @@ async def test_model_traffic_counts_as_liveness():
 
     assert await watched(streaming(), liveness, timedelta(milliseconds=150)) == "done"
     assert "1 in flight" in liveness.describe()
+
+
+async def test_a_prompt_too_long_for_one_argument_fails_without_running():
+    ran = []
+
+    async def shell(argv, env, timeout, on_line=None):
+        ran.append(argv)
+        return ExecResult(exit_code=0, stdout="", stderr="")
+
+    request = replace(make_request(), prompt="x" * 130_000)
+    failure = await failure_of(shell, request)
+    assert not ran
+    assert failure.kind is FailureKind.RUNTIME_CRASH
+    assert not failure.retryable
+    assert "130000 bytes" in str(failure)

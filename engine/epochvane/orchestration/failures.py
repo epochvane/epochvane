@@ -1,3 +1,4 @@
+import errno
 from typing import Any
 
 from temporalio.exceptions import ActivityError, ApplicationError, TimeoutError, TimeoutType
@@ -75,6 +76,10 @@ def classify(error: BaseException, session: str | None = None) -> AgentFailure:
         case ApplicationError():
             retryable = not error.non_retryable
             return AgentFailure(FailureKind.INFRASTRUCTURE, str(error), retryable=retryable)
+        case OSError(errno=errno.E2BIG):
+            # deterministic: every retry would build the same oversized command line
+            message = f"{type(error).__name__}: {error}"
+            return AgentFailure(FailureKind.INFRASTRUCTURE, message, retryable=False)
         case SandboxError() | GitError() | OSError():
             return AgentFailure(FailureKind.INFRASTRUCTURE, f"{type(error).__name__}: {error}")
     message = f"{type(error).__name__}: {error}"

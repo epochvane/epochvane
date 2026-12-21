@@ -26,6 +26,7 @@ from epochvane.scm import GitError
         (SandboxError("docker run failed"), FailureKind.INFRASTRUCTURE, True),
         (GitError("diff failed"), FailureKind.INFRASTRUCTURE, True),
         (OSError("disk full"), FailureKind.INFRASTRUCTURE, True),
+        (OSError(7, "Argument list too long"), FailureKind.INFRASTRUCTURE, False),
         (GatewayError("bad endpoint"), FailureKind.INFRASTRUCTURE, False),
         (
             ApplicationError("needs the model proxy", non_retryable=True),
