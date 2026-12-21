@@ -94,3 +94,28 @@ def test_roles_carry_timeouts_and_permitted_models(examples_dir, tmp_path):
 def test_existing_profiles_keep_their_defaults(resolver):
     role = resolver.resolve(make_run()).roles["reviewer"]
     assert (role.timeout, role.stall_timeout, role.fallback) == (None, None, None)
+
+
+def test_a_role_can_run_on_another_permitted_model(resolver):
+    snapshot = resolver.resolve(make_run(), {"implementer": "local-planner"})
+    implementer = snapshot.roles["implementer"]
+    assert implementer.model_name == "local-planner"
+    assert implementer.model.model == "planner"
+    assert "local-coder" in implementer.permitted_models
+    assert "local-planner" not in [a.model_name for a in implementer.alternates]
+    assert snapshot.roles["planner"].model_name == "local-planner"
+    assert resolver.resolve(make_run(), {"implementer": "local-coder"}) == resolver.resolve(
+        make_run()
+    )
+
+
+@pytest.mark.parametrize(
+    ("models", "message"),
+    [
+        ({"implementer": "nope"}, "nope is not permitted for implementer; choose: local-coder"),
+        ({"designer": "local-coder"}, "has no designer role"),
+    ],
+)
+def test_a_model_the_role_does_not_permit_is_refused(resolver, models, message):
+    with pytest.raises(ResolutionError, match=message):
+        resolver.resolve(make_run(), models)

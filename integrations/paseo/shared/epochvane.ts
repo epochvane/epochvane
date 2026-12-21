@@ -14,12 +14,20 @@ export const settingsDefinition = defineSettings({
 export const runRef = z.object({ namespace: z.string(), uid: z.string() });
 export type RunRef = z.infer<typeof runRef>;
 
-export const project = z.object({ name: z.string(), repository: z.string() });
+export const project = z.object({
+  name: z.string(),
+  repository: z.string(),
+  profile: z.string().optional(),
+});
 export type Project = z.infer<typeof project>;
+
+export const modelChoice = z.object({ name: z.string(), model: z.string() });
+export type ModelChoice = z.infer<typeof modelChoice>;
 
 export const profile = z.object({
   name: z.string(),
   roles: z.record(z.string(), z.string()).default({}),
+  choices: z.record(z.string(), z.array(modelChoice)).optional(),
 });
 export type Profile = z.infer<typeof profile>;
 

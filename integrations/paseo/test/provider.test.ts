@@ -29,6 +29,10 @@ const PENDING = {
   models: ["local-coder"],
 };
 
+const BIG = { name: "big", model: "big" };
+const FAST = { name: "fast", model: "big:fast" };
+const SMALL = { name: "small", model: "small" };
+
 class FakeApi {
   posts: Array<{ path: string; body: unknown }> = [];
   status: Record<string, unknown> = {
@@ -41,10 +45,16 @@ class FakeApi {
     {
       name: "default",
       roles: { planner: "big", implementer: "big:fast", reviewer: "big" },
+      choices: {
+        planner: [BIG, FAST],
+        implementer: [FAST, BIG],
+        reviewer: [BIG, FAST],
+      },
     },
     {
       name: "small",
       roles: { planner: "small", implementer: "small", reviewer: "small" },
+      choices: { planner: [SMALL], implementer: [SMALL], reviewer: [SMALL] },
     },
   ];
   profileQueries: string[] = [];
@@ -52,7 +62,8 @@ class FakeApi {
   private seq = 0;
 
   async get<T>(path: string): Promise<T> {
-    if (path === "/projects") return [{ name: "demo", repository: "r" }] as T;
+    if (path === "/projects")
+      return [{ name: "demo", repository: "r", profile: "default" }] as T;
     if (path.startsWith("/profiles")) {
       this.profileQueries.push(path);
       return this.profiles as T;
@@ -412,7 +423,7 @@ test("a used-up budget asks to continue or abandon", () => {
   );
 });
 
-async function opened(model?: string) {
+async function opened(model?: string, options: Record<string, string> = {}) {
   const api = new FakeApi();
   const events: ProviderEvent[] = [];
   const provider = createEpochvaneProvider({
@@ -439,7 +450,7 @@ async function opened(model?: string) {
       env: {},
       mcpServers: {},
       settings: {},
-      providerOptions: { project: "demo" },
+      providerOptions: { project: "demo", ...options },
       persist: true,
       ...(model ? { model } : {}),
     },
@@ -465,7 +476,18 @@ async function opened(model?: string) {
       sessionId: "s1",
       changes: { model },
     });
-  return { api, events, send, prompt, runs, configure };
+  const choose = (requestId: string, providerOptions: Record<string, string | null>) =>
+    send({
+      type: "session.configure",
+      requestId,
+      sessionId: "s1",
+      changes: { providerOptions },
+    });
+  const runModels = () =>
+    api.posts
+      .filter((post) => post.path === "/runs")
+      .map((post) => (post.body as { models?: Record<string, string> }).models);
+  return { api, events, send, prompt, runs, configure, choose, runModels };
 }
 
 function lastConfig(events: ProviderEvent[]) {
@@ -578,4 +600,70 @@ test("each checkpoint is brought into the chat's worktree, or explained once", a
   const refused = notes().filter((n) => n.startsWith("The run's changes are not shown"));
   assert.equal(refused.length, 1);
   assert.match(refused[0], /uncommitted changes/);
+});
+
+test("each role offers its profile's permitted models in the composer", async () => {
+  const { events } = await opened();
+  const config = lastConfig(events);
+  const roles = config?.controls?.filter((c) => c.key.endsWith("Model"));
+  assert.deepEqual(
+    roles?.map((c) => [c.key, c.label]),
+    [
+      ["plannerModel", "Planner"],
+      ["implementerModel", "Implementer"],
+      ["reviewerModel", "Reviewer"],
+    ],
+  );
+  const implementer = roles?.[1];
+  assert.ok(implementer?.type === "select");
+  assert.deepEqual(
+    implementer.choices.map((c) => [c.value, c.description]),
+    [
+      ["default", "fast (big:fast)"],
+      ["fast", "big:fast"],
+      ["big", "big"],
+    ],
+  );
+  assert.equal(config?.providerOptions?.implementerModel, "default");
+});
+
+test("a chosen model per role is sent with the next run and saved", async () => {
+  const { api, choose, prompt, runModels, events } = await opened();
+  await choose("r1", { implementerModel: "big" });
+  assert.ok(events.some((e) => e.type === "request.completed" && e.requestId === "r1"));
+  assert.equal(lastConfig(events)?.providerOptions?.implementerModel, "big");
+  await prompt("m1");
+  assert.deepEqual(runModels(), [{ implementer: "big" }]);
+  const saved = events.filter((e) => e.type === "session.persistence").at(-1);
+  assert.ok(saved?.type === "session.persistence");
+  assert.deepEqual((saved.persistence.data as { models?: unknown }).models, {
+    implementer: "big",
+  });
+
+  api.push("phase", "Completed");
+  await settle();
+  await choose("r2", { implementerModel: "default" });
+  await prompt("m2");
+  assert.deepEqual(runModels(), [{ implementer: "big" }, undefined]);
+});
+
+test("a model the profile does not permit is refused, and a profile change drops stale choices", async () => {
+  const { choose, configure, events } = await opened(undefined, { reviewerModel: "fast" });
+  assert.equal(lastConfig(events)?.providerOptions?.reviewerModel, "fast");
+
+  await choose("r1", { plannerModel: "small" });
+  const failed = events.find((e) => e.type === "request.failed" && e.requestId === "r1");
+  assert.ok(failed?.type === "request.failed");
+  assert.match(failed.error.message, /small is not a permitted planner model/);
+
+  await configure("r2", "small");
+  const config = lastConfig(events);
+  assert.equal(config?.model, "small");
+  assert.equal(config?.providerOptions?.reviewerModel, "default");
+  const reviewer = config?.controls?.find((c) => c.key === "reviewerModel");
+  assert.ok(reviewer?.type === "select");
+  assert.deepEqual(
+    reviewer.choices.map((c) => c.value),
+    ["default", "small"],
+  );
 });

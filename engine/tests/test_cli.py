@@ -214,3 +214,17 @@ def test_decide_can_retry_a_failed_step_with_another_model(offline):
     assert result.exit_code == 0, result.output
     (_, decision), _ = offline.calls["signal"]
     assert (decision.id, decision.approved, decision.model) == ("failure-1", True, "local-coder")
+
+
+def test_resolve_takes_a_permitted_model_per_role(examples_dir):
+    base = ["resolve", str(examples_dir / "slugify-truncate.yaml")]
+    config = ["--config", str(examples_dir / "epochvane.yaml")]
+    result = runner.invoke(app, [*base, *config, "--model", "implementer=local-planner"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["roles"]["implementer"]["modelName"] == "local-planner"
+
+    refused = runner.invoke(app, [*base, *config, "--model", "implementer=nope"])
+    assert refused.exit_code != 0
+    assert "not permitted" in refused.output
+    malformed = runner.invoke(app, [*base, *config, "--model", "implementer"])
+    assert malformed.exit_code != 0

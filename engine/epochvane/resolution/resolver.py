@@ -1,3 +1,5 @@
+from collections.abc import Mapping
+
 from epochvane.config import ResourceNotFound, ResourceStore
 from epochvane.resources import (
     AgentModel,
@@ -24,7 +26,7 @@ class RunResolver:
     def __init__(self, store: ResourceStore) -> None:
         self._store = store
 
-    def resolve(self, run: AgentRun) -> RunSnapshot:
+    def resolve(self, run: AgentRun, models: Mapping[str, str] | None = None) -> RunSnapshot:
         if not run.metadata.uid:
             raise ResolutionError(f"AgentRun {run.metadata.name} has no uid")
         namespace = run.metadata.namespace
@@ -40,6 +42,14 @@ class RunResolver:
             }
         except ResourceNotFound as error:
             raise ResolutionError(f"AgentRun {run.metadata.name}: missing {error}") from error
+        for role, model_name in (models or {}).items():
+            if role not in roles:
+                raise ResolutionError(f"AgentProfile {profile_ref.name} has no {role} role")
+            if model_name not in roles[role].permitted_models:
+                choices = ", ".join(roles[role].permitted_models)
+                message = f"{model_name} is not permitted for {role}; choose: {choices}"
+                raise ResolutionError(message)
+            roles[role] = roles[role].choosing(model_name)
 
         return RunSnapshot(
             run_name=run.metadata.name,
@@ -89,6 +99,11 @@ class RunResolver:
             provider_name=provider.metadata.name,
             provider=provider.spec,
         )
+
+
+def permitted_models(binding: RoleBinding, profile: AgentProfileSpec) -> list[str]:
+    """The role's model first, then every model it may be switched to."""
+    return [binding.model_ref.name, *_alternates(binding, profile)]
 
 
 def _alternates(binding: RoleBinding, profile: AgentProfileSpec) -> list[str]:
