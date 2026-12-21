@@ -38,6 +38,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   permission prompts; the chat stays usable while they wait.
 - A step whose worker was killed or lost announces its retry (`agent.retrying` with `lost`), and its
   OpenCode session id is kept in the step's state directory so even a hard-killed attempt resumes.
+- `GET /profiles` lists each profile with the model each role uses. Epochvane Bridge offers them in
+  Paseo's model picker beside **Project default**; the choice is saved with the chat and applied to
+  the next run.
+- Checkpoints: after each task a commit is recorded on `refs/epochvane/checkpoint` in the run's git
+  directory, chained on the previous one, and a `checkpoint` event reports the commit and changed
+  files. Epochvane Bridge fast-forwards the chat's worktree to each checkpoint when it is clean and
+  its branch is an ancestor, so Paseo's change counts and diff show the run's work.
 
 ### Changed
 - Epochvane Bridge is now a Paseo agent provider: each run is a native chat with permission prompts
