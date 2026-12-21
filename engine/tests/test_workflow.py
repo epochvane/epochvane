@@ -212,6 +212,18 @@ async def test_full_run_publishes_branch(env, make_worker, snapshot_for, origin,
     assert "review" not in kinds or any(e.role == "reviewer" for e in events)
     assert any(e.kind == "publication" for e in events)
 
+    [checkpoint] = [e for e in events if e.kind == "checkpoint"]
+    assert checkpoint.step == "task-01"
+    assert checkpoint.message.startswith("1 file changed (+")
+    assert checkpoint.data["ref"] == "refs/epochvane/checkpoint"
+    assert [f["path"] for f in checkpoint.data["files"]] == ["EPOCHVANE.md"]
+    git_dir = checkpoint.data["gitDir"]
+    commit = checkpoint.data["commit"]
+    tree = ["git", "--git-dir", git_dir, "rev-parse", f"{commit}^{{tree}}"]
+    published = ["git", "--git-dir", git_dir, "rev-parse", f"{snapshot.branch}^{{tree}}"]
+    run = {"capture_output": True, "text": True, "check": True}
+    assert subprocess.run(tree, **run).stdout == subprocess.run(published, **run).stdout
+
 
 async def test_rejected_plan_stops_run(env, make_worker, snapshot_for):
     async with make_worker() as worker:

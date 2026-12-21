@@ -63,6 +63,24 @@ async def test_lists_projects_with_repositories(api):
     assert projects[0]["repository"].endswith("origin.git")
 
 
+async def test_lists_profiles_with_role_models(api):
+    profiles = (await api.get("/profiles")).json()
+    assert profiles == [
+        {
+            "name": "private-development",
+            "roles": {"planner": "planner", "implementer": "coder", "reviewer": "planner"},
+        }
+    ]
+    assert (await api.get("/profiles", params={"namespace": "other"})).json() == []
+
+
+async def test_unknown_profile_is_refused(api):
+    body = {"project": "platform-ops", "objective": "Do it", "profile": "missing"}
+    response = await api.post("/runs", json=body)
+    assert response.status_code == 422
+    assert "missing" in response.text
+
+
 async def wait_for_phase(api, path: str, phase: str) -> dict:
     for _ in range(100):
         status = (await api.get(path)).json()

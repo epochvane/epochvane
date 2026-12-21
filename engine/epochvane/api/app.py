@@ -13,7 +13,7 @@ from temporalio.client import (
 )
 from temporalio.service import RPCError
 
-from epochvane.config import ConfigurationProvider
+from epochvane.config import ConfigurationProvider, ResourceNotFound
 from epochvane.events import JsonlEventStore, RunEvent
 from epochvane.orchestration import (
     AgentRunWorkflow,
@@ -24,7 +24,7 @@ from epochvane.orchestration import (
     start_run,
 )
 from epochvane.resolution import ResolutionError, RunResolver
-from epochvane.resources import AgentProject, AgentRun
+from epochvane.resources import AgentModel, AgentProfile, AgentProject, AgentRun
 from epochvane.resources.base import Model
 
 
@@ -62,6 +62,12 @@ class ProjectSummary(Model):
     repository: str
 
 
+class ProfileSummary(Model):
+    name: str
+    roles: dict[str, str]
+    """Each role's model, as the provider names it."""
+
+
 def create_app(
     client: Client,
     config: ConfigurationProvider,
@@ -75,6 +81,25 @@ def create_app(
         found = sorted(config.load().all(AgentProject), key=lambda p: p.metadata.name)
         return [
             ProjectSummary(name=p.metadata.name, repository=p.spec.repository.url) for p in found
+        ]
+
+    @app.get("/profiles")
+    async def profiles(namespace: str = "epochvane") -> list[ProfileSummary]:
+        store = config.load()
+        found = [p for p in store.all(AgentProfile) if p.metadata.namespace == namespace]
+
+        def model(name: str) -> str:
+            try:
+                return store.get(AgentModel, name, namespace).spec.model
+            except ResourceNotFound:
+                return name
+
+        return [
+            ProfileSummary(
+                name=p.metadata.name,
+                roles={role: model(b.model_ref.name) for role, b in p.spec.roles.items()},
+            )
+            for p in sorted(found, key=lambda p: p.metadata.name)
         ]
 
     @app.post("/runs", status_code=201)

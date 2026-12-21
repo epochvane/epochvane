@@ -14,6 +14,7 @@ import {
 import { randomUUID } from "node:crypto";
 import {
   type PendingDecision,
+  type Profile,
   type Project,
   type RunEvent,
   type RunRef,
@@ -25,15 +26,31 @@ import {
 import { ApiError, type EpochvaneApi, runPath } from "./api";
 import { matchProject } from "./projects";
 import { FOLLOW_UP, guidanceId, requestId, timelineItem } from "./timeline";
+import {
+  checkpointOf,
+  type Git,
+  runGit,
+  type SyncResult,
+  syncWorktree,
+} from "./worktree";
 
 const CAPABILITIES = [
   "prompt.message",
   "prompt.steer",
+  "session.configure",
   "session.persistence",
   "session.metrics",
   "permission",
 ] as const;
-const MODEL = { id: "epochvane", label: "Epochvane run", isDefault: true };
+// The default "model" runs with the project's own profile; every other choice is an
+// Epochvane profile, applied to the next run the chat starts.
+const MODEL = {
+  id: "epochvane",
+  label: "Project default",
+  description: "The profile the Epochvane project names",
+  isDefault: true,
+};
+type ProviderModel = ProviderConfigState["models"][number];
 const RECONNECT_MS = 2000;
 const STOP_GRACE_MS = 5000;
 
@@ -42,6 +59,7 @@ export interface ProviderDeps {
   namespace(): Promise<string>;
   origin(cwd: string): Promise<string | undefined>;
   stopGraceMs?: number;
+  git?: Git;
 }
 
 interface ActiveRun {
@@ -57,10 +75,14 @@ interface Session {
   cwd: string;
   project?: string;
   projects: Project[];
+  profile?: string;
+  profiles: Profile[];
   runs: RunRef[];
   objective?: string;
   active?: ActiveRun;
   parked?: ParkedRun;
+  syncing?: Promise<void>;
+  syncNote?: string;
 }
 
 interface ParkedRun {
@@ -147,7 +169,11 @@ class Connection {
         this.emit({
           type: "catalog",
           requestId: input.requestId,
-          catalog: { models: [MODEL], modes: [], defaultModel: MODEL.id },
+          catalog: {
+            models: models(await this.profiles()),
+            modes: [],
+            defaultModel: MODEL.id,
+          },
         });
         return;
       case "session.open":
@@ -191,15 +217,21 @@ class Connection {
     input: Extract<ProviderInput, { type: "session.open" }>,
   ): Promise<void> {
     const saved = restore(input.persistence);
-    const projects = await this.deps.api
-      .get<Project[]>("/projects")
-      .catch(() => []);
+    const [projects, profiles] = await Promise.all([
+      this.deps.api.get<Project[]>("/projects").catch(() => []),
+      this.profiles(),
+    ]);
     const option = input.config.providerOptions?.project;
     const chosen = typeof option === "string" ? option : saved.project;
     const session: Session = {
       id: input.sessionId,
       cwd: input.config.cwd,
       projects,
+      profiles,
+      profile:
+        input.config.model !== undefined
+          ? profileOf(input.config.model)
+          : saved.profile,
       runs: saved.runs,
       project:
         chosen ??
@@ -337,6 +369,7 @@ class Connection {
       project,
       objective: objective(text, session.objective),
       namespace: await this.deps.namespace(),
+      ...(session.profile ? { profile: session.profile } : {}),
     });
     session.objective = text;
     session.runs.push({ namespace: run.namespace, uid: run.uid });
@@ -444,6 +477,7 @@ class Connection {
         item,
         timestamp: event.at,
       });
+    if (event.kind === "checkpoint") this.syncCheckpoint(session, event);
     const pending = pendingFromEvent(event);
     if (pending) {
       this.requestPermission(session, pending);
@@ -457,6 +491,37 @@ class Connection {
     } else if (event.kind === "phase" && isTerminal(event.message)) {
       await this.finish(session, active, event.message);
     }
+  }
+
+  // Runs work in their own clone, so Paseo's change counts and diff would show nothing; bring
+  // each checkpoint into the chat's worktree when that can be done without overwriting anything.
+  private syncCheckpoint(session: Session, event: RunEvent): void {
+    const checkpoint = checkpointOf(event.data);
+    if (!checkpoint) return;
+    const git = this.deps.git ?? runGit;
+    session.syncing = (session.syncing ?? Promise.resolve()).then(async () => {
+      const result: SyncResult = await syncWorktree(
+        git,
+        session.cwd,
+        checkpoint,
+      ).catch((error) => ({ synced: false, reason: message(error) }));
+      if (result.synced) {
+        session.syncNote = undefined;
+        return;
+      }
+      if (session.syncNote === result.reason) return;
+      session.syncNote = result.reason;
+      this.emit({
+        type: "timeline.item",
+        sessionId: session.id,
+        item: {
+          type: "notification",
+          id: `sync-${event.run}-${event.seq}`,
+          level: "warning",
+          message: `The run's changes are not shown in this workspace: ${result.reason}. They are at ${checkpoint.ref} in ${checkpoint.gitDir}.`,
+        },
+      });
+    });
   }
 
   private requestPermission(session: Session, pending: PendingDecision): void {
@@ -598,27 +663,35 @@ class Connection {
     }
   }
 
-  private configure(
+  private async configure(
     session: Session,
     input: Extract<ProviderInput, { type: "session.configure" }>,
-  ): void {
+  ): Promise<void> {
     const project = input.changes.providerOptions?.project;
-    if (project !== undefined) {
-      if (
-        project !== null &&
-        !session.projects.some((p) => p.name === project)
-      ) {
-        const error = {
-          message: `Unknown Epochvane project: ${String(project)}`,
-        };
-        this.emit({
-          type: "request.failed",
-          requestId: input.requestId,
-          error,
-        });
-        return;
-      }
+    const model = input.changes.model;
+    const profile = model === undefined ? undefined : profileOf(model);
+    const refuse = (message: string) =>
+      this.emit({
+        type: "request.failed",
+        requestId: input.requestId,
+        error: { message },
+      });
+    if (
+      project !== undefined &&
+      project !== null &&
+      !session.projects.some((p) => p.name === project)
+    ) {
+      return refuse(`Unknown Epochvane project: ${String(project)}`);
+    }
+    if (profile && !session.profiles.some((p) => p.name === profile)) {
+      session.profiles = await this.profiles();
+      if (!session.profiles.some((p) => p.name === profile))
+        return refuse(`Unknown Epochvane profile: ${profile}`);
+    }
+    if (project !== undefined)
       session.project = project === null ? undefined : String(project);
+    if (model !== undefined) session.profile = profile;
+    if (project !== undefined || model !== undefined) {
       this.emit({
         type: "session.persistence",
         sessionId: session.id,
@@ -631,6 +704,13 @@ class Connection {
       config: config(session),
     });
     this.emit({ type: "request.completed", requestId: input.requestId });
+  }
+
+  private async profiles(): Promise<Profile[]> {
+    const namespace = await this.deps.namespace();
+    return this.deps.api
+      .get<Profile[]>(`/profiles?namespace=${encodeURIComponent(namespace)}`)
+      .catch(() => []);
   }
 
   private session(id: string): Session {
@@ -662,8 +742,8 @@ class Connection {
 
 function config(session: Session): ProviderConfigState {
   return {
-    model: MODEL.id,
-    models: [MODEL],
+    model: session.profile ?? MODEL.id,
+    models: models(session.profiles, session.profile),
     modes: [],
     thinkingOptions: [],
     controls: [
@@ -687,13 +767,40 @@ function persistence(session: Session): ProviderPersistence {
   const runs = session.runs.map(({ namespace, uid }) => ({ namespace, uid }));
   return {
     version: 1,
-    data: { runs, ...(session.project ? { project: session.project } : {}) },
+    data: {
+      runs,
+      ...(session.project ? { project: session.project } : {}),
+      ...(session.profile ? { profile: session.profile } : {}),
+    },
   };
+}
+
+function profileOf(model: string | null): string | undefined {
+  return model && model !== MODEL.id ? model : undefined;
+}
+
+function models(profiles: Profile[], current?: string): ProviderModel[] {
+  const listed: ProviderModel[] = profiles
+    .filter((p) => p.name !== MODEL.id)
+    .map((p) => ({ id: p.name, label: p.name, description: describe(p) }));
+  // a chat keeps showing a profile that has since been removed from the configuration
+  if (current && !listed.some((m) => m.id === current))
+    listed.push({ id: current, label: current, description: "Not configured" });
+  return [MODEL, ...listed];
+}
+
+function describe(profile: Profile): string {
+  const models = [...new Set(Object.values(profile.roles))];
+  if (models.length === 1) return `Every role on ${models[0]}`;
+  return Object.entries(profile.roles)
+    .map(([role, model]) => `${role}: ${model}`)
+    .join(" · ");
 }
 
 function restore(saved?: ProviderPersistence): {
   runs: RunRef[];
   project?: string;
+  profile?: string;
 } {
   const data = saved?.data;
   if (!data || typeof data !== "object" || Array.isArray(data))
@@ -712,6 +819,7 @@ function restore(saved?: ProviderPersistence): {
   return {
     runs,
     ...(typeof data.project === "string" ? { project: data.project } : {}),
+    ...(typeof data.profile === "string" ? { profile: data.profile } : {}),
   };
 }
 

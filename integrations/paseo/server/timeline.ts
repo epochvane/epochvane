@@ -48,6 +48,13 @@ export function timelineItem(event: RunEvent): ProviderTimelineItem | null {
       return { type: "notification", id, level: "warning", message: retrying(event) };
     case "agent.failed":
       return { type: "notification", id, level: "error", message: retrying(event) };
+    case "checkpoint":
+      return {
+        type: "notification",
+        id,
+        level: "info",
+        message: `${event.step ?? "Task"} done: ${event.message}`,
+      };
     case "publication":
       return { type: "assistant_message", id, text: `**Published:** ${event.message}` };
     case "phase":
