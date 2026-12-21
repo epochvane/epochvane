@@ -79,6 +79,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   client timeouts.
 
 ### Security
+- The Docker sandbox no longer passes an agent step's environment as `docker exec --env`
+  arguments, which exposed OpenCode's config and the run's model token in the host's process list
+  while a step ran. It goes through an owner-only temporary file (`--env-file`) removed when the
+  command ends.
 - Workflow actions are pinned to commit SHAs, CI runs with a read-only token, and checkouts do not
   keep credentials. Dependabot watches actions, Python, npm and image dependencies.
 - `SECURITY.md` describes private vulnerability reporting.
