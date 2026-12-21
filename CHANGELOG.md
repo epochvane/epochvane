@@ -60,6 +60,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   output produced so far for the diagnostic.
 
 ### Fixed
+- Reviewing a change whose diff exceeded 128 KiB failed with "Argument list too long" and retried
+  forever, because the review prompt carried the whole diff as one command-line argument. The
+  prompt now carries whole per-file diffs up to 48 KB and lists the remaining files for the
+  reviewer to read; a prompt over 120 KB fails at once into the failure gate, and `E2BIG` is no
+  longer retried.
 - Epochvane Bridge: typing a message while a run worked stopped the run and started a new one,
   because Paseo interrupts the turn before delivering a typed message. The run now keeps going and
   the message interrupts the current step; only an interrupt with no message after it stops the run.
