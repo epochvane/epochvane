@@ -65,6 +65,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   its branch is an ancestor, so Paseo's change counts and diff show the run's work.
 
 ### Changed
+- Plans no longer wait for approval by default (`approvals.plan` defaults to `NotRequired`): a run
+  goes from plan to implementation and you steer it with messages. Set `plan: Required` on a
+  profile to keep the plan gate. Publishing still asks by default.
 - Epochvane Bridge is now a Paseo agent provider: each run is a native chat with permission prompts
   for decisions, steering, stop and resume. The separate runs screens and the decision poller are
   removed.

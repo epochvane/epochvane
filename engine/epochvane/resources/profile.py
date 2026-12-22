@@ -23,7 +23,7 @@ class ProfileLimits(Model):
 
 
 class Approvals(Model):
-    plan: Approval = "Required"
+    plan: Approval = "NotRequired"
     scope_expansion: Approval = "Required"
     model_escalation: Approval = "Required"
     push: Approval = "Required"

@@ -55,3 +55,17 @@ def test_parses_durations():
 def test_rejects_invalid_documents(document):
     with pytest.raises(ValidationError):
         parse_resource(document)
+
+
+def test_plans_go_ahead_and_publishing_asks_by_default():
+    profile = parse_resource(
+        {
+            "apiVersion": "epochvane.io/v1alpha1",
+            "kind": "AgentProfile",
+            "metadata": {"name": "p", "namespace": "epochvane"},
+            "spec": {"roles": {"planner": {"runtimeRef": "r", "modelRef": "m"}}},
+        }
+    )
+    assert isinstance(profile, AgentProfile)
+    assert profile.spec.approvals.plan == "NotRequired"
+    assert profile.spec.approvals.push == "Required"

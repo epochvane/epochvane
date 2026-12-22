@@ -78,7 +78,8 @@ spec:
     maxRepairRounds: 3
     maxRunDuration: 4h
   approvals:
-    plan: Required
+    # plans go straight to implementation (the default); set Required to approve each plan first
+    plan: NotRequired
     push: Required
     merge: Denied
 ---
