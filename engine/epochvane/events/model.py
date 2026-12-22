@@ -8,6 +8,7 @@ EventKind = Literal[
     "guidance",
     "interrupted",
     "phase",
+    "plan",
     "decision.requested",
     "decision.answered",
     "agent.text",

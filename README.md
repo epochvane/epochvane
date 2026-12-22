@@ -4,8 +4,8 @@
 
 Epochvane turns a one-line request into a reviewed pull request, using AI agents that follow your rules.
 You describe projects, models, agents and guardrails as Kubernetes-style resources. Epochvane plans the
-work, waits for your approval, runs agents in isolated sandboxes, checks the result with your own
-tests and a reviewer agent, and only publishes when you say so.
+work, runs agents in isolated sandboxes while you steer, checks the result with your own tests and
+a reviewer agent, and only publishes when you say so.
 
 It runs standalone with plain YAML files, or on Kubernetes with the same resource schema.
 
@@ -16,7 +16,7 @@ It runs standalone with plain YAML files, or on Kubernetes with the same resourc
 | | |
 | --- | --- |
 | **Durable** | Runs are Temporal workflows. Workers can restart and approvals can wait for days without losing progress. |
-| **Governed** | Every run executes against a frozen snapshot of its configuration. Humans approve the plan and the publish. Tool access policies are default-deny (enforcement in agent runtimes is in progress). |
+| **Governed** | Every run executes against a frozen snapshot of its configuration. Humans approve the publish, and can require plan approval per profile. Tool access policies are default-deny (enforcement in agent runtimes is in progress). |
 | **Isolated** | Agents only run inside sandboxes. Git and model credentials, pushes and PR creation stay with the trusted worker. |
 | **Verified** | A change is done only when your project's tests pass **and** a reviewer agent approves, within a bounded number of repair rounds. |
 | **Swappable** | Interfaces, configuration, agent runtimes, models, sandboxes and Git hosts sit behind small ports. |
@@ -51,8 +51,7 @@ sequenceDiagram
     Core->>Capsule: Claim sandbox over the workspace
     Capsule->>AI: Planner reads the code (read-only)
     AI-->>Core: Plan as structured JSON
-    Core-->>You: Decision needed: plan-1
-    You->>Core: Approve
+    Core-->>You: Plan and tasks (steer at any time)
     loop Until tests pass and review approves (max repair rounds)
         Capsule->>AI: Implementer edits the workspace
         Core->>Capsule: Run project validation commands
@@ -261,7 +260,7 @@ export MODEL_CREDENTIALS_API_KEY=...          # secretRef model-credentials/api-
 
 WF=$(.venv/bin/epochvane run examples/opencode/slugify-truncate.yaml -c examples/opencode/epochvane.yaml)
 .venv/bin/epochvane logs "${WF##*/}" --follow
-.venv/bin/epochvane decide "$WF" plan-1 --approve
+.venv/bin/epochvane decide "$WF" publish-1 --approve
 ```
 
 Config files support `${VAR}` and `${VAR:-default}`. Secrets referenced by `secretRef {name, key}` are
@@ -283,7 +282,8 @@ provider**. Each run is a normal Paseo chat:
   `fallbackModelRef`, and the other roles' models in the profile. A model reaches a role only if
   the profile lists it, so list a hosted model only where you mean to send code to it.
 - Your first message is the request. Agent output, tool use, validation and review stream into the
-  chat, and plan and publish approvals appear as Paseo permission prompts.
+  chat; the plan is a task list that advances. Publish approvals (and plan approvals, on a profile
+  that requires them) appear as Paseo permission prompts.
 - **Steer** at any time. A message while the agent works interrupts the current step, which
   continues its agent session with your guidance; the guidance also applies to every later step. A
   message while a plan or publish decision is pending revises it instead: the plan is redrawn, or

@@ -841,3 +841,16 @@ async def test_a_repeatedly_unparseable_reply_opens_the_gate(
         "invalid_reply",
         "invalid_reply",
     ]
+
+
+async def test_the_plan_and_its_tasks_are_shown_without_an_approval(
+    env, make_worker, snapshot_for, event_store
+):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
+    async with make_worker() as worker:
+        await (await start_run(env.client, snapshot, worker.task_queue)).result()
+
+    [plan] = kinds(event_store, snapshot, "plan")
+    assert plan.step == "plan-1"
+    assert plan.data["tasks"] and all({"id", "title"} <= set(t) for t in plan.data["tasks"])
+    assert not kinds(event_store, snapshot, "decision.requested")

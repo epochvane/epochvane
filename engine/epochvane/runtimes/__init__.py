@@ -1,3 +1,4 @@
+from .claude_code import ClaudeCodeRuntime
 from .contract import (
     ActivityHandler,
     AgentActivity,
@@ -20,6 +21,7 @@ __all__ = [
     "AgentActivity",
     "AgentReply",
     "AgentRequest",
+    "ClaudeCodeRuntime",
     "FailureKind",
     "Liveness",
     "OpenCodeRuntime",

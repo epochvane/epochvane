@@ -7,6 +7,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 ### Added
+- Runs emit a `plan` event with the plan's summary and tasks, whether or not the plan needs
+  approval (a new workflow patch, `plan-events`, so runs already in flight still replay).
+- `agent.tool` events carry the tool call's detail: the file and unified diff of an edit, with lines
+  added and removed, and the command, exit code and output tail of a shell call. Large values are
+  cut, and the event store redacts them like every event.
+- Epochvane Bridge: edits expand to their diff and shell calls show their output and exit code; the
+  plan is a task list that advances as tasks start and finish, with repairs and the review as rows;
+  each finished task lists its files with lines added and removed; the overview says when the run's
+  changes cannot be shown in the chat's worktree.
+- Epochvane Bridge: the chat's overview follows the run as it goes, not only when it ends: status,
+  plan and publish decisions (Awaiting approval, Accepted, Rejected), lines and files changed,
+  the latest validation round, and the review verdict. Reopened chats show them again, and
+  replayed turns keep their footer metrics.
 - Steering: runs accept guidance messages (`POST /runs/.../messages`, `epochvane guide`) that every
   later step follows. An interrupting message restarts the running step with it; a message while a
   plan or publish decision is pending revises the plan or applies the feedback before publishing.
@@ -52,6 +65,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   its branch is an ancestor, so Paseo's change counts and diff show the run's work.
 
 ### Changed
+- Plans no longer wait for approval by default (`approvals.plan` defaults to `NotRequired`): a run
+  goes from plan to implementation and you steer it with messages. Set `plan: Required` on a
+  profile to keep the plan gate. Publishing still asks by default.
 - Epochvane Bridge is now a Paseo agent provider: each run is a native chat with permission prompts
   for decisions, steering, stop and resume. The separate runs screens and the decision poller are
   removed.

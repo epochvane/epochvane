@@ -35,6 +35,8 @@ export function timelineItem(event: RunEvent): ProviderTimelineItem | null {
       return validation(id, event.message);
     case "review":
       return { type: "assistant_message", id, text: `**Review:** ${event.message}` };
+    case "plan":
+      return { type: "assistant_message", id, text: `**Plan**\n\n${event.message}` };
     case "decision.requested":
       return { type: "assistant_message", id, text: decisionText(event) };
     case "decision.answered":
@@ -53,7 +55,7 @@ export function timelineItem(event: RunEvent): ProviderTimelineItem | null {
         type: "notification",
         id,
         level: "info",
-        message: `${event.step ?? "Task"} done: ${event.message}`,
+        message: `${event.step ?? "Task"} done: ${event.message}${fileList(event.data)}`,
       };
     case "publication":
       return { type: "assistant_message", id, text: `**Published:** ${event.message}` };
@@ -112,35 +114,61 @@ function answerText(event: RunEvent): string {
 function toolCall(id: string, event: RunEvent): ProviderTimelineItem {
   const [tool = "tool", ...rest] = event.message.split(" ");
   const argument = rest.join(" ");
-  return {
-    type: "tool_call",
+  const data = event.data;
+  const failed = data.status === "error" || (typeof data.exitCode === "number" && data.exitCode !== 0);
+  const base = {
+    type: "tool_call" as const,
     id,
     callId: id,
     name: tool,
-    status: "completed",
-    error: null,
-    detail: toolDetail(tool, argument),
+    detail: toolDetail(tool, argument, data),
     metadata: { role: event.role ?? "", step: event.step ?? "" },
   };
+  return failed
+    ? { ...base, status: "failed", error: text(data.error) ?? `exit ${String(data.exitCode)}` }
+    : { ...base, status: "completed", error: null };
 }
 
-function toolDetail(tool: string, argument: string): ProviderToolCallDetail {
+// `data` is the engine's tool detail when it has one (path, diff, command, output, exitCode);
+// older events carry only the message, so every field falls back to it.
+function toolDetail(
+  tool: string,
+  argument: string,
+  data: Record<string, unknown>,
+): ProviderToolCallDetail {
+  const path = text(data.path) ?? argument;
   switch (tool) {
     case "read":
-      return { type: "read", filePath: argument };
+      return { type: "read", filePath: path };
     case "grep":
     case "glob":
       return { type: "search", query: argument, toolName: tool };
-    case "bash":
-      return { type: "shell", command: argument };
+    case "bash": {
+      const exitCode = typeof data.exitCode === "number" ? data.exitCode : undefined;
+      return {
+        type: "shell",
+        command: text(data.command) ?? argument,
+        ...(text(data.output) !== undefined ? { output: text(data.output) } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+      };
+    }
     case "edit":
     case "patch":
-      return { type: "edit", filePath: argument };
-    case "write":
-      return { type: "write", filePath: argument };
+    case "multiedit": {
+      const unifiedDiff = text(data.diff);
+      return { type: "edit", filePath: path, ...(unifiedDiff ? { unifiedDiff } : {}) };
+    }
+    case "write": {
+      const content = text(data.content);
+      return { type: "write", filePath: path, ...(content !== undefined ? { content } : {}) };
+    }
     default:
       return { type: "plain_text", label: tool, text: argument, icon: "wrench" };
   }
+}
+
+function text(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
 }
 
 function validation(id: string, message: string): ProviderTimelineItem {
@@ -152,4 +180,15 @@ function validation(id: string, message: string): ProviderTimelineItem {
   return exitCode === 0
     ? { ...base, detail, status: "completed", error: null }
     : { ...base, detail, status: "failed", error: `exit ${exitCode}` };
+}
+
+function fileList(data: Record<string, unknown>): string {
+  if (!Array.isArray(data.files) || !data.files.length) return "";
+  const shown = (data.files as Array<Record<string, unknown>>).slice(0, 12).map((file) => {
+    const added = typeof file.added === "number" ? file.added : "?";
+    const removed = typeof file.removed === "number" ? file.removed : "?";
+    return `${String(file.path)} +${added} −${removed}`;
+  });
+  const more = data.files.length > shown.length ? `, and ${data.files.length - shown.length} more` : "";
+  return `: ${shown.join(", ")}${more}`;
 }

@@ -1,4 +1,5 @@
 import errno
+from datetime import timedelta
 from typing import Any
 
 from temporalio.exceptions import ActivityError, ApplicationError, TimeoutError, TimeoutType
@@ -26,6 +27,7 @@ class AgentFailure(Exception):
         diagnostic: str = "",
         session: str | None = None,
         step: str | None = None,
+        retry_after: timedelta | None = None,
     ) -> None:
         super().__init__(message)
         self.kind = kind
@@ -34,6 +36,7 @@ class AgentFailure(Exception):
         self.diagnostic = diagnostic
         self.session = session
         self.step = step
+        self.retry_after = retry_after
 
     def masked(self, mask: Redactor) -> "AgentFailure":
         return AgentFailure(
@@ -43,6 +46,7 @@ class AgentFailure(Exception):
             diagnostic=mask.text(self.diagnostic)[-DIAGNOSTIC_LIMIT:],
             session=self.session,
             step=self.step,
+            retry_after=self.retry_after,
         )
 
     def application_error(self) -> ApplicationError:
@@ -52,6 +56,7 @@ class AgentFailure(Exception):
             details,
             type=f"{ERROR_TYPE}{self.kind}",
             non_retryable=not self.retryable,
+            next_retry_delay=self.retry_after,
         )
 
 
@@ -66,6 +71,7 @@ def classify(error: BaseException, session: str | None = None) -> AgentFailure:
                 retryable=error.retryable,
                 diagnostic=error.diagnostic,
                 session=error.session_id or session,
+                retry_after=error.retry_after,
             )
         case ReplyFormatError():
             return AgentFailure(

@@ -1,4 +1,6 @@
-from typing import Literal
+from typing import Literal, Self
+
+from pydantic import model_validator
 
 from .base import Model, RefField, Resource, SecretRef
 
@@ -12,11 +14,25 @@ class ProviderLimits(Model):
 
 
 class ModelProviderSpec(Model):
-    type: Literal["OpenAICompatible", "Anthropic", "OpenAI"]
-    endpoint: str
+    type: Literal["OpenAICompatible", "Anthropic", "OpenAI", "ClaudeSubscription"]
+    endpoint: str = ""
+    """Where the model API is. A ClaudeSubscription has none: Claude Code signs in itself."""
     credentials: Credentials | None = None
     data_classification: Literal["private", "internal", "public"] = "private"
     limits: ProviderLimits = ProviderLimits()
+
+    @property
+    def subscription(self) -> bool:
+        """Claude Code signs in with this provider's token itself, without the model proxy."""
+        return self.type == "ClaudeSubscription"
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        if self.subscription and not self.credentials:
+            raise ValueError("a ClaudeSubscription provider needs credentials: its token")
+        if not self.subscription and not self.endpoint:
+            raise ValueError(f"a {self.type} provider needs an endpoint")
+        return self
 
 
 class ModelProvider(Resource):

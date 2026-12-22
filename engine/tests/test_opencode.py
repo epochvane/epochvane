@@ -15,7 +15,7 @@ from epochvane.runtimes import (
     RuntimeFailure,
     watched,
 )
-from epochvane.runtimes.opencode import opencode_config, parse_events
+from epochvane.runtimes.opencode import DIFF_LIMIT, activity_of, opencode_config, parse_events
 from epochvane.sandboxes import ExecResult, Sandbox
 
 
@@ -260,3 +260,69 @@ async def test_a_prompt_too_long_for_one_argument_fails_without_running():
     assert failure.kind is FailureKind.RUNTIME_CRASH
     assert not failure.retryable
     assert "130000 bytes" in str(failure)
+
+
+# Shapes captured from `opencode run --format json` (edit and bash tool calls).
+EDIT_DIFF = (
+    "Index: /workspace/calc.go\n===\n--- /workspace/calc.go\n+++ /workspace/calc.go\n"
+    "@@ -1,3 +1,5 @@\n package calc\n \n func Add(a, b int) int { return a + b }\n+\n"
+    "+func Sub(a, b int) int { return a - b }\n"
+)
+EDIT_EVENT = {
+    "type": "tool_use",
+    "part": {
+        "type": "tool",
+        "tool": "edit",
+        "state": {
+            "status": "completed",
+            "input": {"filePath": "/workspace/calc.go", "oldString": "a", "newString": "b"},
+            "output": "Edit applied successfully.",
+            "metadata": {
+                "diff": EDIT_DIFF,
+                "filediff": {"file": "/workspace/calc.go", "additions": 2, "deletions": 0},
+            },
+            "title": "calc.go",
+        },
+    },
+}
+BASH_EVENT = {
+    "type": "tool_use",
+    "part": {
+        "type": "tool",
+        "tool": "bash",
+        "state": {
+            "status": "completed",
+            "input": {"command": "go test ./..."},
+            "output": "ok  example.com/calc\n",
+            "metadata": {"output": "ok  example.com/calc\n", "exit": 0},
+            "title": "go test ./...",
+        },
+    },
+}
+
+
+def test_an_edit_carries_its_diff_and_line_counts():
+    activity = activity_of(EDIT_EVENT)
+    assert activity is not None
+    assert activity.message == "edit calc.go"
+    assert activity.data["path"] == "calc.go"
+    assert activity.data["added"] == 2 and activity.data["removed"] == 0
+    assert "+func Sub(a, b int) int" in activity.data["diff"]
+    assert "/workspace/" not in activity.data["diff"]
+
+
+def test_a_shell_call_carries_command_exit_code_and_output():
+    activity = activity_of(BASH_EVENT)
+    assert activity is not None
+    assert activity.data["command"] == "go test ./..."
+    assert activity.data["exitCode"] == 0
+    assert activity.data["output"].startswith("ok  example.com/calc")
+
+
+def test_large_tool_detail_is_cut():
+    event = json.loads(json.dumps(EDIT_EVENT))
+    event["part"]["state"]["metadata"]["diff"] = "+x\n" * DIFF_LIMIT
+    activity = activity_of(event)
+    assert activity is not None
+    assert len(activity.data["diff"]) < DIFF_LIMIT + 100
+    assert "cut" in activity.data["diff"]

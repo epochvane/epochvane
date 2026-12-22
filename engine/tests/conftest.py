@@ -35,5 +35,8 @@ def config_dir(tmp_path, origin) -> Path:
     target.mkdir()
     for source in EXAMPLES.glob("*.yaml"):
         text = source.read_text().replace("/tmp/epochvane-demo.git", str(origin))
+        # most workflow tests exercise the plan gate, so the fixture keeps it; tests without
+        # it pass approvals={"plan": "NotRequired"}
+        text = text.replace("plan: NotRequired", "plan: Required")
         (target / source.name).write_text(text)
     return target

@@ -35,6 +35,9 @@ class OpenCodeRuntime:
         self._binary = binary
 
     async def run(self, request: AgentRequest, sandbox: Sandbox, shell: Shell) -> AgentReply:
+        if request.provider.type not in _PACKAGES:
+            message = f"opencode cannot use a {request.provider.type} model provider"
+            raise RuntimeFailure(message, FailureKind.INFRASTRUCTURE, retryable=False)
         size = len(request.prompt.encode())
         if size > PROMPT_LIMIT:
             message = (
@@ -137,10 +140,61 @@ def activity_of(event: dict[str, Any]) -> AgentActivity | None:
             return AgentActivity("text", part.get("text", ""))
         case "tool_use":
             state = part.get("state") or {}
-            return AgentActivity("tool", f"{part.get('tool')} {state.get('title') or ''}".strip())
+            message = f"{part.get('tool')} {state.get('title') or ''}".strip()
+            return AgentActivity("tool", message, tool_detail(part))
         case "reasoning" | "step_start" | "step_finish":
             return AgentActivity("thinking", "")
     return None
+
+
+DIFF_LIMIT = 20_000
+OUTPUT_LIMIT = 4_000
+COMMAND_LIMIT = 2_000
+_WORKSPACE_PREFIX = "/workspace/"
+
+
+def tool_detail(part: dict[str, Any]) -> dict[str, Any]:
+    """What a client needs to show one tool call: the file and diff of an edit, the command,
+    exit code and output tail of a shell call. Large values are cut; the event store redacts."""
+    state = part.get("state") or {}
+    given = state.get("input") or {}
+    meta = state.get("metadata") or {}
+    detail: dict[str, Any] = {"tool": str(part.get("tool") or ""), "status": state.get("status")}
+    path = given.get("filePath") or given.get("path")
+    if isinstance(path, str) and path:
+        detail["path"] = path.removeprefix(_WORKSPACE_PREFIX)
+    filediff = meta.get("filediff") if isinstance(meta.get("filediff"), dict) else {}
+    diff = meta.get("diff") or filediff.get("patch")
+    if isinstance(diff, str) and diff:
+        detail["diff"] = _head(diff.replace(_WORKSPACE_PREFIX, ""), DIFF_LIMIT)
+    for key, name in (("additions", "added"), ("deletions", "removed")):
+        if isinstance(filediff.get(key), int):
+            detail[name] = filediff[key]
+    command = given.get("command")
+    if isinstance(command, str) and command:
+        detail["command"] = _head(command, COMMAND_LIMIT)
+        output = meta.get("output", state.get("output"))
+        if isinstance(output, str):
+            detail["output"] = _tail(output, OUTPUT_LIMIT)
+        if isinstance(meta.get("exit"), int):
+            detail["exitCode"] = meta["exit"]
+    elif detail["tool"] == "write" and isinstance(given.get("content"), str):
+        detail["content"] = _head(given["content"], DIFF_LIMIT)
+    if state.get("status") == "error" and isinstance(state.get("error"), str):
+        detail["error"] = _tail(state["error"], OUTPUT_LIMIT)
+    return detail
+
+
+def _head(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}\n… (cut, {len(text) - limit} more characters)"
+
+
+def _tail(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return f"… ({len(text) - limit} characters cut)\n{text[-limit:]}"
 
 
 def parse_events(stream: str) -> AgentReply:
