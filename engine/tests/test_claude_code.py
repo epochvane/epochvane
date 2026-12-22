@@ -121,7 +121,8 @@ async def test_runs_claude_headless_with_the_subscription_token():
     assert argv[:2] == ["claude", "-p"]
     assert argv[argv.index("--model") + 1] == "opus"
     assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
-    assert argv[argv.index("--tools") + 1] == "Read,Edit,Write,Glob,Grep,Bash"
+    assert argv[argv.index("--tools") + 1] == "Read,Edit,Write,Glob,Grep"
+    assert argv[argv.index("--disallowedTools") + 1] == "Read(//proc/**)"
     assert "--strict-mcp-config" in argv
     assert argv[argv.index("--setting-sources") + 1] == "user"
     assert "--resume" not in argv

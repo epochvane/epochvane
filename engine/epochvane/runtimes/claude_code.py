@@ -27,7 +27,11 @@ from .contract import (
 from .opencode import COMMAND_LIMIT, DIFF_LIMIT, OUTPUT_LIMIT, PROMPT_LIMIT, _head, _tail
 
 READ_TOOLS = "Read,Glob,Grep"
-WRITE_TOOLS = "Read,Edit,Write,Glob,Grep,Bash"
+WRITE_TOOLS = "Read,Edit,Write,Glob,Grep"
+"""No Bash for any role: the subscription token is in Claude Code's environment, and a shell
+could print it. Epochvane runs validation itself."""
+DENIED = "Read(//proc/**)"
+"""Nor can Claude Code read a process's environment through /proc."""
 STDERR_TAIL = 1500
 USAGE_WAIT = timedelta(minutes=5)
 """How long to wait after a usage limit when Claude Code does not say when it resets."""
@@ -72,6 +76,8 @@ class ClaudeCodeRuntime:
             tools,
             "--allowedTools",
             tools,
+            "--disallowedTools",
+            DENIED,
             "--setting-sources",
             "user",
             "--strict-mcp-config",

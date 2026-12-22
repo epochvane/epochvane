@@ -16,6 +16,8 @@ from .snapshot import ResolvedModel, ResolvedRole, RunSnapshot
 PLANNER = "planner"
 IMPLEMENTER = "implementer"
 REVIEWER = "reviewer"
+TAKEOVER = "takeover"
+"""Optional: finishes a task when the implementer's repair rounds run out."""
 
 
 class ResolutionError(ValueError):

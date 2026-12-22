@@ -26,6 +26,7 @@ def build_worker(
             activities.prepare_workspace,
             activities.plan,
             activities.implement,
+            activities.take_over,
             activities.validate,
             activities.review,
             activities.publish,

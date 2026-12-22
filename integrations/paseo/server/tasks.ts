@@ -12,6 +12,8 @@ const REVIEW = "review";
 const EXTRA: Array<[RegExp, (n: number) => string]> = [
   [/^repair-(\d+)$/, (n) => `Fix review findings (round ${n})`],
   [/^feedback-(\d+)$/, () => "Apply your feedback"],
+  [/^steer-(\d+)$/, () => "Apply your feedback"],
+  [/^takeover$/, () => "Architect finishes the work"],
 ];
 
 /**

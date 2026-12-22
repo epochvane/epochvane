@@ -5,6 +5,12 @@ class PlannedTask(Model):
     id: str
     title: str
     instructions: str
+    files: tuple[str, ...] = ()
+    """The files the change goes in, so the implementer starts there instead of searching."""
+    done_when: str = ""
+    """What must be true when the task is finished."""
+    test: str = ""
+    """A command that checks this task on its own."""
 
 
 class Plan(Model):
