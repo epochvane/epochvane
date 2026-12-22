@@ -19,9 +19,10 @@ with workflow.unsafe.imports_passed_through():
         Validation,
         feedback_task,
         repair_task,
+        takeover_task,
     )
     from epochvane.events import EventKind, RunEvent
-    from epochvane.resolution import IMPLEMENTER, PLANNER, REVIEWER, RunSnapshot
+    from epochvane.resolution import IMPLEMENTER, PLANNER, REVIEWER, TAKEOVER, RunSnapshot
     from epochvane.resources.profile import Approval
     from epochvane.runtimes import FailureKind
     from epochvane.scm import Workspace
@@ -47,6 +48,7 @@ FAILURE_GATES = "failure-gates"
 RUN_BUDGET = "run-budget"
 STEER_RESUMES = "steer-resumes"
 PLAN_EVENTS = "plan-events"
+TAKEOVER_OR_ASK = "takeover-or-ask"
 
 _RETRY = RetryPolicy(maximum_attempts=3)
 _AGENT_RETRY = RetryPolicy(
@@ -60,7 +62,12 @@ _AGENT = timedelta(minutes=50)
 _AGENT_MARGIN = timedelta(minutes=10)
 _HEARTBEAT = timedelta(minutes=1)
 _EMIT = timedelta(seconds=10)
-_STEP_ROLES = {"plan": PLANNER, "implement": IMPLEMENTER, "review": REVIEWER}
+_STEP_ROLES = {
+    "plan": PLANNER,
+    "implement": IMPLEMENTER,
+    "take_over": TAKEOVER,
+    "review": REVIEWER,
+}
 
 
 class Verdict(StrEnum):
@@ -90,6 +97,8 @@ class AgentRunWorkflow:
         self._models: dict[str, str] = {}
         self._guided = 0
         self._deadline: datetime | None = None
+        self._validation: Validation | None = None
+        self._repairs = 0
 
     @workflow.run
     async def run(self, snapshot: RunSnapshot) -> RunStatus:
@@ -142,6 +151,8 @@ class AgentRunWorkflow:
         while True:
             heard = len(self._guidance)
             review = await self._review_until_approved(step, snapshot.limits.max_repair_rounds)
+            if not review.approved and workflow.patched(TAKEOVER_OR_ASK):
+                review = await self._take_over_or_ask(step, review)
             if not review.approved:
                 return await self._enter(Phase.FAILED)
             if snapshot.approvals.push == "Denied":
@@ -185,6 +196,7 @@ class AgentRunWorkflow:
             self._update(repair_round=attempt)
             await self._enter(Phase.REVIEWING)
             validation = await self._agent("validate", step, Validation)
+            self._validation = validation
             review = await self._review(step, validation)
             approved = review.approved and validation.passed
             review = review.model_copy(update={"approved": approved})
@@ -192,8 +204,43 @@ class AgentRunWorkflow:
             if approved or attempt == max_repairs:
                 return review
             await self._enter(Phase.IMPLEMENTING)
-            await self._implement(step, repair_task(attempt + 1, review.issues, validation))
+            self._repairs += 1
+            await self._implement(step, repair_task(self._repairs, review.issues, validation))
         raise AssertionError("unreachable")
+
+    async def _take_over_or_ask(self, step: StepInput, review: Review) -> Review:
+        """Repairs ran out. The takeover role, if the profile has one, finishes the work; if the
+        review still fails, you are asked: more rounds, guidance, or end the run."""
+        rounds = step.snapshot.limits.max_repair_rounds
+        if TAKEOVER in step.snapshot.roles:
+            model = step.snapshot.roles[TAKEOVER].model_name
+            message = f"the review still fails after {rounds} repair rounds; {model} takes over"
+            await self._emit("takeover", message, "takeover", {"issues": list(review.issues)})
+            await self._enter(Phase.IMPLEMENTING)
+            validation = self._validation or Validation(passed=False, report="")
+            await self._implement(step, takeover_task(review.issues, validation), "take_over")
+            review = await self._review_until_approved(step, 0)
+        while not review.approved:
+            heard = len(self._guidance)
+            issues = "\n".join(f"- {issue}" for issue in review.issues) or "- validation failed"
+            summary = (
+                f"The change is still not approved:\n{issues}\n\nApprove to keep repairing, "
+                "send guidance to steer the repairs, or reject to end the run."
+            )
+            verdict = await self._gate("repairs", "Required", summary, heard)
+            if verdict is Verdict.REJECTED:
+                return review
+            await self._enter(Phase.IMPLEMENTING)
+            if verdict is Verdict.REVISED:
+                notes = tuple(g.text for g in self._guidance[heard:])
+                task = feedback_task(self._gates["repairs"], notes, "steer")
+            else:
+                self._repairs += 1
+                validation = self._validation or Validation(passed=False, report="")
+                task = repair_task(self._repairs, review.issues, validation)
+            await self._implement(step, task)
+            review = await self._review_until_approved(step, rounds)
+        return review
 
     async def _review(self, step: StepInput, validation: Validation) -> Review:
         if "reviewer" not in step.snapshot.roles:
@@ -201,9 +248,11 @@ class AgentRunWorkflow:
         review_input = ReviewInput(**dict(step), validation=validation)
         return await self._agent("review", review_input, Review)
 
-    async def _implement(self, step: StepInput, task: PlannedTask) -> None:
+    async def _implement(
+        self, step: StepInput, task: PlannedTask, activity: str = "implement"
+    ) -> None:
         task_input = TaskInput(**dict(step), task=task)
-        result = await self._agent("implement", task_input, TaskResult)
+        result = await self._agent(activity, task_input, TaskResult)
         status = self.status()
         self._update(completed_tasks=status.completed_tasks + 1, results=(*status.results, result))
 

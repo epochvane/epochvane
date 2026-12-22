@@ -98,3 +98,49 @@ def test_the_review_prompt_stays_small_and_names_files_left_out(config_dir):
     assert reviewer_prompt(snapshot, _section("a.go", 2), Validation(passed=True, report="ok"))
     small = reviewer_prompt(snapshot, _section("a.go", 2), Validation(passed=True, report="ok"))
     assert "too large" not in small
+
+
+def test_a_plan_carries_each_tasks_files_done_condition_and_test():
+    text = (
+        '{"summary": "s", "tasks": [{"title": "Add Div", "instructions": "in calc.go", '
+        '"files": ["calc.go", "calc_test.go"], "doneWhen": "Div(1, 0) errors", '
+        '"test": "go test ./..."}, {"title": "Docs", "instructions": "readme"}]}'
+    )
+    first, second = parse_plan(text).tasks
+    assert first.files == ("calc.go", "calc_test.go")
+    assert first.done_when == "Div(1, 0) errors"
+    assert first.test == "go test ./..."
+    assert (second.files, second.done_when, second.test) == ((), "", "")
+
+
+def test_the_builder_gets_the_task_brief_and_the_planner_is_told_to_keep_tasks_small():
+    from epochvane.agents import PlannedTask, task_brief
+
+    task = PlannedTask(
+        id="task-01",
+        title="Add Div",
+        instructions="Add it next to Add.",
+        files=("calc.go",),
+        done_when="Div(1, 0) returns an error",
+        test="go test ./...",
+    )
+    brief = task_brief(task)
+    assert "Files in scope: calc.go" in brief
+    assert "Done when: Div(1, 0) returns an error" in brief
+    assert "Check it with: go test ./..." in brief
+    plain = task_brief(PlannedTask(id="task-02", title="T", instructions="I"))
+    assert plain == "Task: T\n\nI"
+
+    from epochvane.agents.prompts import _PLAN_FORMAT
+
+    assert "one to three files" in _PLAN_FORMAT
+    assert '"doneWhen"' in _PLAN_FORMAT
+
+
+def test_a_takeover_task_lists_what_is_left():
+    from epochvane.agents import takeover_task
+
+    task = takeover_task(("tests fail",), Validation(passed=False, report="exit 1"))
+    assert task.id == "takeover"
+    assert "- tests fail" in task.instructions
+    assert "exit 1" in task.instructions

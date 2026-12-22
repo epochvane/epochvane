@@ -28,7 +28,14 @@ from epochvane.agents import (
 from epochvane.config.secrets import EnvSecretResolver, SecretResolver
 from epochvane.events import EventKind, EventSink, Redactor, RunEvent
 from epochvane.models import GatewayError, ModelGateway, Traffic
-from epochvane.resolution import IMPLEMENTER, PLANNER, REVIEWER, ResolvedRole, RunSnapshot
+from epochvane.resolution import (
+    IMPLEMENTER,
+    PLANNER,
+    REVIEWER,
+    TAKEOVER,
+    ResolvedRole,
+    RunSnapshot,
+)
 from epochvane.runtimes import (
     AgentActivity,
     AgentRequest,
@@ -123,17 +130,25 @@ class RunActivities:
     @activity.defn(name="implement")
     @_recoverable(IMPLEMENTER)
     async def implement(self, task_input: TaskInput) -> TaskResult:
+        return await self._build(task_input, IMPLEMENTER)
+
+    @activity.defn(name="take_over")
+    @_recoverable(TAKEOVER)
+    async def take_over(self, task_input: TaskInput) -> TaskResult:
+        return await self._build(task_input, TAKEOVER)
+
+    async def _build(self, task_input: TaskInput, role: str) -> TaskResult:
         task = task_input.task
         prompt = implementer_prompt(task_input.snapshot, task, task_input.guidance)
 
         def result(reply: str) -> TaskResult:
             return TaskResult(task_id=task.id, summary=reply[-1000:])
 
-        done = await self._agent(task_input, IMPLEMENTER, task.id, prompt, result)
-        await self._checkpoint(task_input, task.id)
+        done = await self._agent(task_input, role, task.id, prompt, result)
+        await self._checkpoint(task_input, task.id, role)
         return done
 
-    async def _checkpoint(self, step: StepInput, step_name: str) -> None:
+    async def _checkpoint(self, step: StepInput, step_name: str, role: str = IMPLEMENTER) -> None:
         # a client can follow the changes from this; failing to record it never fails the task
         try:
             checkpoint = await self._git.checkpoint(
@@ -149,7 +164,7 @@ class RunActivities:
         count = len(checkpoint.files)
         message = f"{count} file{'s' * (count != 1)} changed (+{added} -{removed})"
         data = checkpoint.model_dump(mode="json", by_alias=True)
-        await self._emit(step, "checkpoint", message, IMPLEMENTER, step_name, data)
+        await self._emit(step, "checkpoint", message, role, step_name, data)
 
     @activity.defn(name="validate")
     @_recoverable(IMPLEMENTER)
@@ -245,7 +260,7 @@ class RunActivities:
             request = AgentRequest(
                 role=role_name,
                 prompt=_attempt_prompt(prompt, previous, session, step),
-                read_only=role_name != IMPLEMENTER,
+                read_only=role_name not in (IMPLEMENTER, TAKEOVER),
                 model=role.model,
                 provider=role.provider,
                 endpoint=endpoint,

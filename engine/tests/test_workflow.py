@@ -246,13 +246,73 @@ async def test_review_rejection_triggers_repair(env, make_worker, snapshot_for):
     assert status.publication is None
 
 
-async def test_exhausted_repairs_fail_run(env, make_worker, snapshot_for):
+async def test_exhausted_repairs_ask_and_rejecting_fails_the_run(env, make_worker, snapshot_for):
     snapshot = snapshot_for(approvals={"plan": "NotRequired"}, limits={"max_repair_rounds": 0})
     async with make_worker(SkepticalRuntime(rejections=5)) as worker:
-        status = await (await start_run(env.client, snapshot, worker.task_queue)).result()
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        pending = await answer(handle, "repairs-1", approved=False)
+        status = await handle.result()
 
+    assert "still not approved" in pending.pending_decision.summary
     assert status.phase == Phase.FAILED
     assert not status.review.approved
+
+
+async def test_approving_more_repairs_repairs_again(env, make_worker, snapshot_for):
+    approvals = {"plan": "NotRequired", "push": "Denied"}
+    snapshot = snapshot_for(approvals=approvals, limits={"max_repair_rounds": 0})
+    async with make_worker(SkepticalRuntime(rejections=1)) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await answer(handle, "repairs-1")
+        status = await handle.result()
+
+    assert status.phase == Phase.COMPLETED
+    assert [r.task_id for r in status.results] == ["task-01", "repair-01"]
+
+
+async def test_guidance_when_repairs_run_out_steers_the_next_repair(env, make_worker, snapshot_for):
+    runtime = type("Both", (SkepticalRuntime, RecordingRuntime), {})(rejections=1)
+    runtime.prompts = {}
+    approvals = {"plan": "NotRequired", "push": "Denied"}
+    snapshot = snapshot_for(approvals=approvals, limits={"max_repair_rounds": 0})
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await wait_for(handle, "repairs-1")
+        await handle.signal(AgentRunWorkflow.guide, Guidance(text="Use the helper in util.py"))
+        status = await handle.result()
+
+    assert status.phase == Phase.COMPLETED
+    assert [r.task_id for r in status.results] == ["task-01", "steer-01"]
+    assert "Use the helper in util.py" in runtime.prompts["implementer"][-1]
+
+
+async def test_a_takeover_role_finishes_when_repairs_run_out(
+    env, make_worker, snapshot_for, event_store
+):
+    runtime = RecordingRuntime()
+    skeptic = SkepticalRuntime(rejections=1)
+
+    class Runtime(ScriptedRuntime):
+        async def run(self, request, sandbox, shell):
+            runtime.prompts.setdefault(request.role, []).append(request.prompt)
+            return await skeptic.run(request, sandbox, shell)
+
+    approvals = {"plan": "NotRequired", "push": "Denied"}
+    base = snapshot_for(approvals=approvals, limits={"max_repair_rounds": 0})
+    roles = {**base.roles, "takeover": base.roles["implementer"]}
+    snapshot = base.model_copy(update={"roles": roles})
+    async with make_worker(Runtime()) as worker:
+        status = await (await start_run(env.client, snapshot, worker.task_queue)).result()
+
+    assert status.phase == Phase.COMPLETED
+    assert [r.task_id for r in status.results] == ["task-01", "takeover"]
+    [prompt] = runtime.prompts["takeover"]
+    assert "ran out of repair rounds" in prompt and "- x" in prompt
+    events = event_store.read(snapshot.uid)
+    [takeover] = [e for e in events if e.kind == "takeover"]
+    assert takeover.data["issues"] == ["x"]
+    checkpoints = {e.step: e.role for e in events if e.kind == "checkpoint"}
+    assert checkpoints.get("takeover") == "takeover"
 
 
 async def test_start_is_idempotent(env, make_worker, snapshot_for):

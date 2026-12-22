@@ -12,6 +12,9 @@ class ReplyFormatError(ValueError):
 class _TaskReply(Model):
     title: str
     instructions: str
+    files: tuple[str, ...] = ()
+    done_when: str = ""
+    test: str = ""
 
 
 class _PlanReply(Model):
@@ -34,7 +37,14 @@ def parse_plan(text: str) -> Plan:
     if not reply.tasks:
         raise ReplyFormatError("plan has no tasks")
     tasks = tuple(
-        PlannedTask(id=f"task-{index:02d}", title=task.title, instructions=task.instructions)
+        PlannedTask(
+            id=f"task-{index:02d}",
+            title=task.title,
+            instructions=task.instructions,
+            files=task.files,
+            done_when=task.done_when,
+            test=task.test,
+        )
         for index, task in enumerate(reply.tasks, start=1)
     )
     return Plan(summary=reply.summary, tasks=tasks)

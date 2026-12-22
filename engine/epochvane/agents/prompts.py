@@ -3,8 +3,13 @@ from epochvane.resolution import RunSnapshot
 from .contract import PlannedTask, Validation
 
 _PLAN_FORMAT = """Respond with only a JSON object:
-{"summary": "<one paragraph>", "tasks": [{"title": "<short>", "instructions": "<detailed>"}]}
-Keep tasks few, ordered and independently verifiable."""
+{"summary": "<one paragraph>", "tasks": [{"title": "<short>", "instructions": "<detailed>",
+  "files": ["<path the change goes in>"], "doneWhen": "<what must be true at the end>",
+  "test": "<one command that checks this task>"}]}
+Each task is built by a separate, less capable coding model that sees only its own task, so
+make tasks small and self-contained: one to three files, one behaviour, and a test it can run.
+Prefer several small ordered tasks over one broad one. Put in the instructions what the builder
+would otherwise have to search for: names, signatures, where things are and how they connect."""
 
 _REVIEW_FORMAT = """Respond with only a JSON object:
 {"approved": true|false, "summary": "<one paragraph>", "issues": ["<actionable issue>"]}
@@ -46,12 +51,40 @@ def implementer_prompt(
         "You are the implementer. Make the change in the working directory. "
         "Do not commit, push or create branches.",
         _context(snapshot, guidance),
-        f"Task: {task.title}\n\n{task.instructions}",
+        task_brief(task),
+        "Read what the task needs, then start editing; the files in scope are where the change "
+        "goes. Run the task's test before you finish.",
     ]
     if validation:
         parts.append(f"The change must pass: {'; '.join(validation)}")
     parts.append("Finish with a short summary of what you changed.")
     return "\n\n".join(parts)
+
+
+def task_brief(task: PlannedTask) -> str:
+    lines = [f"Task: {task.title}", "", task.instructions]
+    if task.files:
+        lines += ["", f"Files in scope: {', '.join(task.files)}"]
+    if task.done_when:
+        lines += ["", f"Done when: {task.done_when}"]
+    if task.test:
+        lines += ["", f"Check it with: {task.test}"]
+    return "\n".join(lines)
+
+
+def takeover_task(issues: tuple[str, ...], validation: Validation) -> PlannedTask:
+    """The architect finishing what the builder could not, from the last review and validation."""
+    listed = "\n".join(f"- {issue}" for issue in issues) or "- validation failed"
+    failures = "" if validation.passed else f"\n\nValidation output:\n{validation.report}"
+    return PlannedTask(
+        id="takeover",
+        title="Finish what the repair rounds could not",
+        instructions=(
+            "The builder ran out of repair rounds. Read the change so far and fix what is left so "
+            "the objective is met and validation passes. Keep the work already done where it "
+            f"is right.\n\nOutstanding issues:\n{listed}{failures}"
+        ),
+    )
 
 
 DIFF_BUDGET = 48_000
@@ -128,10 +161,10 @@ def repair_task(
     )
 
 
-def feedback_task(number: int, notes: tuple[str, ...]) -> PlannedTask:
+def feedback_task(number: int, notes: tuple[str, ...], prefix: str = "feedback") -> PlannedTask:
     feedback = "\n".join(f"- {note.strip()}" for note in notes)
     return PlannedTask(
-        id=f"feedback-{number:02d}",
+        id=f"{prefix}-{number:02d}",
         title="Apply operator feedback",
         instructions=f"Apply this feedback to the change:\n{feedback}",
     )
