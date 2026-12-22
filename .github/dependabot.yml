@@ -27,6 +27,10 @@ updates:
       - dependency-name: react
       - dependency-name: react-native
       - dependency-name: "@types/react"
+      # types follow the Node major the plugin runs on (22 LTS); a newer major would let the
+      # typecheck pass APIs that Node 22 lacks, so move it together with the runtime
+      - dependency-name: "@types/node"
+        update-types: [version-update:semver-major]
   - package-ecosystem: docker
     directory: /worker-images/base
     schedule:
