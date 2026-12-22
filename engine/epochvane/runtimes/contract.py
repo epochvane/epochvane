@@ -39,12 +39,15 @@ class RuntimeFailure(RuntimeError):
         retryable: bool = True,
         diagnostic: str = "",
         session_id: str | None = None,
+        retry_after: timedelta | None = None,
     ) -> None:
         super().__init__(message)
         self.kind = kind
         self.retryable = retryable
         self.diagnostic = diagnostic
         self.session_id = session_id
+        self.retry_after = retry_after
+        """When the runtime knows how long to wait, such as for a usage limit to reset."""
 
 
 class TrafficProbe(Protocol):

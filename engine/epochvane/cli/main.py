@@ -25,7 +25,7 @@ from epochvane.orchestration import (
 )
 from epochvane.resolution import ResolutionError, RunResolver, RunSnapshot
 from epochvane.resources import AgentRun
-from epochvane.runtimes import OpenCodeRuntime, ScriptedRuntime
+from epochvane.runtimes import ClaudeCodeRuntime, OpenCodeRuntime, ScriptedRuntime
 from epochvane.sandboxes import (
     DockerLimits,
     DockerSandboxProvider,
@@ -167,6 +167,13 @@ def worker(
     allow_bridge_network: Annotated[
         bool, typer.Option(envvar="EPOCHVANE_ALLOW_BRIDGE_NETWORK")
     ] = False,
+    sandbox_https_proxy: Annotated[
+        str | None,
+        typer.Option(
+            envvar="EPOCHVANE_SANDBOX_HTTPS_PROXY",
+            help="HTTPS proxy for runtimes that reach their model directly, such as Claude Code",
+        ),
+    ] = None,
     address: AddressOption = "localhost:7233",
     namespace: NamespaceOption = "default",
 ) -> None:
@@ -182,7 +189,11 @@ def worker(
     proxy = ModelProxy(EnvSecretResolver(), model_proxy_url or f"http://{model_proxy_listen}")
     limits = DockerLimits(cpus=sandbox_cpus, memory=sandbox_memory)
     activities = RunActivities(
-        runtimes={"scripted": ScriptedRuntime(), "opencode": OpenCodeRuntime()},
+        runtimes={
+            "scripted": ScriptedRuntime(),
+            "opencode": OpenCodeRuntime(),
+            "claude-code": ClaudeCodeRuntime(https_proxy=sandbox_https_proxy),
+        },
         sandboxes=_sandboxes(sandbox, image, sandbox_network, limits),
         workspaces=workspaces.resolve(),
         events=JsonlEventStore(events.resolve(), redactor=environment_redactor()),

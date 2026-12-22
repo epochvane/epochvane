@@ -35,6 +35,9 @@ class OpenCodeRuntime:
         self._binary = binary
 
     async def run(self, request: AgentRequest, sandbox: Sandbox, shell: Shell) -> AgentReply:
+        if request.provider.type not in _PACKAGES:
+            message = f"opencode cannot use a {request.provider.type} model provider"
+            raise RuntimeFailure(message, FailureKind.INFRASTRUCTURE, retryable=False)
         size = len(request.prompt.encode())
         if size > PROMPT_LIMIT:
             message = (

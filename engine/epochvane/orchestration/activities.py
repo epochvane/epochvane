@@ -25,6 +25,7 @@ from epochvane.agents import (
     reviewer_prompt,
     steered_prompt,
 )
+from epochvane.config.secrets import EnvSecretResolver, SecretResolver
 from epochvane.events import EventKind, EventSink, Redactor, RunEvent
 from epochvane.models import GatewayError, ModelGateway, Traffic
 from epochvane.resolution import IMPLEMENTER, PLANNER, REVIEWER, ResolvedRole, RunSnapshot
@@ -84,7 +85,9 @@ class RunActivities:
         gateway: ModelGateway | None = None,
         heartbeat_every: timedelta = timedelta(seconds=10),
         quiet_notice: timedelta = QUIET_NOTICE,
+        secrets: SecretResolver | None = None,
     ) -> None:
+        self._secrets = secrets or EnvSecretResolver()
         self._heartbeat_every = heartbeat_every
         self._quiet_notice = quiet_notice
         self._events = events
@@ -276,6 +279,16 @@ class RunActivities:
     async def _model_access(
         self, step: StepInput, role: ResolvedRole
     ) -> AsyncIterator[tuple[str, str | None, Traffic | None]]:
+        if role.provider.subscription:
+            # Claude Code signs in with the subscription token itself; it never goes through
+            # the proxy, so the sandbox holds the token for the step and the state is scrubbed.
+            credentials = role.provider.credentials
+            token = self._secrets.resolve(credentials.secret_ref) if credentials else None
+            if not token:
+                message = f"model provider {role.provider_name} has no token on the worker"
+                raise ApplicationError(message, non_retryable=True)
+            yield "", token, None
+            return
         if self._gateway is None:
             if role.provider.credentials:
                 message = f"model provider {role.provider_name} needs the model proxy"
