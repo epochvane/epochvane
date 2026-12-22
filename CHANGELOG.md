@@ -7,6 +7,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 ### Added
+- Epochvane Bridge: the chat's overview follows the run as it goes, not only when it ends: status,
+  plan and publish decisions (Awaiting approval, Accepted, Rejected), lines and files changed,
+  the latest validation round, and the review verdict. Reopened chats show them again, and
+  replayed turns keep their footer metrics.
 - Steering: runs accept guidance messages (`POST /runs/.../messages`, `epochvane guide`) that every
   later step follows. An interrupting message restarts the running step with it; a message while a
   plan or publish decision is pending revises the plan or applies the feedback before publishing.

@@ -111,7 +111,10 @@ class FakeApi {
   }
 }
 
-async function started(stopGraceMs = 50) {
+async function started(
+  stopGraceMs = 50,
+  capabilities = ["prompt.message", "prompt.steer", "permission"],
+) {
   const api = new FakeApi();
   const events: ProviderEvent[] = [];
   const provider = createEpochvaneProvider({
@@ -120,10 +123,7 @@ async function started(stopGraceMs = 50) {
     origin: async () => undefined,
     stopGraceMs,
   });
-  const connection = await provider.connect({
-    versions: [1],
-    capabilities: ["prompt.message", "prompt.steer", "permission"],
-  });
+  const connection = await provider.connect({ versions: [1], capabilities });
   connection.onEvent((event) => void events.push(event));
   const send = async (input: ProviderInput) => {
     await connection.send(input);
@@ -666,4 +666,73 @@ test("a model the profile does not permit is refused, and a profile change drops
     reviewer.choices.map((c) => c.value),
     ["default", "small"],
   );
+});
+
+test("the overview shows the plan accepted and the lines changed while the run works", async () => {
+  const { api, events } = await started(50, ["prompt.message", "permission", "session.metrics"]);
+  const latest = () => events.filter((e) => e.type === "session.metrics").at(-1);
+  const shown = () => {
+    const last = latest();
+    return Object.fromEntries(
+      last?.type === "session.metrics" ? last.metrics.map((m) => [m.label, m.value]) : [],
+    );
+  };
+  api.push("phase", "Planning");
+  api.push("decision.requested", "1. Do it", "plan-1");
+  await settle();
+  assert.equal(shown().Plan, "Awaiting approval");
+
+  api.push("decision.answered", "approved", "plan-1");
+  api.push("phase", "Implementing");
+  const files = [
+    { path: "a.ts", added: 10, removed: 2 },
+    { path: "b.ts", added: 5, removed: 0 },
+  ];
+  const data = { commit: "c".repeat(40), ref: "refs/epochvane/checkpoint", gitDir: "/g", files };
+  api.push("checkpoint", "2 files changed (+15 -2)", "task-01", data);
+  api.push("validation", "npm test → exit 0");
+  api.push("validation", "npm run lint → exit 1");
+  api.push("review", "changes requested: lint fails");
+  await settle();
+  assert.deepEqual(shown(), {
+    Status: "Implementing",
+    Plan: "Accepted",
+    Lines: "+15 −2",
+    Files: "2",
+    Validation: "1 of 2 failed",
+    Review: "Changes requested",
+  });
+  const plan = latest()?.type === "session.metrics" ? latest() : undefined;
+  assert.equal(
+    plan?.type === "session.metrics" && plan.metrics.find((m) => m.label === "Plan")?.tone,
+    "ok",
+  );
+
+  api.push("validation", "npm test → exit 0");
+  api.push("validation", "npm run lint → exit 0");
+  api.push("review", "approved: good");
+  api.push("decision.requested", "ready", "publish-1");
+  api.push("decision.answered", "approved", "publish-1");
+  api.status = {
+    phase: "Completed",
+    pendingDecision: null,
+    publication: { branch: "epochvane/x", pushed: true, url: "https://example.test/pr/1" },
+  };
+  api.push("phase", "Completed");
+  await settle();
+  assert.equal(shown().Validation, "2 passed");
+  assert.equal(shown().Review, "Approved (round 2)");
+  assert.equal(shown().Publish, "Accepted");
+  assert.equal(shown()["Change request"], "https://example.test/pr/1");
+  const done = turns(events).at(-1);
+  assert.equal(done?.state, "completed");
+  assert.ok(done?.state === "completed" && done.metrics?.some((m) => m.label === "Lines"));
+});
+
+test("without the session metrics capability nothing is published as session metrics", async () => {
+  const { api, events } = await started();
+  api.push("decision.requested", "1. Do it", "plan-1");
+  api.push("decision.answered", "approved", "plan-1");
+  await settle();
+  assert.equal(events.filter((e) => e.type === "session.metrics").length, 0);
 });
