@@ -27,6 +27,7 @@ import {
 import { ApiError, type EpochvaneApi, runPath } from "./api";
 import { matchProject } from "./projects";
 import { RunSummary } from "./summary";
+import { RunTasks } from "./tasks";
 import { FOLLOW_UP, guidanceId, requestId, timelineItem } from "./timeline";
 import {
   checkpointOf,
@@ -87,6 +88,7 @@ interface Session {
   syncing?: Promise<void>;
   syncNote?: string;
   summaries: Map<string, RunSummary>;
+  tasks: Map<string, RunTasks>;
 }
 
 interface ParkedRun {
@@ -239,6 +241,7 @@ class Connection {
       models: { ...saved.models },
       runs: saved.runs,
       summaries: new Map(),
+      tasks: new Map(),
       project:
         chosen ??
         matchProject(projects, await this.deps.origin(input.config.cwd)),
@@ -289,8 +292,11 @@ class Connection {
         .events(run, { after: 0, follow: false }, (event) => events.push(event))
         .catch(() => undefined);
       const summary = summaryOf(session, run.uid);
+      const tasks = tasksOf(session, run.uid);
+      let todo = false;
       for (const event of events) {
         summary.observe(event);
+        todo = tasks.observe(event) !== null || todo;
         if (event.kind === "request")
           session.objective = event.message.split(FOLLOW_UP)[0];
         const item = replay ? timelineItem(event) : null;
@@ -305,6 +311,8 @@ class Connection {
       const terminal = events.some(
         (e) => e.kind === "phase" && isTerminal(e.message),
       );
+      if (replay && todo)
+        this.emit({ type: "timeline.item", sessionId: session.id, item: tasks.item() });
       // Paseo puts a replayed turn's metrics back on its footer.
       if (replay && (summary.outcome === "Completed" || summary.outcome === "Rejected"))
         this.emit({
@@ -512,6 +520,9 @@ class Connection {
     if (event.kind === "checkpoint") this.syncCheckpoint(session, event);
     const summary = summaryOf(session, event.run);
     if (summary.observe(event)) this.publishMetrics(session, summary.metrics());
+    const todo = tasksOf(session, event.run).observe(event);
+    if (todo)
+      this.emit({ type: "timeline.item", sessionId: session.id, item: todo, timestamp: event.at });
     const pending = pendingFromEvent(event);
     if (pending) {
       this.requestPermission(session, pending);
@@ -539,12 +550,17 @@ class Connection {
         session.cwd,
         checkpoint,
       ).catch((error) => ({ synced: false, reason: message(error) }));
+      const refresh = () =>
+        this.publishMetrics(session, summaryOf(session, event.run).metrics());
       if (result.synced) {
+        const hadNote = session.syncNote !== undefined;
         session.syncNote = undefined;
+        if (hadNote) refresh();
         return;
       }
       if (session.syncNote === result.reason) return;
       session.syncNote = result.reason;
+      refresh();
       this.emit({
         type: "timeline.item",
         sessionId: session.id,
@@ -697,7 +713,10 @@ class Connection {
 
   private publishMetrics(session: Session, metrics: ProviderMetric[]): void {
     if (!this.capabilities.includes("session.metrics") || !metrics.length) return;
-    this.emit({ type: "session.metrics", sessionId: session.id, metrics });
+    const shown = session.syncNote
+      ? [...metrics, { label: "Workspace", value: `changes not shown: ${session.syncNote}`, tone: "warning" as const }]
+      : metrics;
+    this.emit({ type: "session.metrics", sessionId: session.id, metrics: shown });
   }
 
   private async configure(
@@ -1089,6 +1108,12 @@ export function decisionFor(response: ProviderPermissionResponse): {
     };
   }
   return { approved: response.behavior === "allow", comment: "" };
+}
+
+function tasksOf(session: Session, run: string): RunTasks {
+  let tasks = session.tasks.get(run);
+  if (!tasks) session.tasks.set(run, (tasks = new RunTasks(run)));
+  return tasks;
 }
 
 function summaryOf(session: Session, run: string): RunSummary {

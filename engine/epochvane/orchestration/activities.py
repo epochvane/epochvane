@@ -303,7 +303,8 @@ class RunActivities:
             pulse.detail = f"{role}/{step_name}: {message}"[:200]
             if item.kind == "text":
                 pulse.heard(message)
-            await self._emit(step, f"agent.{item.kind}", message, role, step_name)
+            data = mask.data(item.data) if item.data else None
+            await self._emit(step, f"agent.{item.kind}", message, role, step_name, data)
 
     async def _narrate(self, step: StepInput, role: str, step_name: str, state: str) -> None:
         await self._emit(

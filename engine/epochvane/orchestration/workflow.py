@@ -46,6 +46,7 @@ with workflow.unsafe.imports_passed_through():
 FAILURE_GATES = "failure-gates"
 RUN_BUDGET = "run-budget"
 STEER_RESUMES = "steer-resumes"
+PLAN_EVENTS = "plan-events"
 
 _RETRY = RetryPolicy(maximum_attempts=3)
 _AGENT_RETRY = RetryPolicy(
@@ -169,6 +170,11 @@ class AgentRunWorkflow:
             heard = max(heard, self._guided)
             revision = self.status().plan_revision + 1
             self._update(plan_revision=revision, total_tasks=len(plan.tasks))
+            if workflow.patched(PLAN_EVENTS):
+                # the plan is shown whether or not it needs approval, so a client can list its tasks
+                tasks = [{"id": task.id, "title": task.title} for task in plan.tasks]
+                data = {"revision": revision, "tasks": tasks}
+                await self._emit("plan", plan.summary, f"plan-{revision}", data)
             approval = step.snapshot.approvals.plan
             verdict = await self._gate("plan", approval, plan.describe(), heard)
             if verdict is not Verdict.REVISED:

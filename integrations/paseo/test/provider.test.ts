@@ -736,3 +736,88 @@ test("without the session metrics capability nothing is published as session met
   await settle();
   assert.equal(events.filter((e) => e.type === "session.metrics").length, 0);
 });
+
+test("tool calls show what they did: an edit's diff and a command's output", () => {
+  const event = (message: string, data: Record<string, unknown>): RunEvent => ({
+    run: "r",
+    seq: 1,
+    at: new Date(0).toISOString(),
+    kind: "agent.tool",
+    message,
+    role: "implementer",
+    step: "task-01",
+    data,
+  });
+  const diff = "--- calc.go\n+++ calc.go\n@@ -1 +1,2 @@\n x\n+y\n";
+  const edit = timelineItem(event("edit calc.go", { tool: "edit", path: "calc.go", diff, added: 1, removed: 0 }));
+  assert.ok(edit?.type === "tool_call" && edit.detail.type === "edit");
+  assert.equal(edit.detail.unifiedDiff, diff);
+  assert.equal(edit.detail.filePath, "calc.go");
+
+  const shell = timelineItem(event("bash go test", { tool: "bash", command: "go test ./...", output: "FAIL", exitCode: 1 }));
+  assert.ok(shell?.type === "tool_call" && shell.detail.type === "shell");
+  assert.equal(shell.detail.output, "FAIL");
+  assert.equal(shell.detail.exitCode, 1);
+  assert.equal(shell.status, "failed");
+
+  const old = timelineItem(event("edit calc.go", {}));
+  assert.ok(old?.type === "tool_call" && old.detail.type === "edit");
+  assert.equal(old.detail.filePath, "calc.go");
+  assert.equal(old.status, "completed");
+});
+
+test("the plan becomes a task list that advances as the run works", async () => {
+  const { api, events } = await started();
+  const lists = () =>
+    events.flatMap((e) => (e.type === "timeline.item" && e.item.type === "todo" ? [e.item] : []));
+  const statuses = () => lists().at(-1)?.items.map((i) => `${i.text}:${i.status}`);
+  const data = { commit: "c".repeat(40), ref: "refs/epochvane/checkpoint", gitDir: "/g", files: [] };
+  api.push("plan", "Add Mod", "plan-1", {
+    revision: 1,
+    tasks: [
+      { id: "task-01", title: "Implement Mod" },
+      { id: "task-02", title: "Add tests" },
+    ],
+  });
+  await settle();
+  assert.deepEqual(statuses(), [
+    "Implement Mod:pending",
+    "Add tests:pending",
+    "Validate and review:pending",
+  ]);
+  api.push("phase", "Implementing");
+  api.push("agent.tool", "edit calc.go", "task-01");
+  await settle();
+  assert.deepEqual(statuses()?.slice(0, 2), ["Implement Mod:in_progress", "Add tests:pending"]);
+  api.push("checkpoint", "1 file changed", "task-01", data);
+  api.push("agent.tool", "edit calc_test.go", "task-02");
+  api.push("phase", "Reviewing");
+  api.push("phase", "Implementing");
+  api.push("agent.text", "fixing", "repair-01");
+  await settle();
+  assert.deepEqual(statuses(), [
+    "Implement Mod:completed",
+    "Add tests:completed",
+    "Fix review findings (round 1):in_progress",
+    "Validate and review:pending",
+  ]);
+  api.push("phase", "Completed");
+  await settle();
+  assert.ok(lists().at(-1)?.items.every((i) => i.completed));
+  assert.equal(new Set(lists().map((l) => l.id)).size, 1);
+});
+
+test("a finished task lists its files with lines added and removed", () => {
+  const item = timelineItem({
+    run: "r",
+    seq: 3,
+    at: new Date(0).toISOString(),
+    kind: "checkpoint",
+    message: "2 files changed (+12 -0)",
+    role: "implementer",
+    step: "task-01",
+    data: { files: [{ path: "calc.go", added: 3, removed: 0 }, { path: "calc_test.go", added: 9, removed: 0 }] },
+  });
+  assert.ok(item?.type === "notification");
+  assert.equal(item.message, "task-01 done: 2 files changed (+12 -0): calc.go +3 −0, calc_test.go +9 −0");
+});
