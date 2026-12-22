@@ -1,13 +1,18 @@
+import os
+import re
 import subprocess
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
+from pathlib import Path
 
 from .process import LineHandler, run_process
 from .provider import ExecResult, Sandbox, SandboxRequest
 
 WORKSPACE = "/workspace"
 STATE = "/var/lib/epochvane"
+_ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 class SandboxError(RuntimeError):
@@ -49,11 +54,16 @@ class DockerSandboxProvider:
         timeout: timedelta | None = None,
         on_line: LineHandler | None = None,
     ) -> ExecResult:
-        env_args = [
-            arg for key, value in (env or {}).items() for arg in ("--env", f"{key}={value}")
-        ]
+        # The environment carries the run's model token, so it goes through a private file
+        # rather than `--env` arguments, which any user on the host can read in the process list.
+        env_file = _env_file(env) if env else None
+        env_args = ["--env-file", env_file] if env_file else []
         command = [self._docker, "exec", "--workdir", WORKSPACE, *env_args, sandbox.name, *argv]
-        return await run_process(command, timeout=timeout, on_line=on_line)
+        try:
+            return await run_process(command, timeout=timeout, on_line=on_line)
+        finally:
+            if env_file:
+                Path(env_file).unlink(missing_ok=True)
 
     async def release(self, sandbox: Sandbox) -> None:
         await self._docker_run("rm", "--force", sandbox.name)
@@ -106,6 +116,16 @@ class DockerSandboxProvider:
         if check and not result.ok:
             raise SandboxError(f"docker {args[0]} failed: {result.stderr.strip()}")
         return result
+
+
+def _env_file(env: Mapping[str, str]) -> str:
+    for key, value in env.items():
+        if not _ENV_KEY.fullmatch(key) or "\n" in value or "\r" in value:
+            raise SandboxError(f"cannot pass environment variable {key!r} to a sandbox")
+    fd, path = tempfile.mkstemp(prefix="epochvane-env-", suffix=".env")
+    with os.fdopen(fd, "w") as file:
+        file.write("".join(f"{key}={value}\n" for key, value in env.items()))
+    return path
 
 
 def docker_network_exists(network: str, docker: str = "docker") -> bool:
