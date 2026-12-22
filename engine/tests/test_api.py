@@ -61,14 +61,22 @@ async def test_lists_projects_with_repositories(api):
     projects = (await api.get("/projects")).json()
     assert [p["name"] for p in projects] == ["platform-ops"]
     assert projects[0]["repository"].endswith("origin.git")
+    assert projects[0]["profile"] == "private-development"
 
 
 async def test_lists_profiles_with_role_models(api):
     profiles = (await api.get("/profiles")).json()
+    planner = {"name": "local-planner", "model": "planner"}
+    coder = {"name": "local-coder", "model": "coder"}
     assert profiles == [
         {
             "name": "private-development",
             "roles": {"planner": "planner", "implementer": "coder", "reviewer": "planner"},
+            "choices": {
+                "planner": [planner, coder],
+                "implementer": [coder, planner],
+                "reviewer": [planner, coder],
+            },
         }
     ]
     assert (await api.get("/profiles", params={"namespace": "other"})).json() == []
@@ -79,6 +87,19 @@ async def test_unknown_profile_is_refused(api):
     response = await api.post("/runs", json=body)
     assert response.status_code == 422
     assert "missing" in response.text
+
+
+async def test_a_run_can_choose_a_permitted_model_per_role(api):
+    body = {"project": "platform-ops", "objective": "Do it", "models": {"implementer": "nope"}}
+    refused = await api.post("/runs", json=body)
+    assert refused.status_code == 422
+    assert "nope is not permitted for implementer" in refused.text
+
+    body["models"] = {"implementer": "local-planner"}
+    run = (await api.post("/runs", json=body)).json()
+    path = f"/runs/{run['namespace']}/{run['uid']}"
+    assert await pending_decision(api, path) == "plan-1"
+    assert (await api.post(f"{path}/stop")).status_code == 202
 
 
 async def wait_for_phase(api, path: str, phase: str) -> dict:

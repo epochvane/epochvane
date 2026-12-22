@@ -1,4 +1,11 @@
-from .resolver import IMPLEMENTER, PLANNER, REVIEWER, ResolutionError, RunResolver
+from .resolver import (
+    IMPLEMENTER,
+    PLANNER,
+    REVIEWER,
+    ResolutionError,
+    RunResolver,
+    permitted_models,
+)
 from .snapshot import ResolvedModel, ResolvedRole, RunSnapshot
 
 __all__ = [
@@ -10,4 +17,5 @@ __all__ = [
     "ResolvedRole",
     "RunResolver",
     "RunSnapshot",
+    "permitted_models",
 ]

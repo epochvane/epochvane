@@ -23,7 +23,7 @@ from epochvane.orchestration import (
     StopRequest,
     start_run,
 )
-from epochvane.resolution import ResolutionError, RunResolver
+from epochvane.resolution import ResolutionError, RunResolver, permitted_models
 from epochvane.resources import AgentModel, AgentProfile, AgentProject, AgentRun
 from epochvane.resources.base import Model
 
@@ -33,6 +33,8 @@ class RunRequest(Model):
     objective: str = Field(min_length=1)
     name: str | None = None
     profile: str | None = None
+    models: dict[str, str] = {}
+    """A permitted model per role, by AgentModel name, instead of the profile's own."""
     namespace: str = "epochvane"
 
 
@@ -60,12 +62,21 @@ class MessageRequest(Model):
 class ProjectSummary(Model):
     name: str
     repository: str
+    profile: str
+
+
+class ModelChoice(Model):
+    name: str
+    model: str
+    """As the provider names it."""
 
 
 class ProfileSummary(Model):
     name: str
     roles: dict[str, str]
     """Each role's model, as the provider names it."""
+    choices: dict[str, list[ModelChoice]] = {}
+    """Each role's permitted models, its own first."""
 
 
 def create_app(
@@ -80,7 +91,12 @@ def create_app(
     async def projects() -> list[ProjectSummary]:
         found = sorted(config.load().all(AgentProject), key=lambda p: p.metadata.name)
         return [
-            ProjectSummary(name=p.metadata.name, repository=p.spec.repository.url) for p in found
+            ProjectSummary(
+                name=p.metadata.name,
+                repository=p.spec.repository.url,
+                profile=p.spec.default_profile_ref.name,
+            )
+            for p in found
         ]
 
     @app.get("/profiles")
@@ -98,6 +114,13 @@ def create_app(
             ProfileSummary(
                 name=p.metadata.name,
                 roles={role: model(b.model_ref.name) for role, b in p.spec.roles.items()},
+                choices={
+                    role: [
+                        ModelChoice(name=name, model=model(name))
+                        for name in permitted_models(binding, p.spec)
+                    ]
+                    for role, binding in p.spec.roles.items()
+                },
             )
             for p in sorted(found, key=lambda p: p.metadata.name)
         ]
@@ -115,7 +138,7 @@ def create_app(
             },
         )
         try:
-            snapshot = RunResolver(config.load()).resolve(run)
+            snapshot = RunResolver(config.load()).resolve(run, request.models)
         except ResolutionError as error:
             raise HTTPException(422, str(error)) from error
         kwargs = {"task_queue": task_queue} if task_queue else {}

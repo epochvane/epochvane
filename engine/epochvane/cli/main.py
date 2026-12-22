@@ -23,7 +23,7 @@ from epochvane.orchestration import (
     connect,
     start_run,
 )
-from epochvane.resolution import RunResolver, RunSnapshot
+from epochvane.resolution import ResolutionError, RunResolver, RunSnapshot
 from epochvane.resources import AgentRun
 from epochvane.runtimes import OpenCodeRuntime, ScriptedRuntime
 from epochvane.sandboxes import (
@@ -37,6 +37,10 @@ from epochvane.sandboxes import (
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False)
 
 ConfigOption = Annotated[list[Path], typer.Option("--config", "-c", exists=True)]
+ModelsOption = Annotated[
+    list[str] | None,
+    typer.Option("--model", "-m", help="role=AgentModel; a permitted model for that role"),
+]
 AddressOption = Annotated[str, typer.Option(envvar="TEMPORAL_ADDRESS")]
 NamespaceOption = Annotated[str, typer.Option(envvar="TEMPORAL_NAMESPACE")]
 EventsOption = Annotated[Path, typer.Option(envvar="EPOCHVANE_EVENTS")]
@@ -57,18 +61,20 @@ def validate(paths: Annotated[list[Path], typer.Argument(exists=True)]) -> None:
 
 
 @app.command()
-def resolve(run_file: Path, config: ConfigOption) -> None:
-    typer.echo(_snapshot(run_file, config).model_dump_json(by_alias=True, indent=2))
+def resolve(run_file: Path, config: ConfigOption, model: ModelsOption = None) -> None:
+    snapshot = _snapshot(run_file, config, model)
+    typer.echo(snapshot.model_dump_json(by_alias=True, indent=2))
 
 
 @app.command()
 def run(
     run_file: Path,
     config: ConfigOption,
+    model: ModelsOption = None,
     address: AddressOption = "localhost:7233",
     namespace: NamespaceOption = "default",
 ) -> None:
-    snapshot = _snapshot(run_file, config)
+    snapshot = _snapshot(run_file, config, model)
 
     async def start() -> None:
         handle = await start_run(await connect(address, namespace), snapshot)
@@ -269,12 +275,22 @@ def _sandboxes(
     return LocalSandboxProvider()
 
 
-def _snapshot(run_file: Path, config: list[Path]) -> RunSnapshot:
+def _snapshot(run_file: Path, config: list[Path], models: list[str] | None = None) -> RunSnapshot:
     runs = YamlConfigurationProvider(run_file).load().all(AgentRun)
     if len(runs) != 1:
         raise typer.BadParameter(f"expected one AgentRun in {run_file}, found {len(runs)}")
     agent_run = _with_uid(runs[0])
-    return RunResolver(YamlConfigurationProvider(*config).load()).resolve(agent_run)
+    chosen = {}
+    for item in models or []:
+        role, sep, name = item.partition("=")
+        if not sep or not role or not name:
+            raise typer.BadParameter(f"--model expects role=AgentModel, got {item!r}")
+        chosen[role] = name
+    resolver = RunResolver(YamlConfigurationProvider(*config).load())
+    try:
+        return resolver.resolve(agent_run, chosen)
+    except ResolutionError as error:
+        raise typer.BadParameter(str(error)) from error
 
 
 def _with_uid(agent_run: AgentRun) -> AgentRun:

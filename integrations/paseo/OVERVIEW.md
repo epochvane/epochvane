@@ -7,7 +7,7 @@ Adds Epochvane as an agent provider, so durable, governed Epochvane runs are ord
 Epochvane runs plan, implement, validate, review and publish work as Temporal workflows on an Epochvane worker, inside isolated sandboxes. This plugin connects Paseo to the Epochvane API (`epochvane serve`); it never runs agents itself.
 
 - **Start**: choose Epochvane as the agent in a workspace. The Epochvane project is matched from the workspace's git remote, or chosen with the Project control in the composer. Your first message becomes the run's request.
-- **Choose a profile**: Paseo's model picker lists Project default and every Epochvane profile, with the model each role uses. The choice applies to the next run the chat starts.
+- **Choose a profile**: Paseo's model picker lists Project default and every Epochvane profile, with the model each role uses. The choice applies to the next run the chat starts. The Planner, Implementer and Reviewer selectors in the composer mix models per role, from the models the profile permits for that role.
 - **Follow**: agent messages, tool use, validation results and the review stream into the chat. After each task the chat's worktree is fast-forwarded to the run's checkpoint, so the change counts and diff show what the run changed; a worktree with your own uncommitted edits or commits is never touched.
 - **Decide**: plan and publish approvals appear as permission prompts with Approve and Reject.
 - **Recover**: a failed step never ends the chat. Automatic retries show as notes, and a failure that needs you appears as a prompt with the classification and a short diagnostic, offering Retry, Retry with each permitted model, and Abandon. A used-up run budget asks to Continue or Abandon. You can keep steering while it waits.

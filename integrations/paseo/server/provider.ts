@@ -13,6 +13,7 @@ import {
 } from "@getpaseo/plugin/server/provider";
 import { randomUUID } from "node:crypto";
 import {
+  type ModelChoice,
   type PendingDecision,
   type Profile,
   type Project,
@@ -77,6 +78,7 @@ interface Session {
   projects: Project[];
   profile?: string;
   profiles: Profile[];
+  models: Record<string, string>;
   runs: RunRef[];
   objective?: string;
   active?: ActiveRun;
@@ -232,11 +234,22 @@ class Connection {
         input.config.model !== undefined
           ? profileOf(input.config.model)
           : saved.profile,
+      models: { ...saved.models },
       runs: saved.runs,
       project:
         chosen ??
         matchProject(projects, await this.deps.origin(input.config.cwd)),
     };
+    for (const [key, value] of Object.entries(
+      input.config.providerOptions ?? {},
+    )) {
+      const role = roleOf(key);
+      if (!role) continue;
+      if (typeof value === "string" && value !== DEFAULT_CHOICE)
+        session.models[role] = value;
+      else delete session.models[role];
+    }
+    pruneModels(session);
     this.sessions.set(session.id, session);
     this.emit({
       type: "session.opened",
@@ -370,6 +383,9 @@ class Connection {
       objective: objective(text, session.objective),
       namespace: await this.deps.namespace(),
       ...(session.profile ? { profile: session.profile } : {}),
+      ...(Object.keys(session.models).length
+        ? { models: { ...session.models } }
+        : {}),
     });
     session.objective = text;
     session.runs.push({ namespace: run.namespace, uid: run.uid });
@@ -667,9 +683,11 @@ class Connection {
     session: Session,
     input: Extract<ProviderInput, { type: "session.configure" }>,
   ): Promise<void> {
-    const project = input.changes.providerOptions?.project;
+    const options = input.changes.providerOptions ?? {};
+    const project = options.project;
     const model = input.changes.model;
     const profile = model === undefined ? undefined : profileOf(model);
+    const roleKeys = Object.keys(options).filter((key) => roleOf(key));
     const refuse = (message: string) =>
       this.emit({
         type: "request.failed",
@@ -688,10 +706,31 @@ class Connection {
       if (!session.profiles.some((p) => p.name === profile))
         return refuse(`Unknown Epochvane profile: ${profile}`);
     }
+    const next: Session = { ...session, models: { ...session.models } };
     if (project !== undefined)
-      session.project = project === null ? undefined : String(project);
-    if (model !== undefined) session.profile = profile;
-    if (project !== undefined || model !== undefined) {
+      next.project = project === null ? undefined : String(project);
+    if (model !== undefined) next.profile = profile;
+    for (const key of roleKeys) {
+      const role = roleOf(key) as string;
+      const value = options[key];
+      if (value === null || value === DEFAULT_CHOICE) {
+        delete next.models[role];
+      } else if (
+        typeof value === "string" &&
+        roleChoices(next, role).some((c) => c.name === value)
+      ) {
+        next.models[role] = value;
+      } else {
+        return refuse(
+          `${String(value)} is not a permitted ${role} model for this profile`,
+        );
+      }
+    }
+    pruneModels(next);
+    session.project = next.project;
+    session.profile = next.profile;
+    session.models = next.models;
+    if (project !== undefined || model !== undefined || roleKeys.length) {
       this.emit({
         type: "session.persistence",
         sessionId: session.id,
@@ -758,9 +797,79 @@ function config(session: Session): ProviderConfigState {
           description: p.repository,
         })),
       },
+      ...roleControls(session),
     ],
-    providerOptions: session.project ? { project: session.project } : {},
+    providerOptions: {
+      ...(session.project ? { project: session.project } : {}),
+      ...Object.fromEntries(
+        Object.keys(activeProfile(session)?.choices ?? {}).map((role) => [
+          roleKey(role),
+          session.models[role] ?? DEFAULT_CHOICE,
+        ]),
+      ),
+    },
   };
+}
+
+const DEFAULT_CHOICE = "default";
+const ROLE_ICONS: Record<string, string> = {
+  planner: "ListChecks",
+  implementer: "Hammer",
+  reviewer: "SearchCheck",
+};
+
+function roleKey(role: string): string {
+  return `${role}Model`;
+}
+
+function roleOf(key: string): string | undefined {
+  return /^([a-z][A-Za-z0-9]*)Model$/.exec(key)?.[1];
+}
+
+// The chat's profile, or the project's default profile when the chat uses "Project default".
+function activeProfile(session: Session): Profile | undefined {
+  const name =
+    session.profile ??
+    session.projects.find((p) => p.name === session.project)?.profile;
+  return session.profiles.find((p) => p.name === name);
+}
+
+function roleChoices(session: Session, role: string): ModelChoice[] {
+  return activeProfile(session)?.choices?.[role] ?? [];
+}
+
+function pruneModels(session: Session): void {
+  if (!activeProfile(session)) return;
+  for (const [role, name] of Object.entries(session.models)) {
+    if (!roleChoices(session, role).some((c) => c.name === name))
+      delete session.models[role];
+  }
+}
+
+function roleControls(
+  session: Session,
+): NonNullable<ProviderConfigState["controls"]> {
+  return Object.entries(activeProfile(session)?.choices ?? {})
+    .filter(([, choices]) => choices.length > 0)
+    .map(([role, choices]) => ({
+      type: "select" as const,
+      key: roleKey(role),
+      label: role.charAt(0).toUpperCase() + role.slice(1),
+      icon: ROLE_ICONS[role] ?? "Bot",
+      defaultValue: DEFAULT_CHOICE,
+      choices: [
+        {
+          value: DEFAULT_CHOICE,
+          label: "Profile default",
+          description: `${choices[0].name} (${choices[0].model})`,
+        },
+        ...choices.map((c) => ({
+          value: c.name,
+          label: c.name,
+          description: c.model,
+        })),
+      ],
+    }));
 }
 
 function persistence(session: Session): ProviderPersistence {
@@ -771,6 +880,9 @@ function persistence(session: Session): ProviderPersistence {
       runs,
       ...(session.project ? { project: session.project } : {}),
       ...(session.profile ? { profile: session.profile } : {}),
+      ...(Object.keys(session.models).length
+        ? { models: { ...session.models } }
+        : {}),
     },
   };
 }
@@ -801,10 +913,19 @@ function restore(saved?: ProviderPersistence): {
   runs: RunRef[];
   project?: string;
   profile?: string;
+  models: Record<string, string>;
 } {
   const data = saved?.data;
   if (!data || typeof data !== "object" || Array.isArray(data))
-    return { runs: [] };
+    return { runs: [], models: {} };
+  const models =
+    data.models && typeof data.models === "object" && !Array.isArray(data.models)
+      ? Object.fromEntries(
+          Object.entries(data.models).filter(
+            (entry): entry is [string, string] => typeof entry[1] === "string",
+          ),
+        )
+      : {};
   const runs = Array.isArray(data.runs)
     ? data.runs.flatMap((run) =>
         run &&
@@ -818,6 +939,7 @@ function restore(saved?: ProviderPersistence): {
     : [];
   return {
     runs,
+    models,
     ...(typeof data.project === "string" ? { project: data.project } : {}),
     ...(typeof data.profile === "string" ? { profile: data.profile } : {}),
   };

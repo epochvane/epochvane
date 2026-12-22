@@ -40,6 +40,23 @@ class ResolvedRole(Model):
         chosen = next(a for a in self.alternates if a.model_name == model_name)
         return self.model_copy(update=dict(chosen))
 
+    def choosing(self, model_name: str) -> "ResolvedRole":
+        """Make a permitted model the role's own for a whole run; the previous one stays
+        permitted, so a failure gate still offers it."""
+        if model_name == self.model_name:
+            return self
+        previous = ResolvedModel(
+            model_name=self.model_name,
+            model=self.model,
+            provider_name=self.provider_name,
+            provider=self.provider,
+        )
+        others = tuple(a for a in self.alternates if a.model_name != model_name)
+        fallback = None if self.fallback == model_name else self.fallback
+        return self.using(model_name).model_copy(
+            update={"alternates": (previous, *others), "fallback": fallback}
+        )
+
 
 class RunSnapshot(Model):
     run_name: str
