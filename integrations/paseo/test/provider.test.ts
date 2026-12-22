@@ -122,6 +122,8 @@ async function started(
     namespace: async () => "epochvane",
     origin: async () => undefined,
     stopGraceMs,
+    // a clean worktree, so no test depends on where it runs (CI's /repo is no git worktree)
+    git: async (_cwd, args) => (args[0] === "rev-parse" && args[1] === "HEAD" ? "b".repeat(40) : ""),
   });
   const connection = await provider.connect({ versions: [1], capabilities });
   connection.onEvent((event) => void events.push(event));
