@@ -58,6 +58,42 @@ def test_prompts_carry_operator_guidance(config_dir):
     )
 
 
+def test_prompts_include_continuation_context_when_set(config_dir):
+    from epochvane.agents import feedback_task, implementer_prompt, planner_prompt, reviewer_prompt
+    from epochvane.config import YamlConfigurationProvider
+    from epochvane.resolution import Continuation, RunResolver
+    from epochvane.resources import AgentRun
+
+    run = AgentRun(
+        metadata={"name": "r", "namespace": "epochvane", "uid": "u-1"},
+        spec={"projectRef": "platform-ops", "objective": "Write a report"},
+    )
+    snapshot = RunResolver(YamlConfigurationProvider(config_dir).load()).resolve(run)
+    task = feedback_task(1, ("do it",))
+
+    for prompt in (
+        planner_prompt(snapshot),
+        implementer_prompt(snapshot, task, ()),
+        reviewer_prompt(snapshot, "", Validation(passed=True, report="ok")),
+    ):
+        assert "continues an earlier one" not in prompt
+
+    continued = snapshot.model_copy(
+        update={
+            "continuation": Continuation(
+                parent_uid="u-0", branch="epochvane/demo-abc12345", base=""
+            )
+        }
+    )
+    for prompt in (
+        planner_prompt(continued),
+        implementer_prompt(continued, task, ()),
+        reviewer_prompt(continued, "", Validation(passed=True, report="ok")),
+    ):
+        assert "This run continues an earlier one" in prompt
+        assert "epochvane/demo-abc12345" in prompt
+
+
 def _section(path: str, lines: int) -> str:
     body = "".join(f"+line {i}\n" for i in range(lines))
     return (

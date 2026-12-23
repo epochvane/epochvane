@@ -12,11 +12,13 @@ from temporalio.client import WorkflowFailureError
 from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.testing import WorkflowEnvironment
 
+from epochvane.api import create_app
 from epochvane.config import EnvSecretResolver, YamlConfigurationProvider
 from epochvane.events import JsonlEventStore
 from epochvane.models import ModelProxy
 from epochvane.orchestration import (
     AgentRunWorkflow,
+    ContinuationError,
     Decision,
     Guidance,
     Phase,
@@ -34,10 +36,28 @@ from epochvane.runtimes import (
     RuntimeFailure,
     ScriptedRuntime,
 )
-from epochvane.sandboxes import LocalSandboxProvider
-from epochvane.scm import GitError
+from epochvane.sandboxes import ExecResult, LocalSandboxProvider
+from epochvane.scm import Git, GitError, Workspace
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
+
+
+async def pending_decision(api, path: str) -> str:
+    for _ in range(100):
+        status = (await api.get(path)).json()
+        if status.get("pendingDecision"):
+            return status["pendingDecision"]["id"]
+        await asyncio.sleep(0.1)
+    raise AssertionError("no pending decision")
+
+
+async def wait_for_phase(api, path: str, phase: str) -> dict:
+    for _ in range(100):
+        status = (await api.get(path)).json()
+        if status["phase"] == phase:
+            return status
+        await asyncio.sleep(0.1)
+    raise AssertionError(f"never reached {phase}")
 
 
 class RecordingSandboxes(LocalSandboxProvider):
@@ -146,12 +166,13 @@ def event_store(tmp_path) -> JsonlEventStore:
 
 @pytest.fixture
 def make_worker(env, tmp_path, event_store):
-    def build(runtime=None, sandboxes=None, gateway=None, client=None):
+    def build(runtime=None, sandboxes=None, gateway=None, client=None, git=None):
         activities = RunActivities(
             runtimes={"scripted": runtime or ScriptedRuntime()},
             sandboxes=sandboxes or LocalSandboxProvider(),
             workspaces=tmp_path / "workspaces",
             events=event_store,
+            git=git,
             gateway=gateway or ModelProxy(EnvSecretResolver({}), "http://proxy"),
             heartbeat_every=timedelta(milliseconds=50),
             quiet_notice=timedelta(milliseconds=300),
@@ -177,6 +198,18 @@ async def answer(handle, decision_id: str, approved: bool = True):
             return status
         await asyncio.sleep(0.1)
     raise AssertionError(f"decision {decision_id} never requested")
+
+
+async def result(handle):
+    """Bounded result wait so a run stuck at a gate fails the test instead of hanging it."""
+    try:
+        return await asyncio.wait_for(handle.result(), 60)
+    except TimeoutError as error:
+        status = await handle.query(AgentRunWorkflow.status)
+        raise AssertionError(
+            f"run did not finish in time; phase={status.phase} "
+            f"pending={status.pending_decision.id if status.pending_decision else None}"
+        ) from error
 
 
 def branch_files(origin, branch: str) -> list[str]:
@@ -914,3 +947,468 @@ async def test_the_plan_and_its_tasks_are_shown_without_an_approval(
     assert plan.step == "plan-1"
     assert plan.data["tasks"] and all({"id", "title"} <= set(t) for t in plan.data["tasks"])
     assert not kinds(event_store, snapshot, "decision.requested")
+
+
+async def test_continuing_a_run_builds_on_the_parent_work(
+    env, make_worker, snapshot_for, origin, event_store, tmp_path
+):
+    runtime = RecordingRuntime()
+    parent = snapshot_for(approvals=UNATTENDED)
+    async with make_worker(runtime) as worker:
+        parent_status = await result(await start_run(env.client, parent, worker.task_queue))
+
+    parent_status_base = parent_status.workspace.base
+
+    child_snapshot = snapshot_for(approvals=UNATTENDED)
+    child_snapshot = child_snapshot.model_copy(
+        update={
+            "run": child_snapshot.run.model_copy(update={"continues": parent.uid}),
+        }
+    )
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, child_snapshot, worker.task_queue)
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert "This run continues an earlier one" in runtime.prompts["planner"][-1]
+    assert parent.branch in runtime.prompts["planner"][-1]
+    assert status.workspace is not None
+    assert status.workspace.branch == parent.branch
+    assert status.workspace.base == parent_status_base
+
+
+async def test_a_chained_follow_up_builds_on_the_whole_chain(
+    env, make_worker, snapshot_for, origin, event_store, tmp_path
+):
+    runtime = RecordingRuntime()
+    a = snapshot_for(approvals=UNATTENDED)
+    async with make_worker(runtime) as worker:
+        a_status = await result(await start_run(env.client, a, worker.task_queue))
+
+    b = snapshot_for(approvals=UNATTENDED)
+    b = b.model_copy(update={"run": b.run.model_copy(update={"continues": a.uid})})
+    async with make_worker(runtime) as worker:
+        b_status = await result(await start_run(env.client, b, worker.task_queue))
+
+    c = snapshot_for(approvals=UNATTENDED)
+    c = c.model_copy(update={"run": c.run.model_copy(update={"continues": b.uid})})
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, c, worker.task_queue)
+        status = await result(handle)
+
+    # each follow-up keeps the same branch and the chain's original base
+    assert a_status.workspace.branch == b_status.workspace.branch
+    assert b_status.workspace.base == a_status.workspace.base
+    assert status.phase == Phase.COMPLETED
+    assert status.workspace is not None
+    assert status.workspace.branch == a_status.workspace.branch
+    assert status.workspace.base == a_status.workspace.base
+
+
+class WritingRuntime(ScriptedRuntime):
+    def __init__(self, line: str) -> None:
+        self.line = line
+
+    async def run(self, request, sandbox, shell):
+        if request.role == "implementer":
+            await request.on_activity(AgentActivity("tool", "write NOTES.md"))
+            result = await shell(["sh", "-c", 'printf "%s\\n" "$1" >> NOTES.md', "sh", self.line])
+            if not result.ok:
+                raise RuntimeFailure(result.stderr)
+            return AgentReply(text="wrote NOTES.md")
+        return await super().run(request, sandbox, shell)
+
+
+class PushFailingGit(Git):
+    async def push(self, workspace: Workspace) -> None:
+        raise GitError("git push failed: connection refused")
+
+
+async def test_a_follow_up_gives_one_cumulative_diff_and_reuses_the_change_request(
+    env, make_worker, snapshot_for, origin, event_store, tmp_path, monkeypatch
+):
+    from epochvane.resources.project import Repository
+    from epochvane.scm import pull_requests
+
+    base = subprocess.run(
+        ["git", "-C", origin, "rev-parse", "main"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    calls = []
+
+    async def fake_run_process(command, cwd, env=None):
+        calls.append(list(command))
+        if "list" in command:
+            return ExecResult(
+                exit_code=0, stdout='[{"url":"https://example.test/pr/7"}]\n', stderr=""
+            )
+        return ExecResult(exit_code=0, stdout="https://example.test/pr/8\n", stderr="")
+
+    monkeypatch.setattr(pull_requests, "run_process", fake_run_process)
+
+    repo = Repository(provider="GitHub", url=f"file://localhost{origin}", default_branch="main")
+
+    def with_github(snapshot):
+        return snapshot.model_copy(
+            update={"project": snapshot.project.model_copy(update={"repository": repo})}
+        )
+
+    parent = with_github(snapshot_for(approvals={"plan": "NotRequired"}))
+    async with make_worker(WritingRuntime("parent work")) as worker:
+        handle = await start_run(env.client, parent, worker.task_queue)
+        await answer(handle, "publish-1")
+        parent_status = await result(handle)
+
+    child_snapshot = with_github(snapshot_for(approvals={"plan": "NotRequired"}))
+    child_snapshot = child_snapshot.model_copy(
+        update={
+            "run": child_snapshot.run.model_copy(update={"continues": parent.uid}),
+        }
+    )
+    async with make_worker(WritingRuntime("follow-up work")) as worker:
+        handle = await start_run(env.client, child_snapshot, worker.task_queue)
+        await answer(handle, "publish-1")
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert status.publication is not None
+    assert status.publication.url == "https://example.test/pr/7"
+    # the child runs on the parent's branch, with the parent's original base
+    assert status.workspace is not None
+    assert status.workspace.branch == parent_status.workspace.branch
+    assert status.workspace.base == base
+
+    git_dir = str(tmp_path / "workspaces" / f"{child_snapshot.uid}.git")
+
+    def rev(*args: str) -> str:
+        return subprocess.run(
+            ["git", "--git-dir", git_dir, *args], capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    # the engine's own diff (the reviewer's diff) is cumulative against the original base
+    diff = rev("diff", base, f"refs/heads/{status.workspace.branch}")
+    assert "+parent work" in diff and "+follow-up work" in diff
+
+    # the pushed branch carries no internal checkpoint commits, only A's and B's publish commits
+    log = rev("log", "--format=%s", f"{base}..refs/heads/{status.workspace.branch}")
+    assert len(log.splitlines()) == 2
+    for subject in log.splitlines():
+        assert not (subject.endswith(" task-01") or subject.endswith(" publish")), (
+            f"checkpoint commit leaked into history: {log}"
+        )
+
+    # the parent opens one change request; the child reuses it and never opens a second
+    create_calls = [call for call in calls if "create" in call]
+    assert len(create_calls) == 1
+
+
+async def test_a_follow_up_without_an_open_change_request_opens_one(
+    env, make_worker, snapshot_for, origin, tmp_path, monkeypatch
+):
+    from epochvane.resources.project import Repository
+    from epochvane.scm import pull_requests
+
+    async def fake_run_process(command, cwd, env=None):
+        if "list" in command:
+            return ExecResult(exit_code=0, stdout="[]\n", stderr="")
+        return ExecResult(exit_code=0, stdout="https://example.test/pr/8\n", stderr="")
+
+    monkeypatch.setattr(pull_requests, "run_process", fake_run_process)
+
+    repo = Repository(provider="GitHub", url=f"file://localhost{origin}", default_branch="main")
+
+    def with_github(snapshot):
+        return snapshot.model_copy(
+            update={"project": snapshot.project.model_copy(update={"repository": repo})}
+        )
+
+    parent = with_github(snapshot_for(approvals={"plan": "NotRequired"}))
+    async with make_worker(WritingRuntime("parent work")) as worker:
+        handle = await start_run(env.client, parent, worker.task_queue)
+        await answer(handle, "publish-1")
+        await result(handle)
+
+    child_snapshot = with_github(snapshot_for(approvals={"plan": "NotRequired"}))
+    child_snapshot = child_snapshot.model_copy(
+        update={
+            "run": child_snapshot.run.model_copy(update={"continues": parent.uid}),
+        }
+    )
+    async with make_worker(WritingRuntime("follow-up work")) as worker:
+        handle = await start_run(env.client, child_snapshot, worker.task_queue)
+        await answer(handle, "publish-1")
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert status.publication is not None
+    assert status.publication.url == "https://example.test/pr/8"
+
+
+async def test_a_failed_workspace_setup_fails_the_run_with_the_reason(
+    env, make_worker, snapshot_for, origin, event_store, tmp_path
+):
+    parent = snapshot_for(approvals=UNATTENDED)
+    async with make_worker() as worker:
+        await result(await start_run(env.client, parent, worker.task_queue))
+
+    child_snapshot = snapshot_for(approvals=UNATTENDED)
+    child_snapshot = child_snapshot.model_copy(
+        update={"run": child_snapshot.run.model_copy(update={"continues": parent.uid})}
+    )
+
+    # the published branch gains a commit the parent run did not make
+    subprocess.run(
+        ["git", "clone", str(origin), str(tmp_path / "stranger")],
+        check=True,
+        capture_output=True,
+    )
+    (tmp_path / "stranger" / "new.txt").write_text("one\n")
+    subprocess.run(
+        ["git", "-C", str(tmp_path / "stranger"), "checkout", "-B", parent.branch],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(tmp_path / "stranger"),
+            "-c",
+            "user.name=x",
+            "-c",
+            "user.email=x@localhost",
+            "commit",
+            "--allow-empty",
+            "--message",
+            "someone else's commit",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(tmp_path / "stranger"),
+            "push",
+            "--force",
+            "origin",
+            parent.branch,
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    async with make_worker() as worker:
+        handle = await start_run(env.client, child_snapshot, worker.task_queue)
+        status = await result(handle)
+
+    assert status.phase == Phase.FAILED
+    assert status.failure is not None
+    assert status.failure.step == "continue_workspace"
+    assert "refuse to build on it" in status.failure.message
+    phases = [e.message for e in kinds(event_store, child_snapshot, "phase")]
+    assert phases[-1] == "Failed"
+    [failed] = kinds(event_store, child_snapshot, "agent.failed")
+    assert failed.step == "continue_workspace"
+    assert "refuse to build on it" in failed.message
+    assert failed.data["failure"]["step"] == "continue_workspace"
+
+
+async def test_a_failed_push_fails_the_publish_step_and_stays_continuable(
+    env, make_worker, snapshot_for, origin, event_store, tmp_path
+):
+    child = snapshot_for(approvals={"plan": "NotRequired"})
+    async with make_worker(git=PushFailingGit()) as worker:
+        handle = await start_run(env.client, child, worker.task_queue)
+        await answer(handle, "publish-1")
+        status = await result(handle)
+
+    assert status.phase == Phase.FAILED
+    assert status.failure is not None
+    assert status.failure.step == "publish"
+    assert "git push failed" in status.failure.message
+
+    # the work is still reachable through the workspace's checkpoint, so a follow-up can build on it
+    follow_up = snapshot_for(approvals=UNATTENDED)
+    follow_up = follow_up.model_copy(
+        update={"run": follow_up.run.model_copy(update={"continues": child.uid})}
+    )
+    async with make_worker() as worker:
+        status = await result(await start_run(env.client, follow_up, worker.task_queue))
+
+    assert status.phase == Phase.COMPLETED
+    assert status.workspace is not None
+    assert status.workspace.branch == child.branch
+    assert status.workspace.base, "the follow-up must start from the parent's base commit"
+
+
+async def test_a_continuing_run_whose_push_fails_stays_continuable(
+    env, make_worker, snapshot_for, event_store, tmp_path
+):
+    def continuing(snapshot, parent):
+        run = snapshot.run.model_copy(update={"continues": parent.uid})
+        return snapshot.model_copy(update={"run": run})
+
+    parent = snapshot_for(approvals=UNATTENDED)
+    async with make_worker(WritingRuntime("parent work")) as worker:
+        await result(await start_run(env.client, parent, worker.task_queue))
+
+    child = continuing(snapshot_for(approvals={"plan": "NotRequired"}), parent)
+    async with make_worker(WritingRuntime("child work"), git=PushFailingGit()) as worker:
+        handle = await start_run(env.client, child, worker.task_queue)
+        await answer(handle, "publish-1")
+        failed = await result(handle)
+
+    assert failed.phase == Phase.FAILED
+    assert failed.failure is not None
+    assert failed.failure.step == "publish"
+    assert "git push failed" in failed.failure.message
+    failures = kinds(event_store, child, "agent.failed")
+    assert all(event.step != "continue_workspace" for event in failures)
+
+    follow_up = continuing(snapshot_for(approvals=UNATTENDED), child)
+    async with make_worker(WritingRuntime("follow-up work")) as worker:
+        status = await result(await start_run(env.client, follow_up, worker.task_queue))
+
+    assert status.phase == Phase.COMPLETED
+    assert status.workspace is not None
+    assert status.workspace.branch == parent.branch
+    assert status.workspace.base == failed.workspace.base
+    notes = (tmp_path / "workspaces" / follow_up.uid / "NOTES.md").read_text()
+    assert notes.splitlines() == ["parent work", "child work", "follow-up work"]
+
+
+async def test_a_failed_workspace_setup_still_leaves_the_run_continuable(
+    env, make_worker, snapshot_for, origin, event_store, tmp_path
+):
+    parent = snapshot_for(approvals=UNATTENDED)
+    async with make_worker() as worker:
+        await result(await start_run(env.client, parent, worker.task_queue))
+
+    child_snapshot = snapshot_for(approvals=UNATTENDED)
+    child_snapshot = child_snapshot.model_copy(
+        update={"run": child_snapshot.run.model_copy(update={"continues": parent.uid})}
+    )
+
+    subprocess.run(
+        ["git", "clone", str(origin), str(tmp_path / "stranger")],
+        check=True,
+        capture_output=True,
+    )
+    # reset to the base branch so the stranger's commit diverges from the parent's head
+    subprocess.run(
+        ["git", "-C", str(tmp_path / "stranger"), "checkout", "main"],
+        check=True,
+        capture_output=True,
+    )
+    (tmp_path / "stranger" / "new.txt").write_text("one\n")
+    subprocess.run(
+        ["git", "-C", str(tmp_path / "stranger"), "add", "new.txt"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(tmp_path / "stranger"),
+            "checkout",
+            "-B",
+            parent.branch,
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(tmp_path / "stranger"),
+            "-c",
+            "user.name=x",
+            "-c",
+            "user.email=x@localhost",
+            "commit",
+            "--allow-empty",
+            "--message",
+            "someone else's divergent commit",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(tmp_path / "stranger"),
+            "push",
+            "--force",
+            "origin",
+            parent.branch,
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    async with make_worker() as worker:
+        handle = await start_run(env.client, child_snapshot, worker.task_queue)
+        status = await result(handle)
+
+    assert status.phase == Phase.FAILED
+    assert status.failure is not None
+    assert status.failure.step == "continue_workspace"
+
+    # the failed child never continued the parent, so the parent is still continuable from
+    # its local workspace once the divergent remote branch is removed
+    subprocess.run(
+        ["git", "-C", str(tmp_path / "stranger"), "push", "origin", f":{parent.branch}"],
+        check=True,
+        capture_output=True,
+    )
+    follow_up = snapshot_for(approvals=UNATTENDED)
+    follow_up = follow_up.model_copy(
+        update={"run": follow_up.run.model_copy(update={"continues": parent.uid})}
+    )
+    async with make_worker() as worker:
+        status = await result(await start_run(env.client, follow_up, worker.task_queue))
+
+    assert status.phase == Phase.COMPLETED
+    assert status.workspace is not None
+    assert status.workspace.branch == parent.branch
+
+
+async def test_continuing_a_run_from_another_project_is_refused(
+    env, config_dir, snapshot_for, tmp_path
+):
+
+    queue = f"test-{uuid.uuid4()}"
+    events = JsonlEventStore(tmp_path / "events")
+    activities = RunActivities(
+        runtimes={"scripted": ScriptedRuntime()},
+        sandboxes=LocalSandboxProvider(),
+        workspaces=tmp_path / "workspaces",
+        events=events,
+        gateway=ModelProxy(EnvSecretResolver({}), "http://proxy"),
+    )
+    app = create_app(env.client, YamlConfigurationProvider(config_dir), events, task_queue=queue)
+    async with build_worker(env.client, activities, task_queue=queue):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://api") as client:
+            parent = (
+                await client.post("/runs", json={"project": "platform-ops", "objective": "Do it"})
+            ).json()
+            path = f"/runs/{parent['namespace']}/{parent['uid']}"
+            assert await pending_decision(client, path) == "plan-1"
+            assert (await client.post(f"{path}/stop")).status_code == 202
+            await wait_for_phase(client, path, "Stopped")
+
+    child = snapshot_for(approvals={"plan": "NotRequired"})
+    child = child.model_copy(
+        update={
+            "project_name": "other-project",
+            "run": child.run.model_copy(update={"continues": parent["uid"]}),
+        }
+    )
+    with pytest.raises(ContinuationError, match="belongs to project"):
+        await start_run(env.client, child)

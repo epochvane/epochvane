@@ -56,12 +56,14 @@ const MODEL = {
 type ProviderModel = ProviderConfigState["models"][number];
 const RECONNECT_MS = 2000;
 const STOP_GRACE_MS = 5000;
+const CONTINUE_RETRY_MS = 1000;
 
 export interface ProviderDeps {
   api: EpochvaneApi;
   namespace(): Promise<string>;
   origin(cwd: string): Promise<string | undefined>;
   stopGraceMs?: number;
+  continueRetryMs?: number;
   git?: Git;
 }
 
@@ -89,6 +91,8 @@ interface Session {
   syncNote?: string;
   summaries: Map<string, RunSummary>;
   tasks: Map<string, RunTasks>;
+  usable: Set<string>;
+  setupFailed: Set<string>;
 }
 
 interface ParkedRun {
@@ -242,6 +246,8 @@ class Connection {
       runs: saved.runs,
       summaries: new Map(),
       tasks: new Map(),
+      usable: new Set(saved.usable),
+      setupFailed: new Set(),
       project:
         chosen ??
         matchProject(projects, await this.deps.origin(input.config.cwd)),
@@ -291,6 +297,11 @@ class Connection {
       await this.deps.api
         .events(run, { after: 0, follow: false }, (event) => events.push(event))
         .catch(() => undefined);
+      if (this.setupFailedIn(events)) session.setupFailed.add(run.uid);
+      if (events.some((e) => e.kind === "phase" && isTerminal(e.message))) {
+        this.seen.add(run.uid);
+        session.usable.add(run.uid);
+      }
       const summary = summaryOf(session, run.uid);
       const tasks = tasksOf(session, run.uid);
       let todo = false;
@@ -402,17 +413,21 @@ class Connection {
       };
       return reply({ type: "failed", error });
     }
-    const run = await this.deps.api.post<RunRef>("/runs", {
-      project,
-      objective: objective(text, session.objective),
-      namespace: await this.deps.namespace(),
-      ...(session.profile ? { profile: session.profile } : {}),
-      ...(Object.keys(session.models).length
-        ? { models: { ...session.models } }
-        : {}),
-    });
+    const parent = this.parent(session);
+    let run: RunRef | undefined;
+    try {
+      run = await this.createRun(
+        project,
+        objective(text, session.objective),
+        session.profile,
+        session.models,
+        parent?.uid,
+      );
+    } catch (error) {
+      return reply({ type: "failed", error: { message: message(error) } });
+    }
     session.objective = text;
-    session.runs.push({ namespace: run.namespace, uid: run.uid });
+    session.runs.push({ ...run, project });
     this.emit({
       type: "session.persistence",
       sessionId: session.id,
@@ -431,6 +446,66 @@ class Connection {
     const turnId = `turn-${run.uid}`;
     reply({ type: "turn", turnId });
     this.startTurn(session, run, turnId, 0);
+  }
+
+  // The run a new run continues: the nearest earlier run of this chat's project that reached a
+  // terminal phase, so a follow-up never builds on a run whose workspace setup failed. A run
+  // saved by an older version has no recorded project and counts as this chat's own; runs from
+  // before the usable set was saved count as usable until their events say otherwise.
+  private parent(session: Session): RunRef | undefined {
+    if (!session.project) return undefined;
+    for (const run of session.runs.toReversed()) {
+      if (run.project !== undefined && run.project !== session.project) continue;
+      if (session.setupFailed.has(run.uid)) continue;
+      if (session.usable.has(run.uid) || !this.seen.has(run.uid)) return run;
+    }
+    return undefined;
+  }
+
+  // uids whose terminal phase has been seen, live or in a replayed history
+  private readonly seen = new Set<string>();
+
+  // A run that never got its workspace from the parent's checkpoint cannot be built on: its
+  // work would start from the project's default branch, not the parent's. Runs that failed or
+  // were stopped after setup keep their workspace and stay continuable.
+  private setupFailedIn(events: readonly RunEvent[]): boolean {
+    return events.some(
+      (event) => event.kind === "agent.failed" && event.step === "continue_workspace",
+    );
+  }
+
+  // A just-stopped or still-closing parent makes the engine refuse with 409 for a moment, so a
+  // continuing run retries briefly. Any other failure, and a continued run that never starts,
+  // would lose the parent's unpublished work, so it is reported instead of retried differently.
+  private async createRun(
+    project: string,
+    objectiveText: string,
+    profile: string | undefined,
+    models: Record<string, string>,
+    continues: string | undefined,
+  ): Promise<RunRef> {
+    const body = {
+      project,
+      objective: objectiveText,
+      namespace: await this.deps.namespace(),
+      ...(profile ? { profile } : {}),
+      ...(Object.keys(models).length ? { models: { ...models } } : {}),
+      ...(continues ? { continues } : {}),
+    };
+    const deadline = Date.now() + (this.deps.continueRetryMs ?? CONTINUE_RETRY_MS);
+    for (;;) {
+      try {
+        return await this.deps.api.post<RunRef>("/runs", body);
+      } catch (error) {
+        if (
+          !(continues && error instanceof ApiError && error.status === 409) ||
+          Date.now() >= deadline
+        )
+          throw error;
+        const delay = this.deps.continueRetryMs ?? CONTINUE_RETRY_MS;
+        await sleep(delay);
+      }
+    }
   }
 
   private async guide(
@@ -533,7 +608,16 @@ class Connection {
       this.resolvePermission(session, active);
     } else if (event.kind === "decision.refused") {
       await this.askAgain(session);
+    } else if (event.kind === "agent.failed" && event.step === "continue_workspace") {
+      session.setupFailed.add(active.run.uid);
+      this.emit({
+        type: "session.persistence",
+        sessionId: session.id,
+        persistence: persistence(session),
+      });
     } else if (event.kind === "phase" && isTerminal(event.message)) {
+      this.seen.add(active.run.uid);
+      session.usable.add(active.run.uid);
       await this.finish(session, active, event.message);
     }
   }
@@ -913,11 +997,19 @@ function roleControls(
 }
 
 function persistence(session: Session): ProviderPersistence {
-  const runs = session.runs.map(({ namespace, uid }) => ({ namespace, uid }));
+  const runs = session.runs.map(({ namespace, uid, project }) => ({
+    namespace,
+    uid,
+    ...(project ? { project } : {}),
+  }));
+  const usable = [...session.usable].filter((uid) =>
+    session.runs.some((run) => run.uid === uid),
+  );
   return {
     version: 1,
     data: {
       runs,
+      ...(usable.length ? { usable } : {}),
       ...(session.project ? { project: session.project } : {}),
       ...(session.profile ? { profile: session.profile } : {}),
       ...(Object.keys(session.models).length
@@ -951,13 +1043,19 @@ function describe(profile: Profile): string {
 
 function restore(saved?: ProviderPersistence): {
   runs: RunRef[];
+  usable: Set<string>;
   project?: string;
   profile?: string;
   models: Record<string, string>;
 } {
   const data = saved?.data;
   if (!data || typeof data !== "object" || Array.isArray(data))
-    return { runs: [], models: {} };
+    return { runs: [], usable: new Set<string>(), models: {} };
+  const usable = Array.isArray(data.usable)
+    ? new Set(
+        data.usable.filter((uid): uid is string => typeof uid === "string"),
+      )
+    : new Set<string>();
   const models =
     data.models && typeof data.models === "object" && !Array.isArray(data.models)
       ? Object.fromEntries(
@@ -973,13 +1071,25 @@ function restore(saved?: ProviderPersistence): {
         !Array.isArray(run) &&
         typeof run.namespace === "string" &&
         typeof run.uid === "string"
-          ? [{ namespace: run.namespace, uid: run.uid }]
+          ? [
+              {
+                namespace: run.namespace,
+                uid: run.uid,
+                // runs saved before per-run projects belonged to the chat's project
+                ...(typeof run.project === "string"
+                  ? { project: run.project }
+                  : typeof data.project === "string"
+                    ? { project: data.project }
+                    : {}),
+              },
+            ]
           : [],
       )
     : [];
   return {
     runs,
     models,
+    usable,
     ...(typeof data.project === "string" ? { project: data.project } : {}),
     ...(typeof data.profile === "string" ? { profile: data.profile } : {}),
   };
@@ -1126,9 +1236,10 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
+    if (!signal) return;
     signal.addEventListener("abort", () => (clearTimeout(timer), resolve()), {
       once: true,
     });

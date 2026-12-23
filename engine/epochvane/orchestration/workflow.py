@@ -49,6 +49,8 @@ RUN_BUDGET = "run-budget"
 STEER_RESUMES = "steer-resumes"
 PLAN_EVENTS = "plan-events"
 TAKEOVER_OR_ASK = "takeover-or-ask"
+CONTINUES = "continues"
+CONTINUATION_FAILURES = "continuation-failures"
 
 _RETRY = RetryPolicy(maximum_attempts=3)
 _AGENT_RETRY = RetryPolicy(
@@ -136,7 +138,14 @@ class AgentRunWorkflow:
 
     async def _execute(self, snapshot: RunSnapshot) -> RunStatus:
         await self._enter(Phase.PLANNING)
-        workspace = await self._activity("prepare_workspace", snapshot, Workspace, _SHORT)
+        if snapshot.continuation is not None and workflow.patched(CONTINUES):
+            try:
+                workspace = await self._activity("continue_workspace", snapshot, Workspace, _SHORT)
+            except ActivityError as error:
+                failure = failure_of(error, "continue_workspace", None, None)
+                return await self._fail(failure)
+        else:
+            workspace = await self._activity("prepare_workspace", snapshot, Workspace, _SHORT)
         self._update(workspace=workspace)
         step = StepInput(snapshot=snapshot, workspace=workspace)
 
@@ -167,7 +176,14 @@ class AgentRunWorkflow:
             await self._implement(step, feedback_task(self._gates["publish"], notes))
 
         await self._enter(Phase.PUBLISHING)
-        publication = await self._activity("publish", step, Publication, _SHORT)
+        try:
+            publication = await self._activity("publish", step, Publication, _SHORT)
+        except ActivityError as error:
+            if not workflow.patched(CONTINUATION_FAILURES):
+                raise
+            failure = failure_of(error, "publish", None, None)
+            self._update(failure=failure)
+            return await self._enter(Phase.FAILED, final=True)
         self._update(publication=publication)
         await self._emit("publication", publication.url or publication.branch)
         return await self._enter(Phase.COMPLETED)
@@ -448,6 +464,14 @@ class AgentRunWorkflow:
         status = self._update(phase=phase)
         await self._emit("phase", phase.value)
         return status
+
+    async def _fail(self, failure: Failure) -> RunStatus:
+        self._update(failure=failure)
+        data = {"failure": failure.model_dump(mode="json", by_alias=True)}
+        prefix = "continuing the parent run failed" if failure.step == "continue_workspace" else ""
+        message = f"{prefix}: {failure.message}" if prefix else failure.message
+        await self._emit("agent.failed", message, failure.step, data)
+        return await self._enter(Phase.FAILED, final=True)
 
     async def _emit(
         self,

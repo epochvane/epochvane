@@ -1,16 +1,21 @@
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
 from epochvane.resources.project import Repository
+from epochvane.sandboxes import ExecResult
 from epochvane.scm import (
     CHECKPOINT_REF,
+    CONTINUED_REF,
+    ContinuationWorkspaceError,
     Git,
     GitError,
     LegacyWorkspaceError,
     Workspace,
+    find_change_request,
     pull_request_command,
 )
 from epochvane.scm.pull_requests import repository_location
@@ -64,6 +69,200 @@ async def test_checkpoints_chain_on_a_private_ref_and_leave_the_branch(tmp_path,
     assert await git.unpublished(workspace) is None
     commit = await git.commit(workspace, "publish")
     assert rev(f"{commit}^") == workspace.base
+
+
+async def _parent_with_checkpoint(git, origin, tmp_path):
+    parent = await git.clone(str(origin), "main", "epochvane/parent", tmp_path / "parent")
+    (Path(parent.path) / "new.txt").write_text("one\ntwo\n")
+    checkpoint = await git.checkpoint(parent, "task-01")
+    assert checkpoint is not None
+    return parent, checkpoint
+
+
+async def test_continue_from_starts_on_the_parent_branch_with_checkpoint_files(tmp_path, origin):
+    git = Git()
+    parent, checkpoint = await _parent_with_checkpoint(git, origin, tmp_path)
+
+    child = await git.continue_from(str(origin), "main", parent, tmp_path / "child")
+    assert child.branch == "epochvane/parent"
+    assert child.base == parent.base
+    files = sorted(p.name for p in Path(child.path).iterdir())
+    assert "new.txt" in files
+    assert (Path(child.path) / "new.txt").read_text() == "one\ntwo\n"
+
+    def rev(*args: str) -> str:
+        cmd = ["git", "--git-dir", child.git_dir, "rev-parse", *args]
+        return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.strip()
+
+    assert rev("HEAD") == parent.base
+    assert rev(CONTINUED_REF) == checkpoint.commit
+    assert rev(CHECKPOINT_REF) == checkpoint.commit
+    assert await git.unpublished(child) is None
+
+    (Path(child.path) / "new.txt").write_text("one\n")
+    second = await git.checkpoint(child, "task-02")
+    assert second is not None
+    assert rev(f"{second.commit}^") == checkpoint.commit
+    assert rev("HEAD") == parent.base
+
+    commit = await git.commit(child, "publish")
+    assert rev(f"{commit}^") == parent.base
+
+
+async def test_continue_from_is_idempotent(tmp_path, origin):
+    git = Git()
+    parent, _ = await _parent_with_checkpoint(git, origin, tmp_path)
+    dest = tmp_path / "child"
+    first = await git.continue_from(str(origin), "main", parent, dest)
+    second = await git.continue_from(str(origin), "main", parent, dest)
+    assert first == second
+
+
+async def test_continue_from_refuses_a_parent_without_a_workspace(tmp_path, origin):
+    git = Git()
+    parent, _ = await _parent_with_checkpoint(git, origin, tmp_path)
+    shutil.rmtree(parent.git_dir)
+    with pytest.raises(ContinuationWorkspaceError, match="left no workspace"):
+        await git.continue_from(str(origin), "main", parent, tmp_path / "child")
+
+
+def _log(git_dir: str, base: str, branch: str) -> list[str]:
+    result = subprocess.run(
+        [
+            "git",
+            "--git-dir",
+            git_dir,
+            "log",
+            "--format=%s",
+            f"{base}..refs/heads/{branch}",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout.splitlines()
+
+
+async def test_continue_from_a_published_parent_keeps_the_published_history(tmp_path, origin):
+    git = Git()
+    parent, _checkpoint = await _parent_with_checkpoint(git, origin, tmp_path)
+    commit = await git.commit(parent, "publish")
+    assert commit
+    await git.push(parent)
+
+    child = await git.continue_from(str(origin), "main", parent, tmp_path / "child")
+    assert child.branch == "epochvane/parent"
+    assert child.base == parent.base
+
+    def rev(git_dir: str, *args: str) -> str:
+        cmd = ["git", "--git-dir", git_dir, "rev-parse", *args]
+        return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.strip()
+
+    assert rev(child.git_dir, "HEAD") == commit
+    assert (Path(child.path) / "new.txt").read_text() == "one\ntwo\n"
+    assert _log(child.git_dir, parent.base, parent.branch) == ["publish"]
+
+    (Path(child.path) / "new.txt").write_text("one\n")
+    await git.commit(child, "follow-up")
+    await git.push(child)
+    assert _log(str(origin), parent.base, parent.branch) == ["follow-up", "publish"]
+
+
+async def test_continue_from_refuses_a_branch_with_foreign_commits(tmp_path, origin):
+    git = Git()
+    parent, _ = await _parent_with_checkpoint(git, origin, tmp_path)
+    (Path(parent.path) / "new.txt").write_text("one\n")
+    commit = await git.commit(parent, "extra work")
+    assert commit
+    await git.push(parent)
+
+    subprocess.run(
+        ["git", "--git-dir", str(origin), "update-ref", "-d", f"refs/heads/{parent.branch}"],
+        check=True,
+        capture_output=True,
+    )
+
+    stranger = await git.clone(str(origin), "main", parent.branch, tmp_path / "stranger")
+    (Path(stranger.path) / "new.txt").write_text("one\ntwo\n")
+    await git.commit(stranger, "someone else's commit")
+    await git.push(stranger)
+
+    with pytest.raises(ContinuationWorkspaceError, match="refuse to build on it"):
+        await git.continue_from(str(origin), "main", parent, tmp_path / "child")
+
+
+async def test_continue_from_refuses_a_parent_whose_branch_is_missing(tmp_path, origin):
+    git = Git()
+    parent, _ = await _parent_with_checkpoint(git, origin, tmp_path)
+    subprocess.run(
+        ["git", "--git-dir", parent.git_dir, "update-ref", "-d", f"refs/heads/{parent.branch}"],
+        check=True,
+        capture_output=True,
+    )
+
+    with pytest.raises(ContinuationWorkspaceError, match="branch is missing"):
+        await git.continue_from(str(origin), "main", parent, tmp_path / "child")
+
+
+async def test_find_change_request_reads_the_open_url(monkeypatch):
+    from epochvane.scm import pull_requests
+
+    calls = []
+
+    async def fake_run_process(command, cwd, env=None):
+        calls.append(list(command))
+        if "list" in command:
+            return ExecResult(
+                exit_code=0, stdout='[{"url":"https://example.test/pr/7"}]\n', stderr=""
+            )
+        return ExecResult(exit_code=0, stdout="https://example.test/pr/8\n", stderr="")
+
+    monkeypatch.setattr(pull_requests, "run_process", fake_run_process)
+    repository = Repository(provider="GitHub", url="git@github.com:acme/app.git")
+    workspace = Workspace(path="/w", branch="epochvane/x", base="abc")
+
+    assert await find_change_request(repository, workspace) == "https://example.test/pr/7"
+    assert calls[0][:6] == ["gh", "pr", "list", "--repo", "github.com/acme/app", "--head"]
+
+    async def none(command, cwd, env=None):
+        return ExecResult(exit_code=0, stdout="[]\n", stderr="")
+
+    monkeypatch.setattr(pull_requests, "run_process", none)
+    assert await find_change_request(repository, workspace) is None
+
+
+async def test_find_change_request_reads_a_gitlab_merge_request(monkeypatch):
+    from epochvane.scm import pull_requests
+
+    calls = []
+
+    async def fake_run_process(command, cwd, env=None):
+        calls.append(list(command))
+        return ExecResult(
+            exit_code=0,
+            stdout='[{"iid":12,"state":"opened","web_url":"https://gitlab.example.com/group/sub/app/-/merge_requests/12"}]\n',
+            stderr="",
+        )
+
+    monkeypatch.setattr(pull_requests, "run_process", fake_run_process)
+    repository = Repository(provider="GitLab", url="https://gitlab.example.com/group/sub/app.git")
+    workspace = Workspace(path="/w", branch="epochvane/x", base="abc")
+
+    assert (
+        await find_change_request(repository, workspace)
+        == "https://gitlab.example.com/group/sub/app/-/merge_requests/12"
+    )
+    command = calls[0]
+    assert command[:7] == [
+        "glab",
+        "mr",
+        "list",
+        "--repo",
+        "https://gitlab.example.com/group/sub/app",
+        "--source-branch",
+        "epochvane/x",
+    ]
+    assert "--state" not in command
 
 
 def test_pull_request_commands():

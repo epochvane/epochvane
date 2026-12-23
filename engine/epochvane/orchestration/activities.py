@@ -48,7 +48,15 @@ from epochvane.runtimes import (
     watched,
 )
 from epochvane.sandboxes import Sandbox, SandboxProvider, SandboxRequest
-from epochvane.scm import Git, GitError, LegacyWorkspaceError, Workspace, open_pull_request
+from epochvane.scm import (
+    ContinuationWorkspaceError,
+    Git,
+    GitError,
+    LegacyWorkspaceError,
+    Workspace,
+    find_change_request,
+    open_pull_request,
+)
 
 from .contract import Publication, ReviewInput, StepInput, TaskInput
 from .failures import AgentFailure, classify
@@ -119,6 +127,24 @@ class RunActivities:
                 self._workspaces / snapshot.uid,
             )
         except LegacyWorkspaceError as error:
+            raise ApplicationError(str(error), non_retryable=True) from error
+
+    @activity.defn(name="continue_workspace")
+    async def continue_workspace(self, snapshot: RunSnapshot) -> Workspace:
+        continuation = snapshot.continuation
+        assert continuation is not None
+        parent_uid = continuation.parent_uid
+        parent = Workspace(
+            path=str(self._workspaces / parent_uid),
+            branch=continuation.branch,
+            base=continuation.base,
+        )
+        repository = snapshot.project.repository
+        try:
+            return await self._git.continue_from(
+                repository.url, repository.default_branch, parent, self._workspaces / snapshot.uid
+            )
+        except (LegacyWorkspaceError, ContinuationWorkspaceError) as error:
             raise ApplicationError(str(error), non_retryable=True) from error
 
     @activity.defn(name="plan")
@@ -202,6 +228,12 @@ class RunActivities:
         snapshot, workspace = step.snapshot, step.workspace
         title = f"epochvane: {snapshot.run_name}"
         message = f"{title}\n\n{snapshot.run.objective.strip()}"
+        # record the finished work on the private ref too, so a run that continues this one
+        # starts from these exact files even when nothing was published
+        try:
+            await self._git.checkpoint(workspace, f"epochvane: {snapshot.run_name} publish")
+        except GitError as error:
+            activity.logger.warning("checkpoint before publish failed: %s", error)
         commit = await self._git.commit(workspace, message) or await self._git.unpublished(
             workspace
         )
@@ -209,20 +241,40 @@ class RunActivities:
         if commit is None or mode == "None":
             return Publication(branch=workspace.branch, commit=commit, pushed=False)
         await self._git.push(workspace)
+        repository = snapshot.project.repository
         try:
-            url = await open_pull_request(
-                snapshot.project.repository,
-                workspace,
-                title,
-                snapshot.run.objective,
-                draft=mode == "DraftMergeRequest",
+            url = (
+                await find_change_request(repository, workspace)
+                if snapshot.continuation is not None
+                else None
             )
         except GitError as error:
-            reason = f"pushed {workspace.branch}, but the change request was not opened: {error}"
+            # the push landed; do not open a duplicate change request over an unknown state
+            reason = (
+                f"pushed {workspace.branch}, but the existing change request "
+                f"could not be found: {error}"
+            )
             await self._emit(step, "publication", reason)
             return Publication(
                 branch=workspace.branch, commit=commit, pushed=True, error=str(error)
             )
+        if url is None:
+            try:
+                url = await open_pull_request(
+                    repository,
+                    workspace,
+                    title,
+                    snapshot.run.objective,
+                    draft=mode == "DraftMergeRequest",
+                )
+            except GitError as error:
+                reason = (
+                    f"pushed {workspace.branch}, but the change request was not opened: {error}"
+                )
+                await self._emit(step, "publication", reason)
+                return Publication(
+                    branch=workspace.branch, commit=commit, pushed=True, error=str(error)
+                )
         return Publication(branch=workspace.branch, commit=commit, pushed=True, url=url)
 
     async def _agent[T](

@@ -57,6 +57,24 @@ def test_rejects_invalid_documents(document):
         parse_resource(document)
 
 
+def test_run_continues_accepts_a_uid_and_rejects_bad_patterns():
+    from epochvane.resources import parse_resource
+
+    def document(continues: str) -> dict:
+        return {
+            "kind": "AgentRun",
+            "metadata": {"name": "r", "namespace": "epochvane", "uid": "u-1"},
+            "spec": {"projectRef": "p", "objective": "x", "continues": continues},
+        }
+
+    run = parse_resource(document("abc_123.x-y"))
+    assert run.spec.continues == "abc_123.x-y"
+
+    for bad in ("-leading", ".dot", "a b"):
+        with pytest.raises(ValidationError):
+            parse_resource(document(bad))
+
+
 def test_plans_go_ahead_and_publishing_asks_by_default():
     profile = parse_resource(
         {

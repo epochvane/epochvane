@@ -228,3 +228,32 @@ def test_resolve_takes_a_permitted_model_per_role(examples_dir):
     assert "not permitted" in refused.output
     malformed = runner.invoke(app, [*base, *config, "--model", "implementer"])
     assert malformed.exit_code != 0
+
+
+def test_run_reports_continuation_errors(offline, examples_dir, tmp_path, monkeypatch):
+    from epochvane.orchestration import ContinuationError, ParentStillRunning
+
+    run_file = tmp_path / "run.yaml"
+    run_file.write_text(
+        "apiVersion: epochvane.io/v1alpha1\n"
+        "kind: AgentRun\n"
+        "metadata:\n  name: child\n  namespace: epochvane\n"
+        "spec:\n  projectRef: platform-ops\n  objective: do it\n  continues: u-0\n"
+    )
+    args = ["run", str(run_file), "--config", str(examples_dir / "epochvane.yaml")]
+
+    async def raise_continuation(client, snapshot):
+        raise ContinuationError("cannot continue u-0: no run with that id exists")
+
+    monkeypatch.setattr(main, "start_run", raise_continuation)
+    result = runner.invoke(app, args)
+    assert result.exit_code != 0
+    assert "no run with that id exists" in result.output
+
+    async def raise_still_running(client, snapshot):
+        raise ParentStillRunning("run u-0 is still running")
+
+    monkeypatch.setattr(main, "start_run", raise_still_running)
+    result = runner.invoke(app, args)
+    assert result.exit_code != 0
+    assert "still running" in result.output

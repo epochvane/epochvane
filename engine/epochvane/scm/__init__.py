@@ -1,22 +1,27 @@
 from .git import (
     CHECKPOINT_REF,
+    CONTINUED_REF,
     Checkpoint,
+    ContinuationWorkspaceError,
     FileChange,
     Git,
     GitError,
     LegacyWorkspaceError,
     Workspace,
 )
-from .pull_requests import open_pull_request, pull_request_command
+from .pull_requests import find_change_request, open_pull_request, pull_request_command
 
 __all__ = [
     "CHECKPOINT_REF",
+    "CONTINUED_REF",
     "Checkpoint",
+    "ContinuationWorkspaceError",
     "FileChange",
     "Git",
     "GitError",
     "LegacyWorkspaceError",
     "Workspace",
+    "find_change_request",
     "open_pull_request",
     "pull_request_command",
 ]

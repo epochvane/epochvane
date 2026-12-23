@@ -1,6 +1,7 @@
 import type {
   ProviderEvent,
   ProviderInput,
+  ProviderPersistence,
 } from "@getpaseo/plugin/server/provider";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -58,16 +59,22 @@ class FakeApi {
     },
   ];
   profileQueries: string[] = [];
+  projects = [{ name: "demo", repository: "r", profile: "default" }];
+  runUids: string[] = ["run-1", "run-2", "run-3"];
+  usable: Record<string, boolean> = {};
+  statuses: Record<string, unknown> = {};
+  history: Record<string, RunEvent[]> = {};
   private listener?: (event: RunEvent) => void;
   private seq = 0;
 
   async get<T>(path: string): Promise<T> {
-    if (path === "/projects")
-      return [{ name: "demo", repository: "r", profile: "default" }] as T;
+    if (path === "/projects") return this.projects as T;
     if (path.startsWith("/profiles")) {
       this.profileQueries.push(path);
       return this.profiles as T;
     }
+    const match = /^\/runs\/epochvane\/(run-\d+)$/.exec(path);
+    if (match && this.statuses[match[1]]) return this.statuses[match[1]] as T;
     return this.status as T;
   }
 
@@ -75,15 +82,34 @@ class FakeApi {
     const refused = this.reject?.(path);
     if (refused) throw refused;
     this.posts.push({ path, body });
-    return (path === "/runs" ? RUN : {}) as T;
+    if (path !== "/runs") return {} as T;
+    const uid = this.runUids.shift() ?? `run-${this.posts.length}`;
+    // a created run is not usable until it reaches a terminal phase
+    delete this.usable[uid];
+    return { namespace: "epochvane", uid } as T;
   }
 
   events(
-    _run: unknown,
+    run: unknown,
     options: { signal?: AbortSignal },
     onEvent: (event: RunEvent) => void,
   ): Promise<void> {
     this.listener = onEvent;
+    const uid = uidOf(run);
+    if (this.usable[uid])
+      onEvent({
+        run: uid,
+        seq: 0,
+        at: new Date(0).toISOString(),
+        kind: "phase",
+        message: "Completed",
+        role: null,
+        step: null,
+        data: {},
+      });
+    const history = this.history[uid];
+    if (history && !options.signal?.aborted)
+      for (const event of history) onEvent(event);
     return new Promise((resolve) =>
       options.signal?.addEventListener("abort", () => resolve(), {
         once: true,
@@ -96,10 +122,11 @@ class FakeApi {
     message: string,
     step: string | null = null,
     data = {},
+    run = RUN.uid,
   ): void {
     this.seq += 1;
-    this.listener?.({
-      run: RUN.uid,
+    const event: RunEvent = {
+      run,
       seq: this.seq,
       at: new Date(0).toISOString(),
       kind,
@@ -107,8 +134,18 @@ class FakeApi {
       role: null,
       step,
       data,
-    });
+    };
+    if (kind === "phase" && isTerminal(message)) this.usable[run] = true;
+    if (run !== RUN.uid)
+      (this.history[run] ??= []).push(event);
+    this.listener?.(event);
   }
+}
+
+function uidOf(run: unknown): string {
+  return typeof run === "object" && run !== null && "uid" in run
+    ? String(run.uid)
+    : RUN.uid;
 }
 
 async function started(
@@ -158,6 +195,46 @@ async function started(
     },
   });
   return { api, events, send, connection };
+}
+
+async function startedWithPersistence(
+  persistence: ProviderPersistence | undefined,
+  options: Record<string, string>,
+  deps: Omit<Partial<Parameters<typeof createEpochvaneProvider>[0]>, "api"> & { api?: FakeApi } = {},
+) {
+  const api = deps.api ?? new FakeApi();
+  const events: ProviderEvent[] = [];
+  const { api: _ignored, ...providerDeps } = deps;
+  void _ignored;
+  const provider = createEpochvaneProvider({
+    api: api as unknown as EpochvaneApi,
+    namespace: async () => "epochvane",
+    origin: async () => undefined,
+    stopGraceMs: 50,
+    ...providerDeps,
+    git: async (_cwd, args) => (args[0] === "rev-parse" && args[1] === "HEAD" ? "b".repeat(40) : ""),
+  });
+  const connection = await provider.connect({ versions: [1], capabilities: ["prompt.message"] });
+  connection.onEvent((event) => void events.push(event));
+  const send = async (input: ProviderInput) => {
+    await connection.send(input);
+    await settle();
+  };
+  await send({
+    type: "session.open",
+    requestId: "open",
+    sessionId: "s1",
+    history: "skip",
+    persistence,
+    config: { cwd: "/repo", env: {}, mcpServers: {}, settings: {}, providerOptions: options, persist: true },
+  });
+  const prompt = (id: string) =>
+    send({
+      type: "session.prompt",
+      sessionId: "s1",
+      prompt: { clientMessageId: id, delivery: "auto", input: { type: "message", content: [{ type: "text", text: "Do it" }] } },
+    });
+  return { api, events, send, connection, prompt };
 }
 
 function settle(): Promise<void> {
@@ -647,6 +724,492 @@ test("a chosen model per role is sent with the next run and saved", async () => 
   await choose("r2", { implementerModel: "default" });
   await prompt("m2");
   assert.deepEqual(runModels(), [{ implementer: "big" }, undefined]);
+});
+
+test("a follow-up message after a finished run continues it", async () => {
+  const { api, send, connection } = await started();
+  api.push("phase", "Completed");
+  await settle();
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "Now also add tests" }] },
+    },
+  });
+  const created = () => api.posts.filter((post) => post.path === "/runs");
+  assert.equal(created().length, 2);
+  assert.deepEqual(created()[1].body, {
+    project: "demo",
+    objective: "Now also add tests\n\nContext: this follows an earlier request in the same conversation:\nWrite a report",
+    namespace: "epochvane",
+    continues: "run-1",
+  });
+  api.push("phase", "Completed");
+  await settle();
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m3",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "And docs" }] },
+    },
+  });
+  assert.equal(created().length, 3);
+  assert.deepEqual(
+    created().map((post) => (post.body as { continues?: string }).continues),
+    [undefined, "run-1", "run-2"],
+  );
+  await connection.close();
+});
+
+test("a chat reopened from persistence continues its last run", async () => {
+  const first = await started();
+  first.api.push("phase", "Completed");
+  await settle();
+  await first.send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "Now also add tests" }] },
+    },
+  });
+  const savedEvent = [...first.events].reverse().find(
+    (e) => e.type === "session.persistence",
+  );
+  assert.ok(savedEvent?.type === "session.persistence");
+  await first.connection.close();
+
+  const reopened = await startedWithPersistence(savedEvent.persistence, { project: "demo" });
+  await reopened.prompt("m3");
+  const created = () =>
+    reopened.api.posts.filter((post) => post.path === "/runs");
+  assert.equal(created().length, 1);
+  assert.deepEqual(
+    (created()[0].body as { continues?: string }).continues,
+    "run-2",
+  );
+  await reopened.connection.close();
+});
+
+test("a chat saved without per-run projects still continues its last run", async () => {
+  const api = new FakeApi();
+  const events: ProviderEvent[] = [];
+  const provider = createEpochvaneProvider({
+    api: api as unknown as EpochvaneApi,
+    namespace: async () => "epochvane",
+    origin: async () => undefined,
+  });
+  const connection = await provider.connect({ versions: [1], capabilities: ["prompt.message"] });
+  connection.onEvent((event) => void events.push(event));
+  const send = async (input: ProviderInput) => {
+    await connection.send(input);
+    await settle();
+  };
+  await send({
+    type: "session.open",
+    requestId: "open",
+    sessionId: "s1",
+    history: "skip",
+    persistence: {
+      version: 1,
+      data: { runs: [{ namespace: "epochvane", uid: "run-9" }], project: "demo" },
+    },
+    config: { cwd: "/repo", env: {}, mcpServers: {}, settings: {}, providerOptions: { project: "demo" }, persist: true },
+  });
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: { clientMessageId: "m1", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "Do it" }] } },
+  });
+  const created = api.posts.filter((post) => post.path === "/runs");
+  assert.equal(created.length, 1);
+  assert.deepEqual(
+    (created[0].body as { continues?: string }).continues,
+    "run-9",
+  );
+  await connection.close();
+});
+
+test("a run saved without a project belongs to the chat's saved project after a project switch", async () => {
+  const api = new FakeApi();
+  api.projects = [
+    { name: "demo", repository: "r", profile: "default" },
+    { name: "other", repository: "o", profile: "default" },
+  ];
+  const events: ProviderEvent[] = [];
+  const provider = createEpochvaneProvider({
+    api: api as unknown as EpochvaneApi,
+    namespace: async () => "epochvane",
+    origin: async () => undefined,
+  });
+  const connection = await provider.connect({
+    versions: [1],
+    capabilities: ["prompt.message", "session.configure"],
+  });
+  connection.onEvent((event) => void events.push(event));
+  const send = async (input: ProviderInput) => {
+    await connection.send(input);
+    await settle();
+  };
+  await send({
+    type: "session.open",
+    requestId: "open",
+    sessionId: "s1",
+    history: "skip",
+    persistence: {
+      version: 1,
+      data: { runs: [{ namespace: "epochvane", uid: "run-9" }], project: "demo" },
+    },
+    config: { cwd: "/repo", env: {}, mcpServers: {}, settings: {}, providerOptions: { project: "other" }, persist: true },
+  });
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: { clientMessageId: "m1", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "Do it" }] } },
+  });
+  const created = api.posts.filter((post) => post.path === "/runs");
+  assert.equal(created.length, 1);
+  assert.deepEqual(
+    (created[0].body as { project: string; continues?: string }),
+    { project: "other", objective: "Do it", namespace: "epochvane" },
+  );
+  await connection.close();
+});
+
+test("a new chat starts fresh and a project switch starts fresh there too", async () => {
+  const api = new FakeApi();
+  api.projects = [
+    { name: "demo", repository: "r", profile: "default" },
+    { name: "other", repository: "o", profile: "default" },
+  ];
+  const events: ProviderEvent[] = [];
+  const provider = createEpochvaneProvider({
+    api: api as unknown as EpochvaneApi,
+    namespace: async () => "epochvane",
+    origin: async () => undefined,
+  });
+  const connection = await provider.connect({
+    versions: [1],
+    capabilities: ["prompt.message", "session.configure"],
+  });
+  connection.onEvent((event) => void events.push(event));
+  const send = async (input: ProviderInput) => {
+    await connection.send(input);
+    await settle();
+  };
+  const open = (id: string, project: string) =>
+    send({
+      type: "session.open",
+      requestId: `open-${id}`,
+      sessionId: id,
+      history: "skip",
+      config: { cwd: "/repo", env: {}, mcpServers: {}, settings: {}, providerOptions: { project }, persist: true },
+    });
+  const prompt = (id: string, messageId: string) =>
+    send({
+      type: "session.prompt",
+      sessionId: id,
+      prompt: { clientMessageId: messageId, delivery: "auto", input: { type: "message", content: [{ type: "text", text: "Do it" }] } },
+    });
+
+  const complete = async () => {
+    api.push("phase", "Completed");
+    await settle();
+  };
+  await open("s1", "demo");
+  await prompt("s1", "m1");
+  await complete();
+  await open("s2", "demo");
+  await prompt("s2", "n1");
+  const created = () =>
+    api.posts.filter((post) => post.path === "/runs");
+  assert.deepEqual(
+    created().map((post) => (post.body as { continues?: string }).continues),
+    [undefined, undefined],
+  );
+
+  await complete();
+  await send({
+    type: "session.configure",
+    requestId: "c1",
+    sessionId: "s1",
+    changes: { providerOptions: { project: "other" } },
+  });
+  await prompt("s1", "m2");
+  assert.equal(
+    (created()[2].body as { project: string; continues?: string }).project,
+    "other",
+  );
+  assert.equal(
+    (created()[2].body as { continues?: string }).continues,
+    undefined,
+  );
+  await complete();
+  await send({
+    type: "session.configure",
+    requestId: "c2",
+    sessionId: "s1",
+    changes: { providerOptions: { project: "demo" } },
+  });
+  await prompt("s1", "m3");
+  assert.equal(
+    (created()[3].body as { project: string; continues?: string }).project,
+    "demo",
+  );
+  assert.equal(
+    (created()[3].body as { continues?: string }).continues,
+    "run-1",
+  );
+  await connection.close();
+});
+
+test("a follow-up skips a run whose workspace setup failed and builds on the one before", async () => {
+  const api = new FakeApi();
+  const events: ProviderEvent[] = [];
+  const provider = createEpochvaneProvider({
+    api: api as unknown as EpochvaneApi,
+    namespace: async () => "epochvane",
+    origin: async () => undefined,
+    stopGraceMs: 50,
+    git: async (_cwd, args) => (args[0] === "rev-parse" && args[1] === "HEAD" ? "b".repeat(40) : ""),
+  });
+  const connection = await provider.connect({ versions: [1], capabilities: ["prompt.message"] });
+  connection.onEvent((event) => void events.push(event));
+  const send = async (input: ProviderInput) => {
+    await connection.send(input);
+    await settle();
+  };
+  await send({
+    type: "session.open",
+    requestId: "open",
+    sessionId: "s1",
+    history: "skip",
+    config: { cwd: "/repo", env: {}, mcpServers: {}, settings: {}, providerOptions: { project: "demo" }, persist: true },
+  });
+  const prompt = (id: string) =>
+    send({
+      type: "session.prompt",
+      sessionId: "s1",
+      prompt: { clientMessageId: id, delivery: "auto", input: { type: "message", content: [{ type: "text", text: "Do it" }] } },
+    });
+
+  await prompt("m1"); // run-1
+  api.push("phase", "Completed");
+  await settle();
+  await prompt("m2"); // run-2, its workspace setup fails
+  api.usable["run-2"] = true;
+  api.push("agent.failed", "continuing the parent run failed: refuse to build on it", "continue_workspace");
+  api.push("phase", "Failed");
+  await settle();
+  await prompt("m3"); // run-3 must build on run-1
+  const created = () => api.posts.filter((post) => post.path === "/runs");
+  assert.equal(created().length, 3);
+  assert.deepEqual(
+    created().map((post) => (post.body as { continues?: string }).continues),
+    [undefined, "run-1", "run-1"],
+  );
+
+  // the setup failure survives a reopen: run-2 is still skipped even when it is not the latest run
+  const savedEvent = [...events].reverse().find((e) => e.type === "session.persistence");
+  assert.ok(savedEvent?.type === "session.persistence");
+  await connection.close();
+
+  const api2 = new FakeApi();
+  for (const uid of ["run-1", "run-2", "run-3"]) {
+    api2.statuses[uid] = { phase: "Failed", pendingDecision: null, publication: null };
+    if (uid === "run-1")
+      api2.history[uid] = [
+        { run: uid, seq: 1, at: new Date(0).toISOString(), kind: "phase", message: "Completed", role: null, step: null, data: {} },
+      ];
+    if (uid === "run-2")
+      api2.history[uid] = [
+        { run: uid, seq: 1, at: new Date(0).toISOString(), kind: "agent.failed", message: "continuing the parent run failed: refuse to build on it", role: null, step: "continue_workspace", data: {} },
+        { run: uid, seq: 2, at: new Date(0).toISOString(), kind: "phase", message: "Failed", role: null, step: null, data: {} },
+      ];
+  }
+  const events2: ProviderEvent[] = [];
+  const provider2 = createEpochvaneProvider({
+    api: api2 as unknown as EpochvaneApi,
+    namespace: async () => "epochvane",
+    origin: async () => undefined,
+    stopGraceMs: 50,
+    git: async (_cwd, args) => (args[0] === "rev-parse" && args[1] === "HEAD" ? "b".repeat(40) : ""),
+  });
+  const connection2 = await provider2.connect({ versions: [1], capabilities: ["prompt.message"] });
+  connection2.onEvent((event) => void events2.push(event));
+  const send2 = async (input: ProviderInput) => {
+    await connection2.send(input);
+    await settle();
+  };
+  await send2({
+    type: "session.open",
+    requestId: "open-2",
+    sessionId: "s1",
+    history: "skip",
+    persistence: savedEvent.persistence,
+    config: { cwd: "/repo", env: {}, mcpServers: {}, settings: {}, providerOptions: { project: "demo" }, persist: true },
+  });
+  await send2({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m4",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "Do it again" }] },
+    },
+  });
+  const created2 = api2.posts.filter((post) => post.path === "/runs");
+  assert.equal(created2.length, 1);
+  assert.deepEqual(
+    (created2[0].body as { continues?: string }).continues,
+    "run-3",
+  );
+
+  // and when the setup-failed run is the latest one, the follow-up builds on the run before it
+  const savedEvent2 = [...events2].reverse().find((e) => e.type === "session.persistence");
+  assert.ok(savedEvent2?.type === "session.persistence");
+  await connection2.close();
+
+  const api3 = new FakeApi();
+  for (const uid of ["run-1", "run-2"]) {
+    api3.statuses[uid] = { phase: "Failed", pendingDecision: null, publication: null };
+    if (uid === "run-1")
+      api3.history[uid] = [
+        { run: uid, seq: 1, at: new Date(0).toISOString(), kind: "phase", message: "Completed", role: null, step: null, data: {} },
+      ];
+    if (uid === "run-2")
+      api3.history[uid] = [
+        { run: uid, seq: 1, at: new Date(0).toISOString(), kind: "agent.failed", message: "continuing the parent run failed: refuse to build on it", role: null, step: "continue_workspace", data: {} },
+        { run: uid, seq: 2, at: new Date(0).toISOString(), kind: "phase", message: "Failed", role: null, step: null, data: {} },
+      ];
+  }
+  const events3: ProviderEvent[] = [];
+  const provider3 = createEpochvaneProvider({
+    api: api3 as unknown as EpochvaneApi,
+    namespace: async () => "epochvane",
+    origin: async () => undefined,
+    stopGraceMs: 50,
+    git: async (_cwd, args) => (args[0] === "rev-parse" && args[1] === "HEAD" ? "b".repeat(40) : ""),
+  });
+  const connection3 = await provider3.connect({ versions: [1], capabilities: ["prompt.message"] });
+  connection3.onEvent((event) => void events3.push(event));
+  const send3 = async (input: ProviderInput) => {
+    await connection3.send(input);
+    await settle();
+  };
+  await send3({
+    type: "session.open",
+    requestId: "open-3",
+    sessionId: "s1",
+    history: "skip",
+    persistence: savedEvent2.persistence,
+    config: { cwd: "/repo", env: {}, mcpServers: {}, settings: {}, providerOptions: { project: "demo" }, persist: true },
+  });
+  await send3({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m5",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "Do it again" }] },
+    },
+  });
+  const created3 = api3.posts.filter((post) => post.path === "/runs");
+  assert.equal(created3.length, 1);
+  assert.deepEqual(
+    (created3[0].body as { continues?: string }).continues,
+    "run-1",
+  );
+  await connection3.close();
+});
+
+test("a continuing run retries a 409 from a still-closing parent", async () => {
+  const api = new FakeApi();
+  let attempts = 0;
+  api.reject = (path) => {
+    if (path !== "/runs") return undefined;
+    attempts += 1;
+    return attempts < 2 ? new ApiError("run run-1 is still running", 409) : undefined;
+  };
+  const chat = await startedWithPersistence(
+    {
+      version: 1,
+      data: { runs: [{ namespace: "epochvane", uid: "run-1", project: "demo" }], project: "demo" },
+    },
+    { project: "demo" },
+    { api, continueRetryMs: 10 },
+  );
+  await chat.prompt("m1");
+  await settle();
+  const created = api.posts.filter((post) => post.path === "/runs");
+  assert.equal(created.length, 1);
+  assert.equal(attempts, 2);
+  assert.deepEqual(
+    (created[0].body as { continues?: string }).continues,
+    "run-1",
+  );
+  await chat.connection.close();
+});
+
+test("a refused continuing run reports the engine's message and records no run", async () => {
+  const refuse = (error: Error) => {
+    const api = new FakeApi();
+    api.reject = () => error;
+    return startedWithPersistence(
+      {
+        version: 1,
+        data: { runs: [{ namespace: "epochvane", uid: "run-1", project: "demo" }], project: "demo" },
+      },
+      { project: "demo" },
+      { api, continueRetryMs: 10 },
+    ).then(async (chat) => {
+      await chat.prompt("m1");
+      await settle();
+      const result = chat.events.find(
+        (e) => e.type === "session.prompt_result" && e.sessionId === "s1",
+      );
+      assert.ok(result?.type === "session.prompt_result");
+      assert.equal(result.result.type, "failed");
+      assert.equal(result.result.error.message, error.message);
+      assert.equal(api.posts.filter((post) => post.path === "/runs").length, 0);
+      for (const event of chat.events) {
+        if (event.type !== "session.persistence") continue;
+        const runs = (event.persistence.data as { runs?: unknown[] }).runs;
+        assert.deepEqual(runs, [
+          { namespace: "epochvane", uid: "run-1", project: "demo" },
+        ]);
+      }
+      await chat.connection.close();
+    });
+  };
+  await refuse(new ApiError("run run-1 is still running", 409));
+  await refuse(new ApiError("unknown run", 422));
+});
+
+test("a message during an active run still guides it and creates no run", async () => {
+  const { api, send, connection } = await started();
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "Be brief" }] },
+    },
+  });
+  const created = api.posts.filter((post) => post.path === "/runs");
+  assert.equal(created.length, 1);
+  assert.deepEqual(api.posts.at(-1), {
+    path: `${PATH}/messages`,
+    body: { text: "Be brief", interrupt: false, clientMessageId: "m2" },
+  });
+  await connection.close();
 });
 
 test("a model the profile does not permit is refused, and a profile change drops stale choices", async () => {
