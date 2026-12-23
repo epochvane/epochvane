@@ -5,7 +5,7 @@ from epochvane.agents import PlannedTask, Review, TaskResult, Validation
 from epochvane.resolution import RunSnapshot
 from epochvane.resources.base import Model
 from epochvane.runtimes import FailureKind
-from epochvane.scm import Workspace
+from epochvane.scm import FileChange, Workspace
 
 GateKind = Literal["approval", "failure", "budget"]
 
@@ -102,3 +102,24 @@ class TaskInput(StepInput):
 
 class ReviewInput(StepInput):
     validation: Validation
+
+
+class PublishInput(StepInput):
+    pull_request: bool = False
+
+
+class FinishInput(StepInput):
+    summary: str = ""
+
+
+class RouteInput(StepInput):
+    message: str
+    summary: str = ""
+    plan: str = ""
+    files: tuple[str, ...] = ()
+    client_message_id: str | None = None
+
+
+class Closing(Model):
+    message: str
+    files: tuple[FileChange, ...] = ()

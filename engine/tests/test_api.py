@@ -148,6 +148,20 @@ async def test_create_decide_and_list_run(api):
     listed = {r["uid"]: r for r in (await api.get("/runs")).json()}
     assert listed[run["uid"]]["name"] == run["name"]
     assert listed[run["uid"]]["project"] == "platform-ops"
+    assert listed[run["uid"]]["status"]["phase"] == "Rejected"
+
+
+async def test_listed_finished_run_reports_its_phase(api):
+    run = (await api.post("/runs", json={"project": "platform-ops", "objective": "Do it"})).json()
+    path = f"/runs/{run['namespace']}/{run['uid']}"
+    assert await pending_decision(api, path) == "plan-1"
+    assert (await api.post(f"{path}/stop")).status_code == 202
+    await wait_for_phase(api, path, "Stopped")
+
+    listed = {r["uid"]: r for r in (await api.get("/runs")).json()}
+    assert listed[run["uid"]]["execution"] == "COMPLETED"
+    assert listed[run["uid"]]["status"] is not None
+    assert listed[run["uid"]]["status"]["phase"] == "Stopped"
 
 
 async def test_unknown_project_is_unprocessable(api):

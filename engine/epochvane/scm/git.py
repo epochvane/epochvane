@@ -222,6 +222,10 @@ class Git:
         await self._stage(workspace)
         return await self._run(workspace, "diff", "--cached", workspace.base)
 
+    async def changes(self, workspace: Workspace) -> tuple[FileChange, ...]:
+        await self._stage(workspace)
+        return _changes(await self._run(workspace, "diff", "--cached", "--numstat", workspace.base))
+
     async def commit(self, workspace: Workspace, message: str) -> str | None:
         await self._stage(workspace)
         if not await self._run(workspace, "status", "--porcelain"):
@@ -232,6 +236,9 @@ class Git:
     async def unpublished(self, workspace: Workspace) -> str | None:
         head = (await self._run(workspace, "rev-parse", "HEAD")).strip()
         return None if head == workspace.base else head
+
+    async def branch_pushed(self, workspace: Workspace) -> bool:
+        return await self._has_ref(workspace, f"origin/{workspace.branch}")
 
     async def push(self, workspace: Workspace) -> None:
         await self._run(

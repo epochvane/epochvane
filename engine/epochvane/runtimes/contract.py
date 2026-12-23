@@ -148,9 +148,18 @@ class AgentRequest:
 
 
 @dataclass(frozen=True)
+class AgentUsage:
+    input: int = 0
+    output: int = 0
+    cache_read: int = 0
+    cache_write: int = 0
+
+
+@dataclass(frozen=True)
 class AgentReply:
     text: str
     session_id: str | None = None
+    usage: AgentUsage | None = None
 
 
 class RuntimeAdapter(Protocol):

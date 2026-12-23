@@ -9,6 +9,7 @@ import pytest
 from epochvane.resources.models import AgentModelSpec, ModelProviderSpec
 from epochvane.runtimes import (
     AgentRequest,
+    AgentUsage,
     FailureKind,
     Liveness,
     OpenCodeRuntime,
@@ -54,6 +55,41 @@ def test_reply_is_text_of_final_step():
     )
     assert reply.text == "done now"
     assert reply.session_id == "ses_1"
+
+
+def test_usage_is_summed_over_step_finish_events():
+    reply = parse_events(
+        events(
+            {"type": "step_start"},
+            {"type": "text", "part": {"text": "first"}},
+            {
+                "type": "step_finish",
+                "part": {
+                    "tokens": {
+                        "input": 10,
+                        "output": 5,
+                        "reasoning": 2,
+                        "cache": {"read": 3, "write": 1},
+                    }
+                },
+            },
+            {"type": "step_start"},
+            {"type": "text", "part": {"text": "done"}},
+            {
+                "type": "step_finish",
+                "part": {
+                    "tokens": {"input": 1, "output": "bad", "reasoning": 3, "cache": {"read": 4}}
+                },
+            },
+        )
+    )
+    assert reply.text == "done"
+    assert reply.usage == AgentUsage(input=11, output=10, cache_read=7, cache_write=1)
+
+
+def test_usage_is_none_without_tokens():
+    reply = parse_events(events({"type": "step_start"}, {"type": "text", "part": {"text": "done"}}))
+    assert reply.usage is None
 
 
 @pytest.mark.parametrize(

@@ -20,6 +20,7 @@ from .contract import (
     AgentActivity,
     AgentReply,
     AgentRequest,
+    AgentUsage,
     FailureKind,
     RuntimeFailure,
     Shell,
@@ -106,7 +107,7 @@ class ClaudeCodeRuntime:
             raise trace.failed(result.exit_code, result.stderr, diagnostic)
         if not trace.reply:
             raise trace.failure("claude produced no reply", FailureKind.EMPTY_REPLY, diagnostic)
-        return AgentReply(text=trace.reply, session_id=trace.session)
+        return AgentReply(text=trace.reply, session_id=trace.session, usage=trace.usage)
 
     def _env(self, request: AgentRequest, sandbox: Sandbox) -> dict[str, str]:
         env = {
@@ -133,6 +134,7 @@ class Trace:
     """Folds Claude Code's stream-json events into the reply, the session and what went wrong."""
 
     def __init__(self, session: str | None = None) -> None:
+        self.usage: AgentUsage | None = None
         self.session = session
         self.types: deque[str] = deque(maxlen=12)
         self.error: str | None = None
@@ -223,6 +225,14 @@ class Trace:
             return
         if isinstance(text, str):
             self._result = text
+        if isinstance(event.get("usage"), dict):
+            usage = event["usage"]
+            self.usage = AgentUsage(
+                input=_int(usage.get("input_tokens")),
+                output=_int(usage.get("output_tokens")),
+                cache_read=_int(usage.get("cache_read_input_tokens")),
+                cache_write=_int(usage.get("cache_creation_input_tokens")),
+            )
 
     def failed(self, exit_code: int | None, stderr: str, diagnostic: str) -> RuntimeFailure:
         reason = self.error or f"claude exited {exit_code}"
@@ -347,6 +357,10 @@ def _content(event: dict[str, Any]) -> list[dict[str, Any]]:
     return (
         [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
     )
+
+
+def _int(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 def _epoch(value: Any) -> float | None:

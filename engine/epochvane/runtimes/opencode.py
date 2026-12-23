@@ -10,6 +10,7 @@ from .contract import (
     AgentActivity,
     AgentReply,
     AgentRequest,
+    AgentUsage,
     FailureKind,
     RuntimeFailure,
     Shell,
@@ -99,7 +100,7 @@ class OpenCodeRuntime:
             raise trace.failure(message, FailureKind.RUNTIME_CRASH, diagnostic)
         if not trace.reply:
             raise trace.failure(trace.empty_reason(), FailureKind.EMPTY_REPLY, diagnostic)
-        return AgentReply(text=trace.reply, session_id=trace.session)
+        return AgentReply(text=trace.reply, session_id=trace.session, usage=trace.usage)
 
 
 def _elapsed(request: AgentRequest) -> float:
@@ -203,11 +204,12 @@ def parse_events(stream: str) -> AgentReply:
         raise trace.failure(f"opencode error: {trace.errors[-1]}", FailureKind.MODEL_ERROR, "")
     if not trace.reply:
         raise trace.failure(trace.empty_reason(), FailureKind.EMPTY_REPLY, "")
-    return AgentReply(text=trace.reply, session_id=trace.session)
+    return AgentReply(text=trace.reply, session_id=trace.session, usage=trace.usage)
 
 
 class Trace:
     def __init__(self, session: str | None = None) -> None:
+        self.usage: AgentUsage | None = None
         self.session = session
         self.types: deque[str] = deque(maxlen=12)
         self.errors: list[str] = []
@@ -241,6 +243,18 @@ class Trace:
                 self._texts.append(part.get("text", ""))
             case "step_finish":
                 self.finish = part.get("reason") or self.finish
+                if isinstance(part.get("tokens"), dict):
+                    tokens = part["tokens"]
+                    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+                    current = self.usage or AgentUsage()
+                    self.usage = AgentUsage(
+                        input=current.input + _int(tokens.get("input")),
+                        output=current.output
+                        + _int(tokens.get("output"))
+                        + _int(tokens.get("reasoning")),
+                        cache_read=current.cache_read + _int(cache.get("read")),
+                        cache_write=current.cache_write + _int(cache.get("write")),
+                    )
             case "error":
                 error = event.get("error")
                 if not isinstance(error, dict):
@@ -273,6 +287,10 @@ class Trace:
         if tail := stderr[-STDERR_TAIL:].strip():
             lines.append(f"stderr (tail):\n{tail}")
         return "\n".join(lines)
+
+
+def _int(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 def _decode(line: str) -> dict[str, Any] | None:

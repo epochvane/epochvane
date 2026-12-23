@@ -5,6 +5,8 @@ from epochvane.resources.base import Model
 
 EventKind = Literal[
     "request",
+    "chat.message",
+    "chat.reply",
     "guidance",
     "interrupted",
     "phase",
@@ -20,8 +22,10 @@ EventKind = Literal[
     "validation",
     "review",
     "publication",
+    "closing",
     "checkpoint",
     "takeover",
+    "usage",
 ]
 
 

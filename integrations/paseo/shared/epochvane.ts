@@ -54,20 +54,29 @@ export const pendingDecision = z.object({
 });
 export type PendingDecision = z.infer<typeof pendingDecision>;
 
+export const publication = z.object({
+  branch: z.string(),
+  pushed: z.boolean(),
+  url: z.string().nullable(),
+  error: z.string().nullish(),
+});
+export type Publication = z.infer<typeof publication>;
+
 export const runStatus = z.object({
   phase: z.string(),
   pendingDecision: pendingDecision.nullable(),
   failure: failure.nullish(),
-  publication: z
-    .object({
-      branch: z.string(),
-      pushed: z.boolean(),
-      url: z.string().nullable(),
-      error: z.string().nullish(),
-    })
-    .nullable(),
+  publication: publication.nullable(),
 });
 export type RunStatus = z.infer<typeof runStatus>;
+
+export const routeReply = z.object({
+  kind: z.enum(["answer", "publish", "change", "work"]),
+  reply: z.string().min(1),
+  pullRequest: z.boolean().default(false),
+  error: z.string().nullish(),
+});
+export type RouteReply = z.infer<typeof routeReply>;
 
 export const runEvent = z.object({
   run: z.string(),

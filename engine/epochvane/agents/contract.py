@@ -1,3 +1,7 @@
+from typing import Literal
+
+from pydantic import Field
+
 from epochvane.resources.base import Model
 
 
@@ -35,3 +39,12 @@ class Review(Model):
     approved: bool
     summary: str
     issues: tuple[str, ...] = ()
+
+
+RouteKind = Literal["answer", "publish", "change", "work"]
+
+
+class Route(Model):
+    kind: RouteKind
+    reply: str = Field(min_length=1)
+    pull_request: bool = False
