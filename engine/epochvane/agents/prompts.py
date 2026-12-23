@@ -1,6 +1,6 @@
 from epochvane.resolution import RunSnapshot
 
-from .contract import PlannedTask, Validation
+from .contract import Plan, PlannedTask, Validation
 
 _PLAN_FORMAT = """Respond with only a JSON object:
 {"summary": "<one paragraph>", "tasks": [{"title": "<short>", "instructions": "<detailed>",
@@ -16,6 +16,19 @@ _REVIEW_FORMAT = """Respond with only a JSON object:
 Approve only if the change fully meets the objective and all operator guidance, and validation
 passed."""
 
+
+_ROUTE_FORMAT = """Respond with only a JSON object:
+{"kind": "answer|publish|change|work", "reply": "<text shown to the user>",
+ "pullRequest": true|false}
+answer: a question about the work; reply is the full answer.
+publish: the user only wants to commit, push or open a pull or merge request; set pullRequest to
+true only if they want a pull or merge request; reply is one short sentence such as
+'Pushing the branch and opening a PR.'
+change: one small, clear change that needs no plan; reply is one short sentence saying what you
+will do.
+work: anything larger or unclear; reply is one short sentence.
+If the user wants changes as well as publishing, choose change or work and say in the reply that
+they can ask to push afterwards."""
 
 _GUIDANCE = "Operator guidance (follow all of it; later notes override earlier ones):"
 
@@ -47,6 +60,41 @@ def planner_prompt(snapshot: RunSnapshot, guidance: tuple[str, ...] = ()) -> str
             _PLAN_FORMAT,
         ]
     )
+
+
+def route_prompt(
+    snapshot: RunSnapshot, message: str, summary: str, plan: str, files: tuple[str, ...]
+) -> str:
+    parts = [
+        "You are the architect in a chat about finished work. "
+        "The working directory holds the work. Read files only if you need them to answer; "
+        "do not modify anything.",
+        f"Project: {snapshot.project_name}",
+    ]
+    if summary:
+        parts.append(f"What the run did:\n{summary[:4000]}")
+    if plan:
+        parts.append(f"Its plan:\n{plan[:4000]}")
+    if files:
+        listing = "\n".join(f"- {path}" for path in files[:50])
+        if len(files) > 50:
+            listing += f"\n... and {len(files) - 50} more"
+        parts.append(f"Changed files:\n{listing}")
+    if snapshot.project.context.exclude:
+        parts.append(f"Never read or modify: {', '.join(snapshot.project.context.exclude)}")
+    parts.append(f"The user now says:\n{message.strip()}")
+    parts.append(_ROUTE_FORMAT)
+    return "\n\n".join(parts)
+
+
+def direct_plan(objective: str) -> Plan:
+    title = next(iter(objective.strip().splitlines()), "")[:80] or "Make the change"
+    task = PlannedTask(
+        id="task-01",
+        title=title,
+        instructions="Make the change the objective asks for, and nothing beyond it.",
+    )
+    return Plan(summary=title, tasks=(task,))
 
 
 def implementer_prompt(

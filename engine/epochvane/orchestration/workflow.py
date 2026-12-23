@@ -17,6 +17,7 @@ with workflow.unsafe.imports_passed_through():
         Review,
         TaskResult,
         Validation,
+        direct_plan,
         feedback_task,
         repair_task,
         takeover_task,
@@ -29,8 +30,10 @@ with workflow.unsafe.imports_passed_through():
 
     from .activities import AGENT_TIMEOUT
     from .contract import (
+        Closing,
         Decision,
         Failure,
+        FinishInput,
         GateKind,
         Guidance,
         PendingDecision,
@@ -51,6 +54,8 @@ PLAN_EVENTS = "plan-events"
 TAKEOVER_OR_ASK = "takeover-or-ask"
 CONTINUES = "continues"
 CONTINUATION_FAILURES = "continuation-failures"
+ON_REQUEST = "publish-on-request"
+SKIP_PLANNING = "skip-planning"
 
 _RETRY = RetryPolicy(maximum_attempts=3)
 _AGENT_RETRY = RetryPolicy(
@@ -106,7 +111,12 @@ class AgentRunWorkflow:
     async def run(self, snapshot: RunSnapshot) -> RunStatus:
         self._run = snapshot.uid
         self._update(snapshot_digest=snapshot.digest)
-        await self._emit("request", snapshot.run.objective)
+        data = (
+            {"clientMessageId": snapshot.run.client_message_id}
+            if snapshot.run.client_message_id
+            else None
+        )
+        await self._emit("request", snapshot.run.objective, data=data)
         try:
             status = await self._execute(snapshot)
         except _Abandoned:
@@ -166,6 +176,18 @@ class AgentRunWorkflow:
                 return await self._enter(Phase.FAILED)
             if snapshot.approvals.push == "Denied":
                 return await self._enter(Phase.COMPLETED)
+            if snapshot.approvals.push == "OnRequest" and workflow.patched(ON_REQUEST):
+                unheard = self._guidance[max(heard, self._guided) :]
+                if not unheard:
+                    finished = await self._finish(step, plan, review)
+                    if finished is not None:
+                        return finished
+                    unheard = self._guidance[max(heard, self._guided) :]
+                self._gates["publish"] = self._gates.get("publish", 0) + 1
+                await self._enter(Phase.IMPLEMENTING)
+                notes = tuple(g.text for g in unheard)
+                await self._implement(step, feedback_task(self._gates["publish"], notes))
+                continue
             verdict = await self._gate("publish", snapshot.approvals.push, review.summary, heard)
             if verdict is Verdict.APPROVED:
                 break
@@ -188,7 +210,27 @@ class AgentRunWorkflow:
         await self._emit("publication", publication.url or publication.branch)
         return await self._enter(Phase.COMPLETED)
 
+    async def _finish(self, step: StepInput, plan: Plan, review: Review) -> RunStatus | None:
+        seen = len(self._guidance)
+        summary = review.summary if REVIEWER in step.snapshot.roles else plan.summary
+        finish_input = FinishInput(**dict(step), summary=summary)
+        try:
+            closing = await self._activity("finish", finish_input, Closing, _SHORT)
+        except ActivityError as error:
+            return await self._fail(failure_of(error, "finish", None, None))
+        if len(self._guidance) > seen:
+            return None
+        files = [file.model_dump(mode="json", by_alias=True) for file in closing.files]
+        await self._emit("closing", closing.message, data={"files": files})
+        return await self._enter(Phase.COMPLETED)
+
     async def _agree_plan(self, step: StepInput) -> Plan | None:
+        snapshot = step.snapshot
+        direct = snapshot.run.skip_planning and snapshot.approvals.plan == "NotRequired"
+        if direct and workflow.patched(SKIP_PLANNING):
+            plan = direct_plan(snapshot.run.objective)
+            self._update(plan_revision=1, total_tasks=len(plan.tasks))
+            return plan
         while True:
             if self.status().plan_revision:
                 await self._enter(Phase.PLANNING)

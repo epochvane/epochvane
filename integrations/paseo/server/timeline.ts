@@ -14,6 +14,7 @@ const PHASE_NOTES: Record<string, string> = {
 export const FOLLOW_UP = "\n\nContext: this follows an earlier request in the same conversation:\n";
 
 export function timelineItem(event: RunEvent): ProviderTimelineItem | null {
+  if (event.step === "route" && event.kind.startsWith("agent.")) return null;
   const id = `${event.run}-${event.seq}`;
   switch (event.kind) {
     case "request":
@@ -22,12 +23,18 @@ export function timelineItem(event: RunEvent): ProviderTimelineItem | null {
         id: requestId(event.run),
         text: event.message.split(FOLLOW_UP)[0],
       };
-    case "guidance": {
+    case "guidance":
+    case "chat.message": {
       const clientMessageId = event.data.clientMessageId;
       const key = typeof clientMessageId === "string" ? clientMessageId : id;
       return { type: "user_message", id: guidanceId(key), text: event.message };
     }
+    case "closing":
+    case "chat.reply":
+      return { type: "assistant_message", id, text: event.message };
     case "agent.text":
+      if ((event.role === "planner" || event.role === "reviewer") && structured(event.message))
+        return null;
       return { type: "assistant_message", id, text: event.message };
     case "agent.tool":
       return toolCall(id, event);
@@ -72,6 +79,23 @@ export function requestId(run: string): string {
 
 export function guidanceId(clientMessageId: string): string {
   return `guidance-${clientMessageId}`;
+}
+
+function structured(text: string): boolean {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start === -1 || end <= start) return false;
+  try {
+    const parsed: unknown = JSON.parse(text.slice(start, end + 1));
+    return (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      ("summary" in parsed || "kind" in parsed)
+    );
+  } catch {
+    return false;
+  }
 }
 
 function phase(id: string, value: string): ProviderTimelineItem | null {

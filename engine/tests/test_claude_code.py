@@ -8,7 +8,13 @@ from pydantic import ValidationError
 
 from epochvane.orchestration.failures import classify
 from epochvane.resources.models import AgentModelSpec, ModelProviderSpec
-from epochvane.runtimes import AgentRequest, ClaudeCodeRuntime, FailureKind, RuntimeFailure
+from epochvane.runtimes import (
+    AgentRequest,
+    AgentUsage,
+    ClaudeCodeRuntime,
+    FailureKind,
+    RuntimeFailure,
+)
 from epochvane.runtimes.claude_code import Trace, unified_diff
 from epochvane.sandboxes import ExecResult, Sandbox
 
@@ -134,6 +140,23 @@ async def test_runs_claude_headless_with_the_subscription_token():
     assert env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
     assert seen == [("tool", "edit calc.go"), ("tool", "bash Run the tests"), ("text", "All done.")]
     assert "sk-ant" not in repr(request)
+
+
+async def test_usage_comes_from_the_result_event():
+    stream = lines(
+        INIT,
+        {
+            **finished("All done."),
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "cache_read_input_tokens": 3,
+                "cache_creation_input_tokens": 1,
+            },
+        },
+    )
+    reply = await run(stream)
+    assert reply.usage == AgentUsage(input=10, output=5, cache_read=3, cache_write=1)
 
 
 async def test_read_only_roles_get_no_edits_or_shell_and_resume_their_session():

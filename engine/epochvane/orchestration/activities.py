@@ -14,15 +14,18 @@ from temporalio.exceptions import ApplicationError
 from epochvane.agents import (
     Plan,
     Review,
+    Route,
     TaskResult,
     Validation,
     continuation_prompt,
     implementer_prompt,
     parse_plan,
     parse_review,
+    parse_route,
     planner_prompt,
     resumed_prompt,
     reviewer_prompt,
+    route_prompt,
     steered_prompt,
 )
 from epochvane.config.secrets import EnvSecretResolver, SecretResolver
@@ -39,6 +42,7 @@ from epochvane.resolution import (
 from epochvane.runtimes import (
     AgentActivity,
     AgentRequest,
+    AgentUsage,
     FailureKind,
     Liveness,
     RuntimeAdapter,
@@ -58,7 +62,17 @@ from epochvane.scm import (
     open_pull_request,
 )
 
-from .contract import Publication, ReviewInput, StepInput, TaskInput
+from .closing import closing_message
+from .contract import (
+    Closing,
+    FinishInput,
+    Publication,
+    PublishInput,
+    ReviewInput,
+    RouteInput,
+    StepInput,
+    TaskInput,
+)
 from .failures import AgentFailure, classify
 
 AGENT_TIMEOUT = timedelta(hours=24)
@@ -68,6 +82,12 @@ QUIET_NOTICE = timedelta(minutes=2)
 PARTIAL_LIMIT = 2000
 INVALID_REPLY_LIMIT = 3
 SESSION_MARKER = ".epochvane-session"
+WORKSPACE_GONE = "epochvane.workspace_gone"
+PUBLISH_FAILED = "epochvane.publish_failed"
+ROUTE_FALLBACK = (
+    "I could not work out what kind of request this is, so I am treating it "
+    "as new work and planning it."
+)
 _SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 
 type _Activity[A, R] = Callable[["RunActivities", A], Awaitable[R]]
@@ -153,6 +173,33 @@ class RunActivities:
         prompt = planner_prompt(step.snapshot, step.guidance)
         return await self._agent(step, PLANNER, "plan", prompt, parse_plan)
 
+    @activity.defn(name="route")
+    @_recoverable(PLANNER)
+    async def route(self, request: RouteInput) -> Route:
+        prompt = route_prompt(
+            request.snapshot, request.message, request.summary, request.plan, request.files
+        )
+        route = await self._agent(
+            request,
+            PLANNER,
+            "route",
+            prompt,
+            parse_route,
+            state_key=_route_state_key(request.client_message_id),
+        )
+        await self._store_route_message(request)
+        await self._emit(request, "chat.reply", route.reply, PLANNER, "route")
+        return route
+
+    @activity.defn(name="route_fallback")
+    async def route_fallback(self, request: RouteInput) -> None:
+        await self._store_route_message(request)
+        await self._emit(request, "chat.reply", ROUTE_FALLBACK, PLANNER, "route")
+
+    async def _store_route_message(self, request: RouteInput) -> None:
+        data = {"clientMessageId": request.client_message_id}
+        await self._emit(request, "chat.message", request.message, step_name="route", data=data)
+
     @activity.defn(name="implement")
     @_recoverable(IMPLEMENTER)
     async def implement(self, task_input: TaskInput) -> TaskResult:
@@ -223,8 +270,7 @@ class RunActivities:
         await self._emit(review_input, "review", f"{verdict}: {review.summary}", role=REVIEWER)
         return review
 
-    @activity.defn(name="publish")
-    async def publish(self, step: StepInput) -> Publication:
+    async def _commit(self, step: StepInput) -> str | None:
         snapshot, workspace = step.snapshot, step.workspace
         title = f"epochvane: {snapshot.run_name}"
         message = f"{title}\n\n{snapshot.run.objective.strip()}"
@@ -234,30 +280,29 @@ class RunActivities:
             await self._git.checkpoint(workspace, f"epochvane: {snapshot.run_name} publish")
         except GitError as error:
             activity.logger.warning("checkpoint before publish failed: %s", error)
-        commit = await self._git.commit(workspace, message) or await self._git.unpublished(
-            workspace
-        )
-        mode = snapshot.run.publication.mode
-        if commit is None or mode == "None":
+        return await self._git.commit(workspace, message) or await self._git.unpublished(workspace)
+
+    async def _publish(self, step: StepInput, *, pull_request: bool, reuse: bool) -> Publication:
+        snapshot, workspace = step.snapshot, step.workspace
+        title = f"epochvane: {snapshot.run_name}"
+        commit = await self._commit(step)
+        if commit is None:
             return Publication(branch=workspace.branch, commit=commit, pushed=False)
         await self._git.push(workspace)
+        if not pull_request:
+            return Publication(branch=workspace.branch, commit=commit, pushed=True)
         repository = snapshot.project.repository
         try:
-            url = (
-                await find_change_request(repository, workspace)
-                if snapshot.continuation is not None
-                else None
-            )
+            url = await find_change_request(repository, workspace) if reuse else None
         except GitError as error:
             # the push landed; do not open a duplicate change request over an unknown state
+            redacted = Redactor().text(str(error))
             reason = (
                 f"pushed {workspace.branch}, but the existing change request "
-                f"could not be found: {error}"
+                f"could not be found: {redacted}"
             )
             await self._emit(step, "publication", reason)
-            return Publication(
-                branch=workspace.branch, commit=commit, pushed=True, error=str(error)
-            )
+            return Publication(branch=workspace.branch, commit=commit, pushed=True, error=redacted)
         if url is None:
             try:
                 url = await open_pull_request(
@@ -265,17 +310,62 @@ class RunActivities:
                     workspace,
                     title,
                     snapshot.run.objective,
-                    draft=mode == "DraftMergeRequest",
+                    draft=snapshot.run.publication.mode != "MergeRequest",
                 )
             except GitError as error:
+                redacted = Redactor().text(str(error))
                 reason = (
-                    f"pushed {workspace.branch}, but the change request was not opened: {error}"
+                    f"pushed {workspace.branch}, but the change request was not opened: {redacted}"
                 )
                 await self._emit(step, "publication", reason)
                 return Publication(
-                    branch=workspace.branch, commit=commit, pushed=True, error=str(error)
+                    branch=workspace.branch, commit=commit, pushed=True, error=redacted
                 )
         return Publication(branch=workspace.branch, commit=commit, pushed=True, url=url)
+
+    @activity.defn(name="publish")
+    async def publish(self, step: StepInput) -> Publication:
+        snapshot, workspace = step.snapshot, step.workspace
+        if snapshot.run.publication.mode == "None":
+            commit = await self._commit(step)
+            return Publication(branch=workspace.branch, commit=commit, pushed=False)
+        return await self._publish(
+            step,
+            pull_request=snapshot.approvals.pull_request != "OnRequest",
+            reuse=snapshot.continuation is not None,
+        )
+
+    @activity.defn(name="publish_on_request")
+    async def publish_on_request(self, request: PublishInput) -> Publication:
+        workspace = request.workspace
+        if not (Path(workspace.path).is_dir() and Path(workspace.git_dir).is_dir()):
+            message = f"the workspace of run {request.snapshot.uid} is no longer on the worker"
+            raise ApplicationError(message, type=WORKSPACE_GONE, non_retryable=True)
+        try:
+            publication = await self._publish(
+                request, pull_request=request.pull_request, reuse=True
+            )
+        except GitError as error:
+            message = Redactor().text(str(error))
+            raise ApplicationError(message, type=PUBLISH_FAILED, non_retryable=True) from None
+        if publication.pushed and not publication.error:
+            await self._emit(request, "publication", publication.url or publication.branch)
+        return publication
+
+    @activity.defn(name="finish")
+    async def finish(self, finish_input: FinishInput) -> Closing:
+        snapshot, workspace = finish_input.snapshot, finish_input.workspace
+        await self._commit(finish_input)
+        files = await self._git.changes(workspace)
+        message = closing_message(
+            finish_input.summary,
+            files,
+            workspace.branch,
+            snapshot.project.repository.provider,
+            snapshot.approvals.pull_request != "Denied",
+            already_pushed=await self._git.branch_pushed(workspace),
+        )
+        return Closing(message=message, files=files)
 
     async def _agent[T](
         self,
@@ -284,6 +374,8 @@ class RunActivities:
         step_name: str,
         prompt: str,
         parse: Callable[[str], T],
+        *,
+        state_key: str | None = None,
     ) -> T:
         role = step.snapshot.roles.get(role_name)
         if role is None:
@@ -294,7 +386,9 @@ class RunActivities:
             message = f"unknown runtime adapter {role.runtime.adapter}"
             raise AgentFailure(FailureKind.INFRASTRUCTURE, message, retryable=False)
         previous = _previous_attempt()
-        marker = _state_dir(step.workspace, step_name) / SESSION_MARKER
+        marker = _state_dir(step.workspace, state_key or step_name) / SESSION_MARKER
+        if state_key is not None and not previous:
+            marker.unlink(missing_ok=True)
         saved = _read_session(marker) if previous or step.steered else None
         session = previous.get("session") or saved or step.resume
         if previous and "failure" not in previous:
@@ -302,7 +396,10 @@ class RunActivities:
         async with (
             _Pulse(self._heartbeat_every, session, previous) as pulse,
             self._model_access(step, role) as (endpoint, token, traffic),
-            self._sandbox(step, role_name, step_name, token) as (sandbox, shell),
+            self._sandbox(step, role_name, step_name, token, state_key=state_key) as (
+                sandbox,
+                shell,
+            ),
         ):
             mask = Redactor().with_secrets(token) if token else Redactor()
             liveness = Liveness(traffic)
@@ -326,6 +423,8 @@ class RunActivities:
             try:
                 stall = role.stall_timeout or STALL_TIMEOUT
                 reply = await watched(runtime.run(request, sandbox, shell), liveness, stall)
+                if reply.usage:
+                    await self._record_usage(step, role, role_name, step_name, reply.usage)
                 if not reply.text.strip():
                     message = "agent produced no reply"
                     raise RuntimeFailure(message, FailureKind.EMPTY_REPLY, session_id=pulse.session)
@@ -369,6 +468,19 @@ class RunActivities:
             except GatewayError as error:
                 raise ApplicationError(str(error), non_retryable=True) from error
             yield access.base_url, access.token, access.traffic
+
+    async def _record_usage(
+        self, step: StepInput, role: ResolvedRole, role_name: str, step_name: str, usage: AgentUsage
+    ) -> None:
+        data = {
+            "model": role.model_name,
+            "inputTokens": usage.input,
+            "outputTokens": usage.output,
+            "cacheReadTokens": usage.cache_read,
+            "cacheWriteTokens": usage.cache_write,
+        }
+        message = f"{role.model_name}: {usage.input} tokens in, {usage.output} out"
+        await self._emit(step, "usage", message, role_name, step_name, data)
 
     async def _relay(
         self,
@@ -466,10 +578,18 @@ class RunActivities:
 
     @asynccontextmanager
     async def _sandbox(
-        self, step: StepInput, role_name: str, step_name: str, secret: str | None = None
+        self,
+        step: StepInput,
+        role_name: str,
+        step_name: str,
+        secret: str | None = None,
+        *,
+        state_key: str | None = None,
     ) -> AsyncIterator[tuple[Sandbox, Shell]]:
         role = step.snapshot.roles[role_name]
-        state = None if step_name == "validate" else _state_dir(step.workspace, step_name)
+        state = (
+            None if step_name == "validate" else _state_dir(step.workspace, state_key or step_name)
+        )
         if state:
             state.mkdir(parents=True, exist_ok=True)
         request = SandboxRequest(
@@ -607,3 +727,10 @@ def _remember_session(pulse: "_Pulse", marker: Path, session: str) -> None:
 def _state_dir(workspace: Workspace, step_name: str) -> Path:
     path = Path(workspace.path)
     return path.with_name(f"{path.name}.state") / step_name
+
+
+def _route_state_key(client_message_id: str | None) -> str:
+    if not client_message_id:
+        return "route"
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", client_message_id).strip("_")[:64]
+    return f"route-{safe}" if safe else "route"

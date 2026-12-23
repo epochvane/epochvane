@@ -4,6 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from epochvane.resources import AgentModel, AgentProfile, parse_resource
+from epochvane.resources.profile import Approvals
 
 
 def test_parses_kind_by_discriminator():
@@ -87,3 +88,16 @@ def test_plans_go_ahead_and_publishing_asks_by_default():
     assert isinstance(profile, AgentProfile)
     assert profile.spec.approvals.plan == "NotRequired"
     assert profile.spec.approvals.push == "Required"
+
+
+def test_publish_approvals_accept_on_request():
+    approvals = Approvals.model_validate({"push": "OnRequest", "pullRequest": "OnRequest"})
+    assert approvals.push == "OnRequest"
+    assert approvals.pull_request == "OnRequest"
+
+    defaults = Approvals()
+    assert defaults.push == "Required"
+    assert defaults.pull_request == "Required"
+
+    with pytest.raises(ValidationError):
+        Approvals.model_validate({"plan": "OnRequest"})

@@ -17,6 +17,7 @@ import {
   type PendingDecision,
   type Profile,
   type Project,
+  type Publication,
   type RunEvent,
   type RunRef,
   type RunStatus,
@@ -25,6 +26,11 @@ import {
   pendingFromEvent,
 } from "../shared/epochvane";
 import { ApiError, type EpochvaneApi, runPath } from "./api";
+import {
+  publicationReply,
+  refusalText,
+  routeMessage,
+} from "./conversation";
 import { matchProject } from "./projects";
 import { RunSummary } from "./summary";
 import { RunTasks } from "./tasks";
@@ -73,6 +79,19 @@ interface ActiveRun {
   after: number;
   abort: AbortController;
   permission?: PendingDecision;
+  announced?: boolean;
+}
+
+interface Routing {
+  turnId: string;
+  canceled: boolean;
+  done: Promise<void>;
+  release?: () => void;
+  interrupted?: boolean;
+  restartPending?: boolean;
+  gracePromise?: Promise<void>;
+  graceResolve?: () => void;
+  graceTimer?: ReturnType<typeof setTimeout>;
 }
 
 interface Session {
@@ -86,6 +105,7 @@ interface Session {
   runs: RunRef[];
   objective?: string;
   active?: ActiveRun;
+  routing?: Routing;
   parked?: ParkedRun;
   syncing?: Promise<void>;
   syncNote?: string;
@@ -161,8 +181,10 @@ class Connection {
       },
       close: async () => {
         this.closed = true;
-        for (const session of this.sessions.values())
+        for (const session of this.sessions.values()) {
+          if (session.routing) this.cancelRouting(session, session.routing);
           session.active?.abort.abort();
+        }
         this.sessions.clear();
         this.listeners.clear();
       },
@@ -196,14 +218,20 @@ class Connection {
           input.permissionId,
           input.response,
         );
-      case "session.interrupt":
-        this.park(this.session(input.sessionId));
+      case "session.interrupt": {
+        const session = this.session(input.sessionId);
+        const routing = session.routing;
+        if (routing) this.interruptRouting(session, routing);
+        this.park(session);
         this.emit({ type: "request.completed", requestId: input.requestId });
         return;
+      }
       case "session.configure":
         return this.configure(this.session(input.sessionId), input);
       case "session.close": {
-        this.sessions.get(input.sessionId)?.active?.abort.abort();
+        const closing = this.sessions.get(input.sessionId);
+        if (closing?.routing) this.cancelRouting(closing, closing.routing);
+        closing?.active?.abort.abort();
         this.sessions.delete(input.sessionId);
         this.emit({ type: "session.closed", sessionId: input.sessionId });
         this.emit({ type: "request.completed", requestId: input.requestId });
@@ -292,6 +320,10 @@ class Connection {
     replay: boolean,
   ): Promise<{ run: RunRef; after: number } | undefined> {
     let last: { run: RunRef; after: number; terminal: boolean } | undefined;
+    // A continuing run's request repeats the message already stored as a
+    // chat.message on its parent; replaying both would show it twice.
+    const routedIds = new Set<string>();
+    const routedTexts = new Set<string>();
     for (const run of session.runs) {
       const events: RunEvent[] = [];
       await this.deps.api
@@ -305,12 +337,24 @@ class Connection {
       const summary = summaryOf(session, run.uid);
       const tasks = tasksOf(session, run.uid);
       let todo = false;
-      for (const event of events) {
+      for (const [index, event] of events.entries()) {
         summary.observe(event);
         todo = tasks.observe(event) !== null || todo;
+        if (event.kind === "chat.message" && event.step === "route") {
+          if (typeof event.data.clientMessageId === "string")
+            routedIds.add(event.data.clientMessageId);
+          routedTexts.add(event.message);
+        }
         if (event.kind === "request")
           session.objective = event.message.split(FOLLOW_UP)[0];
-        const item = replay ? timelineItem(event) : null;
+        const duplicateRequest =
+          replay &&
+          index === 0 &&
+          event.kind === "request" &&
+          ((typeof event.data.clientMessageId === "string" &&
+            routedIds.has(event.data.clientMessageId)) ||
+            routedTexts.has(event.message.split(FOLLOW_UP)[0]));
+        const item = replay && !duplicateRequest ? timelineItem(event) : null;
         if (item)
           this.emit({
             type: "timeline.item",
@@ -386,6 +430,21 @@ class Connection {
         error: { message: "Send a message describing the work" },
       });
 
+    // A message typed while a routing turn was interrupted is the follow-up
+    // Paseo interrupts for; unpark that turn so both messages are handled.
+    // Waiting on a routing turn that started no run (answer/publish) means a
+    // steer was aimed at that turn, not at a run, so route it conversationally.
+    let waitedRouting = false;
+    if (session.routing) {
+      waitedRouting = true;
+      if (session.routing.interrupted && !session.routing.canceled)
+        this.unparkRouting(session.routing);
+    }
+    while (session.routing) {
+      waitedRouting = true;
+      await session.routing.done;
+    }
+
     const active = session.active;
     if (active && (await this.guide(session, active.run, text, prompt))) {
       return reply({ type: "steer", turnId: active.turnId });
@@ -398,7 +457,7 @@ class Connection {
       await this.askAgain(session);
       return;
     }
-    if (prompt.delivery === "steer") {
+    if (prompt.delivery === "steer" && !waitedRouting) {
       return reply({
         type: "failed",
         error: { message: "There is no running Epochvane run to steer" },
@@ -414,6 +473,37 @@ class Connection {
       return reply({ type: "failed", error });
     }
     const parent = this.parent(session);
+    if (parent) {
+      const turnId = `turn-${prompt.clientMessageId}`;
+      let releaseDone!: () => void;
+      const routing: Routing = {
+        turnId,
+        canceled: false,
+        done: new Promise<void>((resolve) => {
+          releaseDone = resolve;
+        }),
+        release: () => releaseDone(),
+      };
+      session.routing = routing;
+      reply({ type: "turn", turnId });
+      this.converse(session, routing, parent, project, text, prompt.clientMessageId)
+        .catch((error) => {
+          if (!routing.canceled)
+            this.emit({
+              type: "session.turn",
+              sessionId: session.id,
+              turnId,
+              state: "failed",
+              error: { message: message(error) },
+            });
+        })
+        .finally(() => {
+          if (session.routing === routing) session.routing = undefined;
+          routing.release?.();
+        });
+      await routing.done;
+      return;
+    }
     let run: RunRef | undefined;
     try {
       run = await this.createRun(
@@ -421,7 +511,7 @@ class Connection {
         objective(text, session.objective),
         session.profile,
         session.models,
-        parent?.uid,
+        undefined,
       );
     } catch (error) {
       return reply({ type: "failed", error: { message: message(error) } });
@@ -446,6 +536,127 @@ class Connection {
     const turnId = `turn-${run.uid}`;
     reply({ type: "turn", turnId });
     this.startTurn(session, run, turnId, 0);
+  }
+
+  private async converse(
+    session: Session,
+    routing: Routing,
+    parent: RunRef,
+    project: string,
+    text: string,
+    clientMessageId: string,
+  ): Promise<void> {
+    this.emit({
+      type: "session.turn",
+      sessionId: session.id,
+      turnId: routing.turnId,
+      state: "started",
+    });
+    this.emit({
+      type: "timeline.item",
+      sessionId: session.id,
+      item: {
+        type: "user_message",
+        id: guidanceId(clientMessageId),
+        text,
+        clientMessageId,
+      },
+    });
+    const route = await routeMessage(
+      (path, body) =>
+        this.whileClosing(() => this.deps.api.post(path, body)),
+      parent,
+      summaryOf(session, parent.uid).context(),
+      text,
+      clientMessageId,
+    );
+    await this.awaitRoutingGrace(session, routing);
+    if (routing.canceled) return;
+    this.emit({
+      type: "timeline.item",
+      sessionId: session.id,
+      item: {
+        type: "assistant_message",
+        id: `reply-${clientMessageId}`,
+        text: route.reply,
+      },
+    });
+    if (route.kind === "answer") {
+      this.emit({
+        type: "session.turn",
+        sessionId: session.id,
+        turnId: routing.turnId,
+        state: "completed",
+      });
+      return;
+    }
+    if (route.kind === "publish") {
+      let publishedText: string;
+      try {
+        const publication = await this.deps.api.post<Publication>(
+          `${runPath(parent)}/publish`,
+          { pullRequest: route.pullRequest },
+        );
+        summaryOf(session, parent.uid).recordPublication(publication);
+        publishedText = publicationReply(publication, route.pullRequest);
+      } catch (error) {
+        publishedText = refusalText(error);
+      }
+      await this.awaitRoutingGrace(session, routing);
+      this.emit({
+        type: "timeline.item",
+        sessionId: session.id,
+        item: {
+          type: "assistant_message",
+          id: `published-${clientMessageId}`,
+          text: publishedText,
+        },
+      });
+      if (!routing.canceled)
+        this.emit({
+          type: "session.turn",
+          sessionId: session.id,
+          turnId: routing.turnId,
+          state: "completed",
+        });
+      return;
+    }
+    let run: RunRef;
+    try {
+      run = await this.createRun(
+        project,
+        objective(text, session.objective),
+        session.profile,
+        session.models,
+        parent.uid,
+        route.kind === "change",
+        clientMessageId,
+      );
+    } catch (error) {
+      await this.awaitRoutingGrace(session, routing);
+      if (!routing.canceled)
+        this.emit({
+          type: "session.turn",
+          sessionId: session.id,
+          turnId: routing.turnId,
+          state: "failed",
+          error: { message: message(error) },
+        });
+      return;
+    }
+    await this.awaitRoutingGrace(session, routing);
+    if (routing.canceled) {
+      await this.stop(run);
+      return;
+    }
+    session.objective = text;
+    session.runs.push({ ...run, project });
+    this.emit({
+      type: "session.persistence",
+      sessionId: session.id,
+      persistence: persistence(session),
+    });
+    this.startTurn(session, run, routing.turnId, 0, true);
   }
 
   // The run a new run continues: the nearest earlier run of this chat's project that reached a
@@ -483,6 +694,8 @@ class Connection {
     profile: string | undefined,
     models: Record<string, string>,
     continues: string | undefined,
+    skipPlanning = false,
+    clientMessageId?: string,
   ): Promise<RunRef> {
     const body = {
       project,
@@ -491,18 +704,25 @@ class Connection {
       ...(profile ? { profile } : {}),
       ...(Object.keys(models).length ? { models: { ...models } } : {}),
       ...(continues ? { continues } : {}),
+      ...(skipPlanning ? { skipPlanning: true } : {}),
+      ...(clientMessageId ? { clientMessageId } : {}),
     };
-    const deadline = Date.now() + (this.deps.continueRetryMs ?? CONTINUE_RETRY_MS);
+    if (!continues) return this.deps.api.post<RunRef>("/runs", body);
+    return this.whileClosing(() => this.deps.api.post<RunRef>("/runs", body));
+  }
+
+  private async whileClosing<T>(attempt: () => Promise<T>): Promise<T> {
+    const delay = this.deps.continueRetryMs ?? CONTINUE_RETRY_MS;
+    const deadline = Date.now() + delay;
     for (;;) {
       try {
-        return await this.deps.api.post<RunRef>("/runs", body);
+        return await attempt();
       } catch (error) {
         if (
-          !(continues && error instanceof ApiError && error.status === 409) ||
+          !(error instanceof ApiError && error.status === 409) ||
           Date.now() >= deadline
         )
           throw error;
-        const delay = this.deps.continueRetryMs ?? CONTINUE_RETRY_MS;
         await sleep(delay);
       }
     }
@@ -543,6 +763,7 @@ class Connection {
     run: RunRef,
     turnId: string,
     after: number,
+    announced = false,
   ): void {
     session.active?.abort.abort();
     const active: ActiveRun = {
@@ -550,14 +771,16 @@ class Connection {
       turnId,
       after,
       abort: new AbortController(),
+      announced,
     };
     session.active = active;
-    this.emit({
-      type: "session.turn",
-      sessionId: session.id,
-      turnId,
-      state: "started",
-    });
+    if (!announced)
+      this.emit({
+        type: "session.turn",
+        sessionId: session.id,
+        turnId,
+        state: "started",
+      });
     void this.follow(session, active);
   }
 
@@ -585,7 +808,7 @@ class Connection {
     if (event.seq <= active.after || session.active !== active) return;
     active.after = event.seq;
     const item = timelineItem(event);
-    if (item)
+    if (item && !(active.announced && event.kind === "request"))
       this.emit({
         type: "timeline.item",
         sessionId: session.id,
@@ -756,6 +979,71 @@ class Connection {
     if (parked) clearTimeout(parked.timer);
     session.parked = undefined;
     return parked;
+  }
+
+  // Routing gets the same grace as a parked run: an interrupt may just be
+  // Paseo delivering a message typed mid-turn, so the routed message is held
+  // and only discarded as a real stop if no message follows within the grace.
+  private interruptRouting(session: Session, routing: Routing): void {
+    if (!routing.interrupted) {
+      routing.interrupted = true;
+      routing.gracePromise = new Promise((resolve) => {
+        routing.graceResolve = resolve;
+      });
+      routing.graceTimer = setTimeout(() => {
+        routing.canceled = true;
+        routing.graceResolve?.();
+        this.releaseRouting(session, routing);
+      }, this.deps.stopGraceMs ?? STOP_GRACE_MS);
+    }
+    this.emit({
+      type: "session.turn",
+      sessionId: session.id,
+      turnId: routing.turnId,
+      state: "canceled",
+    });
+  }
+
+  private unparkRouting(routing: Routing): void {
+    const resolve = routing.graceResolve;
+    if (routing.graceTimer) clearTimeout(routing.graceTimer);
+    routing.graceTimer = undefined;
+    routing.interrupted = false;
+    routing.gracePromise = undefined;
+    routing.graceResolve = undefined;
+    routing.restartPending = true;
+    resolve?.();
+  }
+
+  private cancelRouting(session: Session, routing: Routing): void {
+    if (routing.graceTimer) clearTimeout(routing.graceTimer);
+    routing.graceTimer = undefined;
+    routing.canceled = true;
+    routing.graceResolve?.();
+    this.releaseRouting(session, routing);
+  }
+
+  private releaseRouting(session: Session, routing: Routing): void {
+    if (session.routing !== routing) return;
+    session.routing = undefined;
+    routing.release?.();
+  }
+
+  private async awaitRoutingGrace(
+    session: Session,
+    routing: Routing,
+  ): Promise<void> {
+    const gracePromise = routing.gracePromise;
+    if (routing.interrupted && gracePromise) await gracePromise;
+    if (!routing.canceled && routing.restartPending) {
+      routing.restartPending = false;
+      this.emit({
+        type: "session.turn",
+        sessionId: session.id,
+        turnId: routing.turnId,
+        state: "started",
+      });
+    }
   }
 
   private async stop(run: RunRef): Promise<void> {

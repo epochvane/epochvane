@@ -65,17 +65,46 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   its branch is an ancestor, so Paseo's change counts and diff show the run's work.
 - Follow-ups: `AgentRun` accepts `spec.continues`, naming a finished run whose branch and work this
   run builds on (also `continues` on `POST /runs`). A continuing run starts from the parent's
-  branch, base commit and latest checkpoint files; it pushes to the parent's published branch and
-  updates its open change request instead of opening a second one, so the result is one cumulative
-  diff against the original base. A parent that is still running is refused with `409`; an unknown
+  branch, base commit and latest checkpoint files; when it publishes it pushes to the parent's
+  published branch and updates its open change request instead of opening a second one, so the
+  result is one cumulative diff against the original base. With `push: OnRequest` it pushes
+  nothing, so the change request is only updated when you ask to push. A parent that is still running is refused with `409`; an unknown
   parent or one from another project with `422`. The workspace setup runs under a new workflow
   patch, `continues`, which only continuing runs record, so existing runs replay unchanged.
-- Epochvane Bridge: a message after a run finishes starts a follow-up that continues the chat's
-  last run and updates its change request; a new chat or a project switch starts fresh. A parent
-  that is still closing over is retried briefly (`409`), and any other refusal is reported in the
-  chat without recording a run.
+- Epochvane Bridge: a message after a run finishes is routed against the chat's last run, so a
+  question is answered without a new run, a publishing request publishes it, a small change starts
+  a continuing run with planning skipped, and larger work starts a continuing run that updates its
+  change request when the run publishes; with `push: OnRequest` the continuing run pushes nothing,
+  so the change request is only updated when you ask to push. A new chat or a project switch
+  starts fresh. A parent that is still closing over
+  is retried briefly (`409`).
+- `OnRequest` approvals: `approvals.push` and `approvals.pullRequest` accept `OnRequest`. With
+  `push: OnRequest` a run asks nothing: it ends `Completed` with its work committed on its local
+  branch and in its checkpoint, pushes nothing, and closes with a short message saying what
+  changed. With only `pullRequest: OnRequest`, a run that pushes does not open a change request.
+  Both still default to `Required`; the change is guarded by a new workflow patch,
+  `publish-on-request`.
+- Publish on request: `POST /runs/{namespace}/{uid}/publish` with `{pullRequest}` pushes a
+  finished run's branch and opens or reuses its change request, and the request is the approval.
+  It refuses with `404` for an unknown run, `409` while the run is still running, already being
+  published, or its workspace is gone, `422` when the profile denies pushing or change requests,
+  and `502` when git fails.
+- Chat routing: `POST /chats/route` takes a message and the latest run's summary, plan and changed
+  files, and the planner's runtime and model answer read-only with one of `answer`, `publish`,
+  `change` or `work`, without starting a run. If routing fails it returns `work` with `error` set.
+  Every agent step, including routing, stores a `usage` event with its token counts when the
+  runtime reports them.
+- `POST /runs` accepts `skipPlanning` (`spec.skipPlanning` in an AgentRun file): the run starts
+  with one task from the request and no planner step, unless the profile requires plan approval.
+  The change is guarded by a new workflow patch, `skip-planning`.
 
 ### Changed
+- Messages after a finished run are handled conversationally in Epochvane Bridge: every such
+  message gets a short reply first, then it is answered, published, made as a small change with
+  planning skipped, or planned as a continuing run. A run's closing message is a summary in plain
+  sentences, not the raw review JSON.
+- A refused continuing run now appears as a failed turn in Epochvane Bridge, instead of only a
+  message reported in the chat.
 - Plans no longer wait for approval by default (`approvals.plan` defaults to `NotRequired`): a run
   goes from plan to implementation and you steer it with messages. Set `plan: Required` on a
   profile to keep the plan gate. Publishing still asks by default.

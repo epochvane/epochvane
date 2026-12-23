@@ -3,6 +3,7 @@ from typing import Literal
 from .base import Duration, Model, RefField, Resource
 
 Approval = Literal["Required", "NotRequired", "Denied"]
+PublishApproval = Literal["Required", "NotRequired", "Denied", "OnRequest"]
 
 
 class RoleBinding(Model):
@@ -26,8 +27,8 @@ class Approvals(Model):
     plan: Approval = "NotRequired"
     scope_expansion: Approval = "Required"
     model_escalation: Approval = "Required"
-    push: Approval = "Required"
-    pull_request: Approval = "Required"
+    push: PublishApproval = "Required"
+    pull_request: PublishApproval = "Required"
     merge: Approval = "Denied"
 
 

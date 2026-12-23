@@ -1,5 +1,5 @@
 import type { ProviderMetric } from "@getpaseo/plugin/server/provider";
-import type { RunEvent, RunStatus } from "../shared/epochvane";
+import type { Publication, RunEvent, RunStatus } from "../shared/epochvane";
 
 type Tone = ProviderMetric["tone"];
 interface Shown {
@@ -42,6 +42,11 @@ export class RunSummary {
   private review?: Shown;
   private reviews = 0;
   private published?: string;
+  private publication?: Publication;
+  private planText?: string;
+  private closing?: string;
+  private reviewText?: string;
+  private files: string[] = [];
 
   /** Folds one event in; true when what the summary shows changed. */
   observe(event: RunEvent): boolean {
@@ -57,8 +62,15 @@ export class RunSummary {
       case "decision.answered":
         this.answered(event);
         break;
+      case "plan":
+        this.planText = planText(event);
+        break;
+      case "closing":
+        this.closing = event.message;
+        break;
       case "checkpoint":
         this.changes = changesOf(event.data) ?? this.changes;
+        this.files = filePaths(event.data);
         break;
       case "validation":
         if (!this.validating) this.checks = { passed: 0, failed: 0 };
@@ -68,12 +80,14 @@ export class RunSummary {
         break;
       case "review":
         this.reviews += 1;
+        this.reviewText = reviewText(event.message);
         this.review = event.message.startsWith("approved")
           ? { value: "Approved", tone: "ok" }
           : { value: "Changes requested", tone: "warning" };
         break;
       case "publication":
         this.published = event.message;
+        this.publication = publicationOf(event.message);
         break;
     }
     return JSON.stringify(this.metrics()) !== before;
@@ -81,6 +95,41 @@ export class RunSummary {
 
   get outcome(): string | undefined {
     return this.phase;
+  }
+
+  recordPublication(publication: Publication): void {
+    if (!publication.pushed) return;
+    this.publication = publication;
+    this.published = publication.url ?? publication.branch;
+  }
+
+  context(): { summary: string; plan: string; files: string[] } {
+    const base = this.closing ?? this.reviewText ?? "";
+    const publication = this.publicationText();
+    if (!publication) return { summary: base, plan: this.planText ?? "", files: [...this.files] };
+    const kept = sentences(base).filter((sentence) => !outdatedPushAsk(sentence));
+    if (!kept.length) return { summary: publication, plan: this.planText ?? "", files: [...this.files] };
+    const cleaned = kept.join(" ");
+    const summary = /[.!?]$/.test(cleaned) ? `${cleaned} ${publication}` : `${cleaned}. ${publication}`;
+    return { summary, plan: this.planText ?? "", files: [...this.files] };
+  }
+
+  private publicationText(): string | undefined {
+    const publication = this.publication;
+    if (publication) {
+      if (publication.url) {
+        return publication.branch
+          ? `Pushed \`${publication.branch}\` and opened the change request: ${publication.url}.`
+          : `The change request is open: ${publication.url}.`;
+      }
+      if (publication.error) {
+        return publication.branch
+          ? `Pushed \`${publication.branch}\`, but the change request was not opened: ${publication.error}`
+          : "The change was pushed, but the change request was not opened.";
+      }
+      return publication.branch ? `Pushed \`${publication.branch}\`.` : undefined;
+    }
+    return this.published && this.published.includes(" ") ? this.published : undefined;
   }
 
   metrics(status?: RunStatus): ProviderMetric[] {
@@ -140,6 +189,16 @@ export class RunSummary {
   }
 }
 
+function publicationOf(message: string): Publication | undefined {
+  if (message.startsWith("http")) {
+    return { branch: "", pushed: true, url: message, error: null };
+  }
+  if (!message.includes(" ")) {
+    return { branch: message, pushed: true, url: null, error: null };
+  }
+  return undefined;
+}
+
 function changesOf(data: Record<string, unknown>) {
   if (!Array.isArray(data.files)) return undefined;
   let added = 0;
@@ -149,4 +208,47 @@ function changesOf(data: Record<string, unknown>) {
     removed += typeof file.removed === "number" ? file.removed : 0;
   }
   return { files: data.files.length, added, removed };
+}
+
+function planText(event: RunEvent): string {
+  const tasks = Array.isArray(event.data.tasks) ? event.data.tasks : [];
+  const lines = tasks.flatMap((task: unknown) => {
+    const title = (task ?? {}) as Record<string, unknown>;
+    return typeof title.title === "string" ? [`- ${title.title}`] : [];
+  });
+  return [event.message, ...lines].join("\n");
+}
+
+function sentences(text: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (".!?".includes(text[i]) && i + 1 < text.length && /\s/.test(text[i + 1])) {
+      out.push(text.slice(start, i + 1));
+      while (i + 1 < text.length && /\s/.test(text[i + 1])) i++;
+      start = i + 1;
+    }
+  }
+  if (start < text.length) out.push(text.slice(start));
+  return out.filter((sentence) => sentence.trim());
+}
+
+function outdatedPushAsk(sentence: string): boolean {
+  return /nothing has been pushed|not been pushed|nothing to push|ask me to push|ask me to open/i.test(
+    sentence,
+  );
+}
+
+function reviewText(message: string): string {
+  if (message.startsWith("approved: ")) return message.slice("approved: ".length);
+  if (message.startsWith("changes requested: ")) return message.slice("changes requested: ".length);
+  return message;
+}
+
+function filePaths(data: Record<string, unknown>): string[] {
+  if (!Array.isArray(data.files)) return [];
+  return data.files.flatMap((file: unknown) => {
+    const entry = (file ?? {}) as Record<string, unknown>;
+    return typeof entry.path === "string" ? [entry.path] : [];
+  });
 }

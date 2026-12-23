@@ -2,7 +2,7 @@ from pydantic import BaseModel, ValidationError
 
 from epochvane.resources.base import Model
 
-from .contract import Plan, PlannedTask, Review
+from .contract import Plan, PlannedTask, Review, Route
 
 
 class ReplyFormatError(ValueError):
@@ -52,3 +52,7 @@ def parse_plan(text: str) -> Plan:
 
 def parse_review(text: str) -> Review:
     return parse_json(text, Review)
+
+
+def parse_route(text: str) -> Route:
+    return parse_json(text, Route)

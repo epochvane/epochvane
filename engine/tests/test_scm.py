@@ -41,6 +41,27 @@ async def test_clone_diff_commit_push(tmp_path, origin):
     assert "epochvane/test" in branches.stdout
 
 
+async def test_branch_pushed_detects_the_remote_branch(tmp_path, origin):
+    git = Git()
+    workspace = await git.clone(str(origin), "main", "epochvane/pushed", tmp_path / "ws")
+    assert await git.branch_pushed(workspace) is False
+    (Path(workspace.path) / "new.txt").write_text("hello\n")
+    await git.commit(workspace, "Add file")
+    await git.push(workspace)
+    assert await git.branch_pushed(workspace) is True
+
+
+async def test_changes_lists_new_files_against_the_base(tmp_path, origin):
+    git = Git()
+    workspace = await git.clone(str(origin), "main", "epochvane/changes", tmp_path / "ws")
+    assert await git.changes(workspace) == ()
+
+    (Path(workspace.path) / "new.txt").write_text("one\ntwo\n")
+    assert [(c.path, c.added, c.removed) for c in await git.changes(workspace)] == [
+        ("new.txt", 2, 0)
+    ]
+
+
 async def test_checkpoints_chain_on_a_private_ref_and_leave_the_branch(tmp_path, origin):
     git = Git()
     workspace = await git.clone(str(origin), "main", "epochvane/test", tmp_path / "ws")

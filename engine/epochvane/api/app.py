@@ -9,22 +9,35 @@ from temporalio.client import (
     Client,
     WorkflowExecution,
     WorkflowExecutionStatus,
+    WorkflowFailureError,
     WorkflowQueryFailedError,
 )
 from temporalio.service import RPCError
 
+from epochvane.agents import Route
 from epochvane.config import ConfigurationProvider, ResourceNotFound
 from epochvane.events import JsonlEventStore, RunEvent
 from epochvane.orchestration import (
     AgentRunWorkflow,
+    AlreadyPublishing,
     ContinuationError,
     Decision,
     Guidance,
     ParentStillRunning,
+    Publication,
+    PublishDenied,
+    RequestRefused,
+    RoutingFailed,
+    RunNotFound,
     RunStatus,
+    RunStillRunning,
     StopRequest,
+    WorkspaceGone,
+    publish_run,
+    route_message,
     start_run,
 )
+from epochvane.orchestration.activities import ROUTE_FALLBACK
 from epochvane.resolution import ResolutionError, RunResolver, permitted_models
 from epochvane.resources import AgentModel, AgentProfile, AgentProject, AgentRun, RunUid
 from epochvane.resources.base import Model
@@ -39,6 +52,8 @@ class RunRequest(Model):
     """A permitted model per role, by AgentModel name, instead of the profile's own."""
     continues: RunUid | None = None
     """The uid of a finished run whose branch and work this run builds on."""
+    skip_planning: bool = False
+    client_message_id: str | None = None
     namespace: str = "epochvane"
 
 
@@ -56,6 +71,24 @@ class DecisionRequest(Model):
     approved: bool
     comment: str = ""
     model: str | None = None
+
+
+class PublishRequest(Model):
+    pull_request: bool = False
+
+
+class RouteRequest(Model):
+    namespace: str = "epochvane"
+    run: RunUid
+    message: str = Field(min_length=1)
+    summary: str = ""
+    plan: str = ""
+    files: tuple[str, ...] = ()
+    client_message_id: str | None = None
+
+
+class RouteReply(Route):
+    error: str | None = None
 
 
 class MessageRequest(Model):
@@ -141,6 +174,8 @@ def create_app(
                 "profileRef": request.profile,
                 "objective": request.objective,
                 "continues": request.continues,
+                "skipPlanning": request.skip_planning,
+                "clientMessageId": request.client_message_id,
             },
         )
         try:
@@ -180,6 +215,39 @@ def create_app(
             raise HTTPException(404, "run not found")
         return status
 
+    @app.post("/runs/{namespace}/{uid}/publish")
+    async def publish(namespace: str, uid: str, body: PublishRequest) -> Publication:
+        kwargs = {"task_queue": task_queue} if task_queue else {}
+        try:
+            return await publish_run(client, namespace, uid, body.pull_request, **kwargs)
+        except RequestRefused as error:
+            raise _refusal(error) from error
+        except RPCError as error:
+            raise HTTPException(503, f"the workflow service is unavailable: {error}") from error
+
+    @app.post("/chats/route")
+    async def route(body: RouteRequest) -> RouteReply:
+        kwargs = {"task_queue": task_queue} if task_queue else {}
+        try:
+            route = await route_message(
+                client,
+                body.namespace,
+                body.run,
+                body.message,
+                summary=body.summary,
+                plan=body.plan,
+                files=body.files,
+                client_message_id=body.client_message_id,
+                **kwargs,
+            )
+        except (RoutingFailed, WorkspaceGone) as error:
+            return RouteReply(kind="work", reply=ROUTE_FALLBACK, error=str(error))
+        except RequestRefused as error:
+            raise _refusal(error) from error
+        except RPCError as error:
+            raise HTTPException(503, f"the workflow service is unavailable: {error}") from error
+        return RouteReply(**dict(route))
+
     @app.post("/runs/{namespace}/{uid}/decisions/{decision_id}", status_code=202)
     async def decide(namespace: str, uid: str, decision_id: str, body: DecisionRequest) -> None:
         handle = client.get_workflow_handle(_workflow_id(namespace, uid))
@@ -214,22 +282,44 @@ def create_app(
         source = events.follow(uid, after) if follow else _iterate(events.read(uid, after))
         return StreamingResponse(_sse(source), media_type="text/event-stream")
 
-    async def _status(workflow_id: str) -> RunStatus | None:
+    async def _status(workflow_id: str, timeout: float | None = None) -> RunStatus | None:
         try:
-            return await client.get_workflow_handle(workflow_id).query(AgentRunWorkflow.status)
-        except (RPCError, WorkflowQueryFailedError):
+            query = client.get_workflow_handle(workflow_id).query(AgentRunWorkflow.status)
+            return await asyncio.wait_for(query, timeout) if timeout else await query
+        except (RPCError, WorkflowQueryFailedError, TimeoutError):
+            return None
+
+    async def _finished_status(execution: WorkflowExecution) -> RunStatus | None:
+        # The workflow returns normally for Completed, Failed, Rejected and
+        # Stopped, so its stored result carries the phase. Reading it needs
+        # no worker polling; only a failed/terminated execution has no result,
+        # and then a query is tried briefly before giving up.
+        handle = client.get_workflow_handle_for(
+            AgentRunWorkflow.run, execution.id, run_id=execution.run_id
+        )
+        try:
+            return await asyncio.wait_for(handle.result(follow_runs=False), timeout=5)
+        except WorkflowFailureError:
+            return await _status(execution.id, timeout=2)
+        except (RPCError, TimeoutError):
             return None
 
     async def _summary(execution: WorkflowExecution) -> RunSummary:
         _, namespace, uid = execution.id.split("/", 2)
         memo = await execution.memo()
+        status = (
+            await _status(execution.id)
+            if execution.status
+            in (WorkflowExecutionStatus.RUNNING, WorkflowExecutionStatus.CONTINUED_AS_NEW)
+            else await _finished_status(execution)
+        )
         return RunSummary(
             namespace=namespace,
             uid=uid,
             name=memo.get("name", uid[:8]),
             project=memo.get("project", ""),
             execution=_execution(execution.status),
-            status=await _status(execution.id),
+            status=status,
             continues=memo.get("continues"),
         )
 
@@ -268,6 +358,18 @@ async def _sse(source: AsyncIterator[RunEvent], keepalive: float = 15.0) -> Asyn
     finally:
         if pending is not None:
             pending.cancel()
+
+
+def _refusal(error: RequestRefused) -> HTTPException:
+    if isinstance(error, RunNotFound):
+        status = 404
+    elif isinstance(error, (RunStillRunning, WorkspaceGone, AlreadyPublishing)):
+        status = 409
+    elif isinstance(error, PublishDenied):
+        status = 422
+    else:
+        status = 502
+    return HTTPException(status, str(error))
 
 
 def _workflow_id(namespace: str, uid: str) -> str:

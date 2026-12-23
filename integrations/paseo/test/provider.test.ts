@@ -64,6 +64,8 @@ class FakeApi {
   usable: Record<string, boolean> = {};
   statuses: Record<string, unknown> = {};
   history: Record<string, RunEvent[]> = {};
+  routes: unknown[] = [];
+  publication?: unknown;
   private listener?: (event: RunEvent) => void;
   private seq = 0;
 
@@ -82,6 +84,16 @@ class FakeApi {
     const refused = this.reject?.(path);
     if (refused) throw refused;
     this.posts.push({ path, body });
+    if (path === "/chats/route") return (await (this.routes.shift() ?? {})) as T;
+    if (path.endsWith("/publish"))
+      return (
+        this.publication ?? {
+          branch: "epochvane/run-1",
+          pushed: true,
+          url: "https://example.test/pull/1",
+          error: null,
+        }
+      ) as T;
     if (path !== "/runs") return {} as T;
     const uid = this.runUids.shift() ?? `run-${this.posts.length}`;
     // a created run is not usable until it reaches a terminal phase
@@ -91,7 +103,7 @@ class FakeApi {
 
   events(
     run: unknown,
-    options: { signal?: AbortSignal },
+    options: { signal?: AbortSignal; follow?: boolean },
     onEvent: (event: RunEvent) => void,
   ): Promise<void> {
     this.listener = onEvent;
@@ -110,6 +122,7 @@ class FakeApi {
     const history = this.history[uid];
     if (history && !options.signal?.aborted)
       for (const event of history) onEvent(event);
+    if (!options.follow && history) return Promise.resolve();
     return new Promise((resolve) =>
       options.signal?.addEventListener("abort", () => resolve(), {
         once: true,
@@ -241,6 +254,14 @@ function settle(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 10));
 }
 
+function held<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
 function permissions(events: ProviderEvent[]) {
   return events.flatMap((event) =>
     event.type === "session.permission" ? [event.request] : [],
@@ -251,6 +272,18 @@ function turns(events: ProviderEvent[]) {
   return events.flatMap((event) =>
     event.type === "session.turn" ? [event] : [],
   );
+}
+
+function assistantText(
+  items: ReturnType<typeof timelineItems>,
+  id: string,
+): string | undefined {
+  const item = items.find((entry) => entry.id === id);
+  return item?.type === "assistant_message" ? item.text : undefined;
+}
+
+function timelineItems(events: ProviderEvent[]) {
+  return events.flatMap((e) => (e.type === "timeline.item" ? [e.item] : []));
 }
 
 test("a failure gate becomes a decision prompt and keeps the turn open", async () => {
@@ -746,6 +779,7 @@ test("a follow-up message after a finished run continues it", async () => {
     objective: "Now also add tests\n\nContext: this follows an earlier request in the same conversation:\nWrite a report",
     namespace: "epochvane",
     continues: "run-1",
+    clientMessageId: "m2",
   });
   api.push("phase", "Completed");
   await settle();
@@ -762,6 +796,790 @@ test("a follow-up message after a finished run continues it", async () => {
   assert.deepEqual(
     created().map((post) => (post.body as { continues?: string }).continues),
     [undefined, "run-1", "run-2"],
+  );
+  await connection.close();
+});
+
+test("create a PR after a finished run publishes without a new run", async () => {
+  const { api, events, send, connection } = await started();
+  api.push("phase", "Completed");
+  await settle();
+  api.routes = [
+    { kind: "publish", reply: "Pushing the branch and opening a PR.", pullRequest: true },
+  ];
+  api.publication = {
+    branch: "epochvane/report",
+    pushed: true,
+    url: "https://example.test/pull/1",
+    error: null,
+  };
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "create a PR" }] },
+    },
+  });
+  assert.deepEqual(
+    api.posts.filter((post) => post.path.endsWith("/publish")),
+    [{ path: `${PATH}/publish`, body: { pullRequest: true } }],
+  );
+  assert.equal(api.posts.filter((post) => post.path === "/runs").length, 1);
+  const items = events.flatMap((e) => (e.type === "timeline.item" ? [e.item] : []));
+  const replyIndex = items.findIndex((item) => item.id === "reply-m2");
+  const publishedIndex = items.findIndex((item) => item.id === "published-m2");
+  assert.ok(replyIndex !== -1 && publishedIndex !== -1 && replyIndex < publishedIndex);
+  assert.equal(
+    items[replyIndex]?.type === "assistant_message" ? items[replyIndex].text : undefined,
+    "Pushing the branch and opening a PR.",
+  );
+  assert.equal(
+    items[publishedIndex]?.type === "assistant_message" ? items[publishedIndex].text : undefined,
+    "The pull request is open: https://example.test/pull/1",
+  );
+  assert.equal(turns(events).at(-1)?.state, "completed");
+  await connection.close();
+});
+
+test("a question after a finished run gets an answer without a run or publish", async () => {
+  const { api, events, send, connection } = await started();
+  api.push("phase", "Completed");
+  await settle();
+  api.routes = [{ kind: "answer", reply: "It changed git.py." }];
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "what did you change in git.py?" }] },
+    },
+  });
+  assert.equal(api.posts.filter((post) => post.path === "/runs").length, 1);
+  assert.ok(!api.posts.some((post) => post.path.endsWith("/publish")));
+  const items = events.flatMap((e) => (e.type === "timeline.item" ? [e.item] : []));
+  const answer = items.find((item) => item.id === "reply-m2");
+  assert.equal(answer?.type === "assistant_message" ? answer.text : undefined, "It changed git.py.");
+  assert.equal(turns(events).at(-1)?.state, "completed");
+  await connection.close();
+});
+
+test("a small change after a finished run continues it without planning", async () => {
+  const { api, send, connection } = await started();
+  api.push("phase", "Completed");
+  await settle();
+  api.routes = [{ kind: "change", reply: "Sure, making that small change." }];
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "Fix the typo in the report" }] },
+    },
+  });
+  const created = api.posts.filter((post) => post.path === "/runs");
+  assert.equal(created.length, 2);
+  assert.deepEqual(created[1].body, {
+    project: "demo",
+    objective: "Fix the typo in the report\n\nContext: this follows an earlier request in the same conversation:\nWrite a report",
+    namespace: "epochvane",
+    continues: "run-1",
+    skipPlanning: true,
+    clientMessageId: "m2",
+  });
+  await connection.close();
+});
+
+test("larger work after a finished run continues it with a plan, reply first", async () => {
+  const { api, events, send, connection } = await started();
+  api.push("phase", "Completed");
+  await settle();
+  api.routes = [{ kind: "work", reply: "Planning the larger change." }];
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "Rewrite the whole report" }] },
+    },
+  });
+  const created = api.posts.filter((post) => post.path === "/runs");
+  assert.equal(created.length, 2);
+  assert.deepEqual(created[1].body, {
+    project: "demo",
+    objective: "Rewrite the whole report\n\nContext: this follows an earlier request in the same conversation:\nWrite a report",
+    namespace: "epochvane",
+    continues: "run-1",
+    clientMessageId: "m2",
+  });
+  api.push("request", "Rewrite the whole report", null, {}, "run-2");
+  api.push("phase", "Planning", null, {}, "run-2");
+  await settle();
+  const items = events.flatMap((e) => (e.type === "timeline.item" ? [e.item] : []));
+  assert.equal(
+    items.filter((item) => item.type === "user_message" && item.clientMessageId === "m2").length,
+    1,
+  );
+  const replyIndex = events.findIndex(
+    (e) => e.type === "timeline.item" && e.item.id === "reply-m2",
+  );
+  const planningIndex = events.findIndex(
+    (e) =>
+      e.type === "timeline.item" &&
+      e.item.type === "notification" &&
+      e.item.message === "Planning",
+  );
+  assert.ok(replyIndex !== -1 && planningIndex !== -1 && replyIndex < planningIndex);
+  assert.deepEqual(
+    turns(events)
+      .filter((turn) => turn.turnId === "turn-m2")
+      .map((turn) => turn.state),
+    ["started"],
+  );
+  await connection.close();
+});
+
+test("an interrupt during routing cancels the turn and drops the routed result", async () => {
+  const { api, events, send, connection } = await started();
+  api.push("phase", "Completed");
+  await settle();
+  const route = held<unknown>();
+  api.routes = [route.promise];
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "Rewrite the whole report" }] },
+    },
+  });
+  assert.ok(api.posts.some((post) => post.path === "/chats/route"));
+  await send({ type: "session.interrupt", requestId: "i1", sessionId: "s1" });
+  route.resolve({ kind: "work", reply: "Planning the larger change." });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(api.posts.filter((post) => post.path === "/runs").length, 1);
+  const items = events.flatMap((e) => (e.type === "timeline.item" ? [e.item] : []));
+  assert.ok(!items.some((item) => item.id === "reply-m2"));
+  assert.deepEqual(
+    turns(events)
+      .filter((turn) => turn.turnId === "turn-m2")
+      .map((turn) => turn.state),
+    ["started", "canceled"],
+  );
+  await connection.close();
+});
+
+test("a message after routing grace expires is routed without the abandoned route returning", async () => {
+  const { api, events, send, connection } = await started();
+  api.push("phase", "Completed");
+  await settle();
+  const route = held<unknown>();
+  api.routes = [
+    route.promise,
+    { kind: "answer", reply: "It changed git.py and added tests." },
+  ];
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "Rewrite the whole report" }] },
+    },
+  });
+  assert.ok(api.posts.some((post) => post.path === "/chats/route"));
+  await send({ type: "session.interrupt", requestId: "i1", sessionId: "s1" });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m3",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "and what about tests?" }] },
+    },
+  });
+  assert.equal(api.posts.filter((post) => post.path === "/chats/route").length, 2);
+  assert.equal(api.posts.filter((post) => post.path === "/runs").length, 1);
+  assert.ok(!api.posts.some((post) => post.path.endsWith("/publish")));
+  const items = timelineItems(events);
+  assert.equal(assistantText(items, "reply-m3"), "It changed git.py and added tests.");
+  assert.equal(assistantText(items, "reply-m2"), undefined);
+  assert.deepEqual(
+    turns(events)
+      .filter((turn) => turn.turnId === "turn-m2")
+      .map((turn) => turn.state),
+    ["started", "canceled"],
+  );
+  assert.equal(
+    turns(events).filter((turn) => turn.turnId === "turn-m3").at(-1)?.state,
+    "completed",
+  );
+  await connection.close();
+});
+
+test("a second message during routing is steered into the run the first one starts", async () => {
+  const { api, send, connection } = await started();
+  api.push("phase", "Completed");
+  await settle();
+  const route = held<unknown>();
+  api.routes = [route.promise];
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "Rewrite the whole report" }] },
+    },
+  });
+  assert.ok(api.posts.some((post) => post.path === "/chats/route"));
+  void connection.send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m3",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "Be brief" }] },
+    },
+  });
+  await settle();
+  route.resolve({ kind: "work", reply: "Planning the larger change." });
+  await settle();
+  await settle();
+  assert.equal(api.posts.filter((post) => post.path === "/runs").length, 2);
+  assert.deepEqual(api.posts.at(-1), {
+    path: "/runs/epochvane/run-2/messages",
+    body: { text: "Be brief", interrupt: false, clientMessageId: "m3" },
+  });
+  await connection.close();
+});
+
+test("a steer during an answer routes as a new conversational message", async () => {
+  const { api, events, send, connection } = await started();
+  api.push("phase", "Completed");
+  await settle();
+  const route = held<unknown>();
+  api.routes = [
+    route.promise,
+    { kind: "answer", reply: "It changed git.py and added tests." },
+  ];
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "what did you change in git.py?" }] },
+    },
+  });
+  assert.ok(api.posts.some((post) => post.path === "/chats/route"));
+  void connection.send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m3",
+      delivery: "steer",
+      input: { type: "message", content: [{ type: "text", text: "and what about tests?" }] },
+    },
+  });
+  await settle();
+  route.resolve({ kind: "answer", reply: "It changed git.py." });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+
+  assert.equal(api.posts.filter((post) => post.path === "/chats/route").length, 2);
+  assert.equal(api.posts.filter((post) => post.path === "/runs").length, 1);
+  assert.ok(!api.posts.some((post) => post.path.endsWith("/publish")));
+  const items = timelineItems(events);
+  assert.equal(assistantText(items, "reply-m2"), "It changed git.py.");
+  assert.equal(assistantText(items, "reply-m3"), "It changed git.py and added tests.");
+  assert.ok(
+    !events.some(
+      (e) =>
+        e.type === "session.prompt_result" &&
+        e.clientMessageId === "m3" &&
+        e.result.type === "failed",
+    ),
+  );
+  assert.equal(
+    turns(events).filter((turn) => turn.turnId === "turn-m3").at(-1)?.state,
+    "completed",
+  );
+  await connection.close();
+});
+
+test("a steer during a publish routes as a new conversational message", async () => {
+  const { api, events, send, connection } = await started();
+  api.push("phase", "Completed");
+  await settle();
+  const publication = held<unknown>();
+  api.publication = publication.promise;
+  api.routes = [
+    { kind: "publish", reply: "Pushing the branch and opening a PR.", pullRequest: true },
+    { kind: "answer", reply: "The PR is open." },
+  ];
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "create a PR" }] },
+    },
+  });
+  assert.ok(api.posts.some((post) => post.path.endsWith("/publish")));
+  void connection.send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m3",
+      delivery: "steer",
+      input: { type: "message", content: [{ type: "text", text: "what did you push?" }] },
+    },
+  });
+  await settle();
+  publication.resolve({
+    branch: "epochvane/run-1",
+    pushed: true,
+    url: "https://example.test/pull/1",
+    error: null,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+
+  assert.equal(api.posts.filter((post) => post.path.endsWith("/publish")).length, 1);
+  assert.equal(api.posts.filter((post) => post.path === "/chats/route").length, 2);
+  assert.equal(api.posts.filter((post) => post.path === "/runs").length, 1);
+  const items = timelineItems(events);
+  assert.equal(
+    assistantText(items, "published-m2"),
+    "The pull request is open: https://example.test/pull/1",
+  );
+  assert.equal(assistantText(items, "reply-m3"), "The PR is open.");
+  assert.ok(
+    !events.some(
+      (e) =>
+        e.type === "session.prompt_result" &&
+        e.clientMessageId === "m3" &&
+        e.result.type === "failed",
+    ),
+  );
+  await connection.close();
+});
+
+test("an interrupt during routing followed by a new message handles both", async () => {
+  const { api, events, send, connection } = await started();
+  api.push("phase", "Completed");
+  await settle();
+  const route = held<unknown>();
+  api.routes = [route.promise];
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "Rewrite the whole report" }] },
+    },
+  });
+  assert.ok(api.posts.some((post) => post.path === "/chats/route"));
+  await send({ type: "session.interrupt", requestId: "i1", sessionId: "s1" });
+  void connection.send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m3",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "and also add docs" }] },
+    },
+  });
+  await settle();
+  route.resolve({ kind: "work", reply: "Planning the larger change." });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+
+  assert.ok(!api.posts.some((post) => post.path.endsWith("/stop")));
+  assert.equal(api.posts.filter((post) => post.path === "/runs").length, 2);
+  assert.deepEqual(api.posts.at(-1), {
+    path: "/runs/epochvane/run-2/messages",
+    body: { text: "and also add docs", interrupt: false, clientMessageId: "m3" },
+  });
+  assert.equal(assistantText(timelineItems(events), "reply-m2"), "Planning the larger change.");
+  assert.deepEqual(
+    turns(events)
+      .filter((turn) => turn.turnId === "turn-m2")
+      .map((turn) => turn.state),
+    ["started", "canceled", "started"],
+  );
+  await connection.close();
+});
+
+test("a second interrupt during routing cancels the route despite an intervening message", async () => {
+  const { api, events, send, connection } = await started();
+  api.push("phase", "Completed");
+  await settle();
+  const route = held<unknown>();
+  api.routes = [
+    route.promise,
+    { kind: "answer", reply: "It changed git.py and added tests." },
+  ];
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "create a PR" }] },
+    },
+  });
+  assert.ok(api.posts.some((post) => post.path === "/chats/route"));
+  await send({ type: "session.interrupt", requestId: "i1", sessionId: "s1" });
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m3",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "and also add docs" }] },
+    },
+  });
+  await send({ type: "session.interrupt", requestId: "i2", sessionId: "s1" });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  route.resolve({ kind: "publish", reply: "Pushing the branch and opening a PR.", pullRequest: true });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+
+  assert.equal(api.posts.filter((post) => post.path === "/chats/route").length, 2);
+  assert.ok(!api.posts.some((post) => post.path.endsWith("/publish")));
+  assert.equal(api.posts.filter((post) => post.path === "/runs").length, 1);
+  assert.equal(assistantText(timelineItems(events), "published-m2"), undefined);
+  assert.equal(assistantText(timelineItems(events), "reply-m3"), "It changed git.py and added tests.");
+  assert.deepEqual(
+    turns(events)
+      .filter((turn) => turn.turnId === "turn-m2")
+      .map((turn) => turn.state),
+    ["started", "canceled", "canceled"],
+  );
+  await connection.close();
+});
+
+test("a chat reopened from persistence routes with its run's plan, closing and files", async () => {
+  const api = new FakeApi();
+  api.history["run-1"] = [
+    {
+      run: "run-1",
+      seq: 1,
+      at: new Date(0).toISOString(),
+      kind: "plan",
+      message: "Add the report",
+      role: "planner",
+      step: "plan",
+      data: {
+        tasks: [
+          { id: "task-01", title: "Write the report" },
+          { id: "task-02", title: "Add tests" },
+        ],
+      },
+    },
+    {
+      run: "run-1",
+      seq: 2,
+      at: new Date(0).toISOString(),
+      kind: "checkpoint",
+      message: "2 files changed (+12 -0)",
+      role: "implementer",
+      step: "task-01",
+      data: {
+        commit: "c".repeat(40),
+        ref: "refs/epochvane/checkpoint",
+        gitDir: "/g",
+        files: [
+          { path: "git.py", added: 3, removed: 0 },
+          { path: "engine/foo.py", added: 9, removed: 0 },
+        ],
+      },
+    },
+    {
+      run: "run-1",
+      seq: 3,
+      at: new Date(0).toISOString(),
+      kind: "closing",
+      message: "Changed git.py and added tests. Ask me to push or open a PR.",
+      role: null,
+      step: null,
+      data: {},
+    },
+    {
+      run: "run-1",
+      seq: 4,
+      at: new Date(0).toISOString(),
+      kind: "phase",
+      message: "Completed",
+      role: null,
+      step: null,
+      data: {},
+    },
+  ];
+  const chat = await startedWithPersistence(
+    {
+      version: 1,
+      data: {
+        runs: [{ namespace: "epochvane", uid: "run-1", project: "demo" }],
+        project: "demo",
+      },
+    },
+    { project: "demo" },
+    { api },
+  );
+  await settle();
+  api.routes = [{ kind: "answer", reply: "It changed git.py." }];
+  await chat.prompt("m1");
+  assert.deepEqual(api.posts.find((post) => post.path === "/chats/route"), {
+    path: "/chats/route",
+    body: {
+      namespace: "epochvane",
+      run: "run-1",
+      message: "Do it",
+      clientMessageId: "m1",
+      summary: "Changed git.py and added tests. Ask me to push or open a PR.",
+      plan: "Add the report\n- Write the report\n- Add tests",
+      files: ["git.py", "engine/foo.py"],
+    },
+  });
+  await chat.connection.close();
+});
+
+async function replayedFollowUp(childRequestData: Record<string, unknown>) {
+  const api = new FakeApi();
+  const event = (
+    run: string,
+    seq: number,
+    kind: string,
+    message: string,
+    overrides: Partial<RunEvent> = {},
+  ): RunEvent => ({
+    run,
+    seq,
+    at: new Date(0).toISOString(),
+    kind,
+    message,
+    role: null,
+    step: null,
+    data: {},
+    ...overrides,
+  });
+  api.history["run-1"] = [
+    event("run-1", 1, "request", "Write a report"),
+    event("run-1", 2, "closing", "Done."),
+    event("run-1", 3, "phase", "Completed"),
+    event("run-1", 4, "chat.message", "Rewrite the whole report", {
+      step: "route",
+      data: { clientMessageId: "m2" },
+    }),
+    event("run-1", 5, "chat.reply", "Planning the larger change.", {
+      role: "planner",
+      step: "route",
+    }),
+  ];
+  api.history["run-2"] = [
+    event(
+      "run-2",
+      1,
+      "request",
+      "Rewrite the whole report\n\nContext: this follows an earlier request in the same conversation:\nWrite a report",
+      { data: childRequestData },
+    ),
+    event("run-2", 2, "agent.text", "Rewrote the report.", {
+      role: "implementer",
+      step: "task-01",
+    }),
+    event("run-2", 3, "phase", "Completed"),
+  ];
+  const events: ProviderEvent[] = [];
+  const provider = createEpochvaneProvider({
+    api: api as unknown as EpochvaneApi,
+    namespace: async () => "epochvane",
+    origin: async () => undefined,
+    stopGraceMs: 50,
+  });
+  const connection = await provider.connect({
+    versions: [1],
+    capabilities: ["prompt.message"],
+  });
+  connection.onEvent((event) => void events.push(event));
+  await connection.send({
+    type: "session.open",
+    requestId: "open",
+    sessionId: "s1",
+    history: "replay",
+    persistence: {
+      version: 1,
+      data: {
+        runs: [
+          { namespace: "epochvane", uid: "run-1", project: "demo" },
+          { namespace: "epochvane", uid: "run-2", project: "demo" },
+        ],
+        project: "demo",
+      },
+    },
+    config: {
+      cwd: "/repo",
+      env: {},
+      mcpServers: {},
+      settings: {},
+      providerOptions: { project: "demo" },
+      persist: true,
+    },
+  });
+  await settle();
+  const texts = timelineItems(events).flatMap((item) =>
+    item.type === "user_message" || item.type === "assistant_message"
+      ? [`${item.type}:${item.text}`]
+      : [],
+  );
+  return { api, events, connection, texts };
+}
+
+test("a replayed follow-up shows the message once, before its reply and run output", async () => {
+  const { connection, texts } = await replayedFollowUp({ clientMessageId: "m2" });
+  assert.deepEqual(texts, [
+    "user_message:Write a report",
+    "assistant_message:Done.",
+    "user_message:Rewrite the whole report",
+    "assistant_message:Planning the larger change.",
+    "assistant_message:Rewrote the report.",
+  ]);
+  await connection.close();
+});
+
+test("a replayed follow-up without a client message id still shows the message once", async () => {
+  const { connection, texts } = await replayedFollowUp({});
+  assert.deepEqual(texts, [
+    "user_message:Write a report",
+    "assistant_message:Done.",
+    "user_message:Rewrite the whole report",
+    "assistant_message:Planning the larger change.",
+    "assistant_message:Rewrote the report.",
+  ]);
+  await connection.close();
+});
+
+test("a refused publish shows the engine's detail and creates no run", async () => {
+  const { api, events, send, connection } = await started();
+  api.push("phase", "Completed");
+  await settle();
+  api.routes = [
+    { kind: "publish", reply: "Pushing the branch and opening a PR.", pullRequest: true },
+  ];
+  api.reject = (path) =>
+    path.endsWith("/publish")
+      ? new ApiError(
+          'POST /runs/epochvane/run-1/publish: {"detail":"the profile denies push"}',
+          409,
+        )
+      : undefined;
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "create a PR" }] },
+    },
+  });
+  assert.equal(api.posts.filter((post) => post.path === "/runs").length, 1);
+  const items = events.flatMap((e) => (e.type === "timeline.item" ? [e.item] : []));
+  const published = items.find((item) => item.id === "published-m2");
+  assert.equal(
+    published?.type === "assistant_message" ? published.text : undefined,
+    "the profile denies push",
+  );
+  assert.equal(turns(events).at(-1)?.state, "completed");
+  await connection.close();
+});
+
+test("a publish stopped in flight still shows its outcome", async () => {
+  const { api, events, send, connection } = await started();
+  api.push("phase", "Completed");
+  await settle();
+  const publication = held<unknown>();
+  api.publication = publication.promise;
+  api.routes = [
+    { kind: "publish", reply: "Pushing the branch and opening a PR.", pullRequest: true },
+  ];
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "create a PR" }] },
+    },
+  });
+  assert.ok(api.posts.some((post) => post.path.endsWith("/publish")));
+  await send({ type: "session.interrupt", requestId: "i1", sessionId: "s1" });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  publication.resolve({
+    branch: "epochvane/run-1",
+    pushed: true,
+    url: "https://example.test/pull/1",
+    error: null,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+
+  assert.equal(
+    assistantText(timelineItems(events), "published-m2"),
+    "The pull request is open: https://example.test/pull/1",
+  );
+  assert.deepEqual(
+    turns(events)
+      .filter((turn) => turn.turnId === "turn-m2")
+      .map((turn) => turn.state),
+    ["started", "canceled"],
+  );
+  assert.equal(api.posts.filter((post) => post.path === "/runs").length, 1);
+  await connection.close();
+});
+
+test("a publish refusal stopped in flight still shows its refusal", async () => {
+  const { api, events, send, connection } = await started();
+  api.push("phase", "Completed");
+  await settle();
+  let rejectPublication!: (error: unknown) => void;
+  api.publication = new Promise<unknown>((_, reject) => {
+    rejectPublication = reject;
+  });
+  api.routes = [
+    { kind: "publish", reply: "Pushing the branch and opening a PR.", pullRequest: true },
+  ];
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "create a PR" }] },
+    },
+  });
+  assert.ok(api.posts.some((post) => post.path.endsWith("/publish")));
+  await send({ type: "session.interrupt", requestId: "i1", sessionId: "s1" });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  rejectPublication(
+    new ApiError(
+      'POST /runs/epochvane/run-1/publish: {"detail":"the profile denies push"}',
+      409,
+    ),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 60));
+
+  assert.equal(assistantText(timelineItems(events), "published-m2"), "the profile denies push");
+  assert.deepEqual(
+    turns(events)
+      .filter((turn) => turn.turnId === "turn-m2")
+      .map((turn) => turn.state),
+    ["started", "canceled"],
   );
   await connection.close();
 });
@@ -1170,13 +1988,12 @@ test("a refused continuing run reports the engine's message and records no run",
       { api, continueRetryMs: 10 },
     ).then(async (chat) => {
       await chat.prompt("m1");
-      await settle();
+      await new Promise((resolve) => setTimeout(resolve, 60));
       const result = chat.events.find(
-        (e) => e.type === "session.prompt_result" && e.sessionId === "s1",
+        (e) => e.type === "session.turn" && e.turnId === "turn-m1" && e.state === "failed",
       );
-      assert.ok(result?.type === "session.prompt_result");
-      assert.equal(result.result.type, "failed");
-      assert.equal(result.result.error.message, error.message);
+      assert.ok(result?.type === "session.turn" && result.state === "failed");
+      assert.equal(result.error?.message, error.message);
       assert.equal(api.posts.filter((post) => post.path === "/runs").length, 0);
       for (const event of chat.events) {
         if (event.type !== "session.persistence") continue;

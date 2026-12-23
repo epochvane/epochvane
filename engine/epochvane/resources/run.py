@@ -23,6 +23,8 @@ class AgentRunSpec(Model):
     workflow_ref: RefField | None = None
     objective: str
     continues: RunUid | None = None
+    skip_planning: bool = False
+    client_message_id: str | None = None
     limits: RunLimits = RunLimits()
     publication: Publication = Publication()
 

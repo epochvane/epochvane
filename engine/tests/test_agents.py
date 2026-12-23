@@ -1,6 +1,14 @@
 import pytest
 
-from epochvane.agents import ReplyFormatError, Validation, parse_plan, parse_review, repair_task
+from epochvane.agents import (
+    ReplyFormatError,
+    Validation,
+    parse_plan,
+    parse_review,
+    parse_route,
+    repair_task,
+    route_prompt,
+)
 
 
 def test_parses_plan_wrapped_in_prose():
@@ -171,6 +179,55 @@ def test_the_builder_gets_the_task_brief_and_the_planner_is_told_to_keep_tasks_s
 
     assert "one to three files" in _PLAN_FORMAT
     assert '"doneWhen"' in _PLAN_FORMAT
+
+
+def test_route_prompt_carries_context_and_stays_bounded(config_dir):
+    from epochvane.config import YamlConfigurationProvider
+    from epochvane.resolution import RunResolver
+    from epochvane.resources import AgentRun
+
+    run = AgentRun(
+        metadata={"name": "r", "namespace": "epochvane", "uid": "u-1"},
+        spec={"projectRef": "platform-ops", "objective": "Write a report"},
+    )
+    snapshot = RunResolver(YamlConfigurationProvider(config_dir).load()).resolve(run)
+    prompt = route_prompt(
+        snapshot, "what did you change in git.py?", "Changed git.py", "Fix git.py", ("git.py",)
+    )
+    assert prompt.startswith("You are the architect in a chat about finished work.")
+    assert "what did you change in git.py?" in prompt
+    assert "Changed git.py" in prompt
+    assert "git.py" in prompt
+    assert "secrets/**" in prompt
+    bounded = route_prompt(
+        snapshot,
+        "create a PR",
+        "x" * 50_000,
+        "y" * 50_000,
+        tuple(f"f{i}.py" for i in range(60)),
+    )
+    assert len(bounded) < 12_000
+    assert "f49.py" in bounded and "f50.py" not in bounded
+    assert "10 more" in bounded
+    assert "What the run did:" not in route_prompt(snapshot, "hi", "", "", ())
+
+
+def test_parse_route_accepts_prose_and_reads_pull_request():
+    route = parse_route(
+        'Sure:\n{"kind": "publish", "reply": "Pushing the branch and opening a PR.", '
+        '"pullRequest": true}'
+    )
+    assert (route.kind, route.pull_request) == ("publish", True)
+    assert parse_route('{"kind": "answer", "reply": "It changed git.py."}').pull_request is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    ['{"kind": "publish-now", "reply": "x"}', '{"kind": "answer", "reply": ""}'],
+)
+def test_parse_route_rejects_unknown_kind_and_empty_reply(text):
+    with pytest.raises(ReplyFormatError):
+        parse_route(text)
 
 
 def test_a_takeover_task_lists_what_is_left():

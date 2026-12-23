@@ -1,4 +1,5 @@
 from .activities import RunActivities
+from .chat import PublishWorkflow, RouteWorkflow
 from .client import (
     TASK_QUEUE,
     ContinuationError,
@@ -17,12 +18,26 @@ from .contract import (
     RunStatus,
     StopRequest,
 )
+from .requests import (
+    AlreadyPublishing,
+    PublishDenied,
+    PublishFailed,
+    RequestRefused,
+    RoutingFailed,
+    RunNotFound,
+    RunStillRunning,
+    WorkspaceGone,
+    finished_run,
+    publish_run,
+    route_message,
+)
 from .worker import build_worker
 from .workflow import AgentRunWorkflow
 
 __all__ = [
     "TASK_QUEUE",
     "AgentRunWorkflow",
+    "AlreadyPublishing",
     "ContinuationError",
     "Decision",
     "Failure",
@@ -32,10 +47,22 @@ __all__ = [
     "PendingDecision",
     "Phase",
     "Publication",
+    "PublishDenied",
+    "PublishFailed",
+    "PublishWorkflow",
+    "RequestRefused",
+    "RouteWorkflow",
+    "RoutingFailed",
     "RunActivities",
+    "RunNotFound",
     "RunStatus",
+    "RunStillRunning",
     "StopRequest",
+    "WorkspaceGone",
     "build_worker",
     "connect",
+    "finished_run",
+    "publish_run",
+    "route_message",
     "start_run",
 ]

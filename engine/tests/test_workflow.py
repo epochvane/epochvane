@@ -1,5 +1,6 @@
 import asyncio
 import json
+import shutil
 import subprocess
 import uuid
 from datetime import timedelta
@@ -22,9 +23,13 @@ from epochvane.orchestration import (
     Decision,
     Guidance,
     Phase,
+    PublishDenied,
     RunActivities,
+    RunStillRunning,
     StopRequest,
+    WorkspaceGone,
     build_worker,
+    publish_run,
     start_run,
 )
 from epochvane.resolution import RunResolver, RunSnapshot
@@ -32,6 +37,7 @@ from epochvane.resources import AgentRun
 from epochvane.runtimes import (
     AgentActivity,
     AgentReply,
+    AgentUsage,
     FailureKind,
     RuntimeFailure,
     ScriptedRuntime,
@@ -277,6 +283,65 @@ async def test_review_rejection_triggers_repair(env, make_worker, snapshot_for):
     assert status.repair_round == 1
     assert [r.task_id for r in status.results] == ["task-01", "repair-01"]
     assert status.publication is None
+
+
+async def test_on_request_finishes_without_a_gate_or_a_push(
+    env, make_worker, snapshot_for, origin, event_store
+):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "OnRequest"})
+    async with make_worker() as worker:
+        status = await result(await start_run(env.client, snapshot, worker.task_queue))
+
+    assert status.phase == Phase.COMPLETED
+    assert status.publication is None
+    assert not kinds(event_store, snapshot, "decision.requested")
+    assert branch_files(origin, snapshot.branch) == []
+    [closing] = kinds(event_store, snapshot, "closing")
+    assert "EPOCHVANE.md" in closing.message
+    assert "ask me to push" in closing.message
+    assert "{" not in closing.message
+
+
+async def test_on_request_applies_guidance_arriving_during_review(env, make_worker, snapshot_for):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "OnRequest"})
+
+    async def during_review(request):
+        handle = env.client.get_workflow_handle(snapshot.workflow_id)
+        await handle.signal(AgentRunWorkflow.guide, Guidance(text="Add a changelog entry"))
+        return None
+
+    runtime = Scripted("reviewer", during_review)
+    async with make_worker(runtime) as worker:
+        status = await result(await start_run(env.client, snapshot, worker.task_queue))
+
+    assert status.phase == Phase.COMPLETED
+    assert [r.task_id for r in status.results] == ["task-01", "feedback-01"]
+
+
+async def test_on_request_applies_guidance_arriving_during_finish(
+    env, make_worker, snapshot_for, event_store
+):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "OnRequest"})
+
+    class GuidingGit(Git):
+        def __init__(self) -> None:
+            self.signaled = False
+
+        async def commit(self, workspace, message):
+            if not self.signaled:
+                self.signaled = True
+                handle = env.client.get_workflow_handle(snapshot.workflow_id)
+                await handle.signal(AgentRunWorkflow.guide, Guidance(text="Add a changelog entry"))
+            return await super().commit(workspace, message)
+
+    async with make_worker(git=GuidingGit()) as worker:
+        status = await result(await start_run(env.client, snapshot, worker.task_queue))
+
+    assert status.phase == Phase.COMPLETED
+    assert status.publication is None
+    assert [r.task_id for r in status.results] == ["task-01", "feedback-01"]
+    [closing] = kinds(event_store, snapshot, "closing")
+    assert "EPOCHVANE.md" in closing.message
 
 
 async def test_exhausted_repairs_ask_and_rejecting_fails_the_run(env, make_worker, snapshot_for):
@@ -949,6 +1014,58 @@ async def test_the_plan_and_its_tasks_are_shown_without_an_approval(
     assert not kinds(event_store, snapshot, "decision.requested")
 
 
+async def test_agent_usage_is_recorded(env, make_worker, snapshot_for, event_store):
+    async def with_usage(request):
+        return AgentReply(
+            text=json.dumps({"summary": "s", "tasks": [{"title": "A", "instructions": "do a"}]}),
+            usage=AgentUsage(input=10, output=5),
+        )
+
+    runtime = Scripted("planner", with_usage)
+    snapshot = snapshot_for(approvals=UNATTENDED)
+    async with make_worker(runtime) as worker:
+        status = await result(await start_run(env.client, snapshot, worker.task_queue))
+
+    assert status.phase == Phase.COMPLETED
+    [usage] = kinds(event_store, snapshot, "usage")
+    assert usage.step == "plan"
+    assert usage.role == "planner"
+    assert usage.data["model"] == "local-planner"
+    assert usage.data["inputTokens"] == 10
+    assert usage.data["outputTokens"] == 5
+    assert usage.data["cacheReadTokens"] == 0
+    assert usage.data["cacheWriteTokens"] == 0
+
+
+async def test_skip_planning_uses_one_direct_task(env, make_worker, snapshot_for):
+    runtime = RecordingRuntime()
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
+    snapshot = snapshot.model_copy(
+        update={"run": snapshot.run.model_copy(update={"skip_planning": True})}
+    )
+    async with make_worker(runtime) as worker:
+        status = await result(await start_run(env.client, snapshot, worker.task_queue))
+
+    assert status.phase == Phase.COMPLETED
+    assert "planner" not in runtime.prompts
+    assert [r.task_id for r in status.results] == ["task-01"]
+
+
+async def test_skip_planning_does_not_bypass_required_plan_approval(env, make_worker, snapshot_for):
+    runtime = RecordingRuntime()
+    snapshot = snapshot_for(approvals={"plan": "Required", "push": "Denied"})
+    snapshot = snapshot.model_copy(
+        update={"run": snapshot.run.model_copy(update={"skip_planning": True})}
+    )
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await answer(handle, "plan-1")
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert "planner" in runtime.prompts
+
+
 async def test_continuing_a_run_builds_on_the_parent_work(
     env, make_worker, snapshot_for, origin, event_store, tmp_path
 ):
@@ -1412,3 +1529,52 @@ async def test_continuing_a_run_from_another_project_is_refused(
     )
     with pytest.raises(ContinuationError, match="belongs to project"):
         await start_run(env.client, child)
+
+
+async def test_publish_run_pushes_a_finished_on_request_run(env, make_worker, snapshot_for, origin):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "OnRequest"})
+    async with make_worker() as worker:
+        status = await result(await start_run(env.client, snapshot, worker.task_queue))
+        assert status.phase == Phase.COMPLETED
+        publication = await publish_run(
+            env.client, snapshot.namespace, snapshot.uid, False, worker.task_queue
+        )
+
+    assert publication.pushed
+    assert "EPOCHVANE.md" in branch_files(origin, snapshot.branch)
+
+
+async def test_publish_run_refuses_a_push_denied_run(env, make_worker, snapshot_for):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
+    async with make_worker() as worker:
+        await result(await start_run(env.client, snapshot, worker.task_queue))
+        with pytest.raises(PublishDenied, match=snapshot.uid):
+            await publish_run(
+                env.client, snapshot.namespace, snapshot.uid, False, worker.task_queue
+            )
+
+
+async def test_publish_run_refuses_a_run_waiting_at_the_plan_gate(env, make_worker, snapshot_for):
+    snapshot = snapshot_for()
+    async with make_worker() as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await wait_for(handle, "plan-1")
+        with pytest.raises(RunStillRunning, match=snapshot.uid):
+            await publish_run(
+                env.client, snapshot.namespace, snapshot.uid, False, worker.task_queue
+            )
+        await handle.terminate()
+
+
+async def test_publish_run_refuses_a_finished_run_whose_workspace_is_gone(
+    env, make_worker, snapshot_for, tmp_path
+):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "OnRequest"})
+    async with make_worker() as worker:
+        await result(await start_run(env.client, snapshot, worker.task_queue))
+        for child in (tmp_path / "workspaces").iterdir():
+            shutil.rmtree(child)
+        with pytest.raises(WorkspaceGone, match=snapshot.uid):
+            await publish_run(
+                env.client, snapshot.namespace, snapshot.uid, False, worker.task_queue
+            )
