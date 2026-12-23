@@ -1,3 +1,4 @@
+import json
 import re
 from pathlib import Path
 
@@ -62,6 +63,66 @@ def repository_location(url: str) -> tuple[str, str]:
     if match is None:
         raise GitError(f"cannot read host and path from repository url {url!r}")
     return match["host"], match["path"].removesuffix("/").removesuffix(".git")
+
+
+async def find_change_request(repository: Repository, workspace: Workspace) -> str | None:
+    """The open change request this branch already has, or None when there is none."""
+    match repository.provider:
+        case "GitHub":
+            host, path = repository_location(repository.url)
+            command = [
+                "gh",
+                "pr",
+                "list",
+                "--repo",
+                f"{host}/{path}",
+                "--head",
+                workspace.branch,
+                "--state",
+                "open",
+                "--json",
+                "url",
+            ]
+        case "GitLab":
+            host, path = repository_location(repository.url)
+            command = [
+                "glab",
+                "mr",
+                "list",
+                "--repo",
+                f"https://{host}/{path}",
+                "--source-branch",
+                workspace.branch,
+                "-F",
+                "json",
+            ]
+        case _:
+            return None
+    result = await run_process(command, Path(workspace.path), workspace.git_env)
+    if not result.ok:
+        raise GitError(f"{command[0]} failed: {result.stderr.strip()}")
+    urls = _change_request_urls(result.stdout)
+    return urls[-1] if urls else None
+
+
+def _change_request_urls(output: str) -> list[str]:
+    try:
+        parsed = json.loads(output)
+    except ValueError:
+        return []
+    if isinstance(parsed, dict):
+        for value in parsed.values():
+            if isinstance(value, list):
+                parsed = value
+                break
+    if not isinstance(parsed, list):
+        return []
+    urls = [
+        url
+        for item in parsed
+        if isinstance(item, dict) and (url := item.get("url") or item.get("web_url"))
+    ]
+    return urls or [line.strip() for line in output.splitlines() if line.strip().startswith("http")]
 
 
 async def open_pull_request(

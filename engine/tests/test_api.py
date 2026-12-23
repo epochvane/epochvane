@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 import httpx
 import pytest
 import pytest_asyncio
+from temporalio.client import WorkflowFailureError
 from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.testing import WorkflowEnvironment
 
@@ -191,3 +192,79 @@ async def test_decisions_refuse_models_the_gate_does_not_offer(api):
     assert response.status_code == 422
     assert "not permitted" in response.json()["detail"]
     assert (await api.post(f"{path}/stop")).status_code == 202
+
+
+async def test_continuing_an_unknown_parent_is_unprocessable(api):
+    body = {"project": "platform-ops", "objective": "Do it", "continues": "absent"}
+    response = await api.post("/runs", json=body)
+    assert response.status_code == 422
+    assert "no run with that id exists" in response.text
+
+
+async def test_continuing_a_running_parent_is_conflict(api):
+    parent = (
+        await api.post("/runs", json={"project": "platform-ops", "objective": "Do it"})
+    ).json()
+    path = f"/runs/{parent['namespace']}/{parent['uid']}"
+    assert await pending_decision(api, path) == "plan-1"
+
+    body = {"project": "platform-ops", "objective": "Do more", "continues": parent["uid"]}
+    response = await api.post("/runs", json=body)
+    assert response.status_code == 409
+    assert "still running" in response.text
+
+
+async def test_continuing_a_finished_run_succeeds_and_is_listed(api):
+    parent = (
+        await api.post("/runs", json={"project": "platform-ops", "objective": "Do it"})
+    ).json()
+    path = f"/runs/{parent['namespace']}/{parent['uid']}"
+    assert await pending_decision(api, path) == "plan-1"
+    assert (await api.post(f"{path}/stop")).status_code == 202
+    parent_status = await wait_for_phase(api, path, "Stopped")
+
+    body = {"project": "platform-ops", "objective": "Do more", "continues": parent["uid"]}
+    created = await api.post("/runs", json=body)
+    assert created.status_code == 201
+    child = created.json()
+    assert child["continues"] == parent["uid"]
+    child_path = f"/runs/{child['namespace']}/{child['uid']}"
+
+    for _ in range(100):
+        status = (await api.get(child_path)).json()
+        if status.get("workspace"):
+            break
+        await asyncio.sleep(0.1)
+    assert status["workspace"]["base"], "the child must start from the parent's base commit"
+    assert status["workspace"]["base"] == parent_status["workspace"]["base"]
+
+    listed = {r["uid"]: r for r in (await api.get("/runs")).json()}
+    assert listed[child["uid"]]["continues"] == parent["uid"]
+    assert (await api.post(f"{child_path}/stop")).status_code == 202
+
+
+async def test_continuing_a_parent_without_a_result_recovers_its_base_from_the_status(api, env):
+    parent = (
+        await api.post("/runs", json={"project": "platform-ops", "objective": "Do it"})
+    ).json()
+    path = f"/runs/{parent['namespace']}/{parent['uid']}"
+    assert await pending_decision(api, path) == "plan-1"
+    base = (await api.get(path)).json()["workspace"]["base"]
+    assert base
+
+    handle = env.client.get_workflow_handle(f"epochvane/{parent['namespace']}/{parent['uid']}")
+    memo = await (await handle.describe()).memo()
+    assert memo["base"] == ""
+    await handle.terminate()
+    with pytest.raises(WorkflowFailureError):
+        await handle.result()
+
+    body = {"project": "platform-ops", "objective": "Do more", "continues": parent["uid"]}
+    created = await api.post("/runs", json=body)
+    assert created.status_code == 201, created.text
+    child = created.json()
+    child_path = f"/runs/{child['namespace']}/{child['uid']}"
+    assert await pending_decision(api, child_path) == "plan-1"
+    status = (await api.get(child_path)).json()
+    assert status["workspace"]["base"] == base
+    assert (await api.post(f"{child_path}/stop")).status_code == 202

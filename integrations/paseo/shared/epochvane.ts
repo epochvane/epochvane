@@ -11,7 +11,11 @@ export const settingsDefinition = defineSettings({
   }),
 });
 
-export const runRef = z.object({ namespace: z.string(), uid: z.string() });
+export const runRef = z.object({
+  namespace: z.string(),
+  uid: z.string(),
+  project: z.string().optional(),
+});
 export type RunRef = z.infer<typeof runRef>;
 
 export const project = z.object({

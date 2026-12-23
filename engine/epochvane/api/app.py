@@ -17,14 +17,16 @@ from epochvane.config import ConfigurationProvider, ResourceNotFound
 from epochvane.events import JsonlEventStore, RunEvent
 from epochvane.orchestration import (
     AgentRunWorkflow,
+    ContinuationError,
     Decision,
     Guidance,
+    ParentStillRunning,
     RunStatus,
     StopRequest,
     start_run,
 )
 from epochvane.resolution import ResolutionError, RunResolver, permitted_models
-from epochvane.resources import AgentModel, AgentProfile, AgentProject, AgentRun
+from epochvane.resources import AgentModel, AgentProfile, AgentProject, AgentRun, RunUid
 from epochvane.resources.base import Model
 
 
@@ -35,6 +37,8 @@ class RunRequest(Model):
     profile: str | None = None
     models: dict[str, str] = {}
     """A permitted model per role, by AgentModel name, instead of the profile's own."""
+    continues: RunUid | None = None
+    """The uid of a finished run whose branch and work this run builds on."""
     namespace: str = "epochvane"
 
 
@@ -45,6 +49,7 @@ class RunSummary(Model):
     project: str
     execution: str
     status: RunStatus | None = None
+    continues: str | None = None
 
 
 class DecisionRequest(Model):
@@ -135,6 +140,7 @@ def create_app(
                 "projectRef": request.project,
                 "profileRef": request.profile,
                 "objective": request.objective,
+                "continues": request.continues,
             },
         )
         try:
@@ -142,13 +148,21 @@ def create_app(
         except ResolutionError as error:
             raise HTTPException(422, str(error)) from error
         kwargs = {"task_queue": task_queue} if task_queue else {}
-        await start_run(client, snapshot, **kwargs)
+        try:
+            await start_run(client, snapshot, **kwargs)
+        except ParentStillRunning as error:
+            raise HTTPException(409, str(error)) from error
+        except ContinuationError as error:
+            raise HTTPException(422, str(error)) from error
+        except RPCError as error:
+            raise HTTPException(503, f"the workflow service is unavailable: {error}") from error
         return RunSummary(
             namespace=request.namespace,
             uid=uid,
             name=name,
             project=request.project,
             execution="RUNNING",
+            continues=request.continues,
         )
 
     @app.get("/runs")
@@ -216,6 +230,7 @@ def create_app(
             project=memo.get("project", ""),
             execution=_execution(execution.status),
             status=await _status(execution.id),
+            continues=memo.get("continues"),
         )
 
     return app

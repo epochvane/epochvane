@@ -296,8 +296,12 @@ provider**. Each run is a normal Paseo chat:
   turn before delivering a typed message, so the Bridge waits a few seconds before stopping, and a
   message in that window interrupts the current step instead. The step continues its agent session
   with your message, so nothing it has done so far is lost. A message after a run finishes starts a
-  follow-up run in the same chat.
-- Chats survive restarts: reopening replays the run and resumes a run that is still going.
+  follow-up run in the same chat that keeps the earlier work: it runs on the same branch from the
+  same base commit, starting from the files of the parent's latest checkpoint, so the result is one
+  cumulative diff against the original base, and an open change request is updated instead of
+  duplicated.
+- Chats survive restarts: reopening replays the run and resumes a run that is still going. A new
+  chat starts fresh, and switching a chat to another project starts fresh in that project.
 - **Changes show in the workspace.** After each task the engine records a checkpoint commit on
   `refs/epochvane/checkpoint` in the run's git directory, each one building on the last; the
   branch and what publish commits are untouched. The Bridge fetches each checkpoint into the chat's
@@ -305,6 +309,11 @@ provider**. Each run is a normal Paseo chat:
   run's work. It never overwrites anything: a worktree with uncommitted changes, or a branch with
   commits the run does not have, is left alone and the chat says why. This needs the Paseo daemon
   to read the worker's workspaces, as when both run on the same host.
+
+A follow-up has limits. The parent's workspace must still be on the worker; a run stopped mid-task
+loses edits made after its last completed task's checkpoint, and those are not carried over. If the
+published branch has commits the parent run did not make, the follow-up fails early with that
+message instead of building on it. If the change request was merged or closed, a new one is opened.
 
 ```sh
 cd integrations/paseo && npm install && npm run typecheck && npm test
@@ -324,7 +333,7 @@ Set the API URL (and namespace) under the plugin's Connection settings.
 | --- | --- |
 | `GET /projects` | Configured projects with their default profile |
 | `GET /profiles` | Profiles with each role's model and permitted `choices`; `?namespace=` (default `epochvane`) |
-| `POST /runs` | Start a run `{project, objective, name?, profile?, models?}`; `models` maps a role to one of its permitted AgentModels |
+| `POST /runs` | Start a run `{project, objective, name?, profile?, models?, continues?}`; `models` maps a role to one of its permitted AgentModels, and `continues` names a finished run from the same project whose branch and work this run builds on. A parent that is still running is refused with `409`; an unknown parent or one from another project with `422` |
 | `GET /runs` | Recent runs with status |
 | `GET /runs/{ns}/{uid}` | Run status |
 | `POST /runs/{ns}/{uid}/decisions/{id}` | Answer a decision `{approved, comment?, model?}`; `model` retries a failed step with another permitted model |
@@ -338,7 +347,7 @@ Set the API URL (and namespace) under the plugin's Connection settings.
 | --- | --- |
 | `epochvane validate PATH...` | Load and validate resources |
 | `epochvane resolve RUN -c CONFIG` | Print the resolved run snapshot |
-| `epochvane run RUN -c CONFIG` | Start a run and print its workflow id; `--model role=AgentModel` (repeatable) picks a permitted model per role |
+| `epochvane run RUN -c CONFIG` | Start a run and print its workflow id; `--model role=AgentModel` (repeatable) picks a permitted model per role. An AgentRun file may name the run it continues with `spec.continues: <run uid>`; refusals are reported as errors |
 | `epochvane status ID` | Show run phase, progress and pending decision |
 | `epochvane decide ID DECISION --approve/--reject [--model M]` | Answer a pending decision; `--model` retries a failed step with another permitted model |
 | `epochvane guide ID TEXT [--interrupt]` | Steer a run; `--interrupt` makes the running step continue its session with the guidance now |
@@ -461,8 +470,9 @@ do not, and (in mode b) the internet does.
   `*_SECRET` and `*_PASSWORD` environment variables, are masked before an event is stored, so they
   never reach the API or the Paseo Bridge.
 - **Upgrading the worker.** Workflow changes are guarded with Temporal patches (`failure-gates`,
-  `run-budget`), and histories recorded before them are replayed in the test suite, so runs started on
-  older code keep replaying after an upgrade and pick up failure gates for any later failure. Runs
+  `run-budget`, `continues`), and histories recorded before them are replayed in the test suite, so
+  runs started on older code keep replaying after an upgrade and pick up failure gates for any later
+  failure. Runs
   started before this release still carry `maxRunDuration` as a Temporal execution timeout and are
   terminated at it; only new runs get the budget gate. Changes without a patch still need a drain:
   let in-flight runs finish (or reject their pending decisions) before upgrading.

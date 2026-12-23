@@ -23,6 +23,12 @@ _GUIDANCE = "Operator guidance (follow all of it; later notes override earlier o
 def _context(snapshot: RunSnapshot, guidance: tuple[str, ...]) -> str:
     context = snapshot.project.context
     lines = [f"Project: {snapshot.project_name}", f"Objective:\n{snapshot.run.objective.strip()}"]
+    if continuation := snapshot.continuation:
+        lines.append(
+            "This run continues an earlier one. The working directory already holds that run's "
+            f"changes (branch {continuation.branch}); build on them rather than starting over, "
+            "and keep the result a coherent whole."
+        )
     if guidance:
         notes = "\n".join(f"- {note.strip()}" for note in guidance)
         lines.append(f"{_GUIDANCE}\n{notes}")

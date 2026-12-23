@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 
 from epochvane.resources.base import Model
-from epochvane.sandboxes import run_process
+from epochvane.sandboxes import ExecResult, run_process
 
 _IDENTITY = ("-c", "user.name=Epochvane", "-c", "user.email=epochvane@localhost")
 _HARDENING = {
@@ -20,6 +20,10 @@ class GitError(RuntimeError):
 
 
 class LegacyWorkspaceError(GitError):
+    pass
+
+
+class ContinuationWorkspaceError(GitError):
     pass
 
 
@@ -49,6 +53,8 @@ class Workspace(Model):
 
 
 CHECKPOINT_REF = "refs/epochvane/checkpoint"
+CONTINUED_REF = "refs/epochvane/continued"
+PARENT_REF = "refs/epochvane/parent"
 
 
 class FileChange(Model):
@@ -85,7 +91,78 @@ class Git:
         return Checkpoint(commit=commit, git_dir=workspace.git_dir, files=_changes(numstat))
 
     async def clone(self, url: str, base_branch: str, branch: str, dest: Path) -> Workspace:
-        workspace = Workspace(path=str(dest), branch=branch, base="")
+        workspace = await self._clone(url, base_branch, dest)
+        try:
+            (await self._run(workspace, "rev-parse", "--verify", f"refs/heads/{branch}")).strip()
+        except GitError:
+            await self._run(workspace, "checkout", "-b", branch)
+        else:
+            await self._run(workspace, "checkout", branch)
+        base = await self._run(workspace, "rev-parse", f"origin/{base_branch}")
+        return workspace.model_copy(update={"branch": branch, "base": base.strip()})
+
+    async def continue_from(
+        self, url: str, base_branch: str, parent: Workspace, dest: Path
+    ) -> Workspace:
+        """Start from the parent run's work: its branch and latest checkpoint. The branch stays
+        on the parent's head so publishing only ever adds this run's own commits; the
+        checkpoint's files are loaded into the working tree without moving HEAD onto the
+        internal checkpoint commit, and the base stays the parent's original base, so the diff
+        is cumulative across the chain. The checkpoint ref is left pointing at the parent's
+        last checkpoint, so this run's first checkpoint chains onto it."""
+        workspace = await self._clone(url, base_branch, dest)
+        try:
+            await self._run(workspace, "rev-parse", "--verify", CONTINUED_REF)
+        except GitError:
+            pass
+        else:
+            return Workspace(path=str(dest), branch=parent.branch, base=parent.base)
+        if not Path(parent.git_dir).is_dir():
+            raise ContinuationWorkspaceError(
+                f"the run this continues left no workspace on this worker ({parent.git_dir} "
+                "is gone); its work is only reachable through the published branch, so start a "
+                "fresh run from it instead"
+            )
+        await self._fetch_parent(workspace, parent)
+        try:
+            head = (await self._run(workspace, "rev-parse", "--verify", PARENT_REF)).strip()
+        except GitError as error:
+            raise ContinuationWorkspaceError(
+                f"cannot continue {parent.branch}: the run's branch is missing from its own "
+                "workspace and nothing was published to fall back on; start a fresh run "
+                "instead"
+            ) from error
+        try:
+            checkpoint = (
+                await self._run(workspace, "rev-parse", "--verify", CHECKPOINT_REF)
+            ).strip()
+        except GitError:
+            checkpoint = head
+        remote = f"origin/{parent.branch}"
+        try:
+            await self._run(workspace, "rev-parse", "--verify", remote)
+        except GitError:
+            pass
+        else:
+            try:
+                await self._exec(
+                    Path(workspace.path),
+                    "merge-base",
+                    ("--git-dir", workspace.git_dir, "merge-base", "--is-ancestor", remote, head),
+                )
+            except GitError:
+                raise ContinuationWorkspaceError(
+                    f"the published branch {parent.branch} has commits the run this continues "
+                    "did not make; refuse to build on it"
+                ) from None
+        await self._run(workspace, "checkout", "--force", "-B", parent.branch, head)
+        await self._run(workspace, "read-tree", "-u", "--reset", checkpoint)
+        await self._run(workspace, "update-ref", CONTINUED_REF, checkpoint)
+        await self._run(workspace, "update-ref", "-d", PARENT_REF)
+        return Workspace(path=str(dest), branch=parent.branch, base=parent.base)
+
+    async def _clone(self, url: str, base_branch: str, dest: Path) -> Workspace:
+        workspace = Workspace(path=str(dest), branch=base_branch, base="")
         if (dest / ".git").is_dir():
             raise LegacyWorkspaceError(
                 f"{dest} has an in-tree .git directory from an older Epochvane whose hooks and "
@@ -95,9 +172,51 @@ class Git:
             dest.parent.mkdir(parents=True, exist_ok=True)
             clone = ("clone", "--separate-git-dir", workspace.git_dir, "--branch", base_branch)
             await self._exec(dest.parent, "clone", (*clone, url, str(dest)))
-            await self._run(workspace, "checkout", "-b", branch)
-        base = await self._run(workspace, "rev-parse", f"origin/{base_branch}")
-        return workspace.model_copy(update={"base": base.strip()})
+        return workspace
+
+    async def _fetch_parent(self, workspace: Workspace, parent: Workspace) -> None:
+        refspecs = [f"+{parent.branch}:{PARENT_REF}"]
+        try:
+            await self._exec(
+                Path(parent.git_dir),
+                "rev-parse",
+                ("--git-dir", parent.git_dir, "rev-parse", "--verify", CHECKPOINT_REF),
+            )
+            refspecs.append(f"+{CHECKPOINT_REF}:{CHECKPOINT_REF}")
+        except GitError:
+            pass
+        try:
+            await self._exec(
+                Path(workspace.path),
+                "fetch",
+                (
+                    "--git-dir",
+                    workspace.git_dir,
+                    "fetch",
+                    "--no-tags",
+                    parent.git_dir,
+                    *refspecs,
+                ),
+            )
+        except GitError:
+            if not await self._has_ref(parent, f"refs/heads/{parent.branch}"):
+                raise ContinuationWorkspaceError(
+                    f"cannot continue {parent.branch}: the run's branch is missing from its own "
+                    "workspace and nothing was published to fall back on; start a fresh run "
+                    "instead"
+                ) from None
+            raise
+
+    async def _has_ref(self, workspace: Workspace, ref: str) -> bool:
+        try:
+            await self._exec(
+                Path(workspace.path),
+                "rev-parse",
+                ("--git-dir", workspace.git_dir, "rev-parse", "--verify", ref),
+            )
+        except GitError:
+            return False
+        return True
 
     async def diff(self, workspace: Workspace) -> str:
         await self._stage(workspace)
@@ -129,13 +248,15 @@ class Git:
         self, workspace: Workspace, command: str, *args: str, config: tuple[str, ...] = ()
     ) -> str:
         trusted = ("--git-dir", workspace.git_dir, "--work-tree", workspace.path)
-        return await self._exec(Path(workspace.path), command, (*trusted, *config, command, *args))
+        return (
+            await self._exec(Path(workspace.path), command, (*trusted, *config, command, *args))
+        ).stdout
 
-    async def _exec(self, cwd: Path, command: str, args: tuple[str, ...]) -> str:
+    async def _exec(self, cwd: Path, command: str, args: tuple[str, ...]) -> ExecResult:
         result = await run_process(("git", *_HARDENING_ARGS, *args), cwd)
         if not result.ok:
             raise GitError(f"git {command} failed: {result.stderr.strip()}")
-        return result.stdout
+        return result
 
 
 def _changes(numstat: str) -> tuple[FileChange, ...]:

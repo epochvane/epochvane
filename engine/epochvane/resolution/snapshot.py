@@ -5,7 +5,7 @@ from epochvane.resources.base import Model
 from epochvane.resources.models import AgentModelSpec, ModelProviderSpec
 from epochvane.resources.profile import Approvals, ProfileLimits
 from epochvane.resources.project import AgentProjectSpec
-from epochvane.resources.run import AgentRunSpec
+from epochvane.resources.run import AgentRunSpec, RunUid
 from epochvane.resources.runtime import AgentRuntimeSpec
 
 
@@ -58,6 +58,12 @@ class ResolvedRole(Model):
         )
 
 
+class Continuation(Model):
+    parent_uid: RunUid
+    branch: str
+    base: str
+
+
 class RunSnapshot(Model):
     run_name: str
     namespace: str
@@ -69,6 +75,7 @@ class RunSnapshot(Model):
     approvals: Approvals
     limits: ProfileLimits
     roles: dict[str, ResolvedRole]
+    continuation: Continuation | None = None
 
     @property
     def digest(self) -> str:

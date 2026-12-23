@@ -63,6 +63,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   directory, chained on the previous one, and a `checkpoint` event reports the commit and changed
   files. Epochvane Bridge fast-forwards the chat's worktree to each checkpoint when it is clean and
   its branch is an ancestor, so Paseo's change counts and diff show the run's work.
+- Follow-ups: `AgentRun` accepts `spec.continues`, naming a finished run whose branch and work this
+  run builds on (also `continues` on `POST /runs`). A continuing run starts from the parent's
+  branch, base commit and latest checkpoint files; it pushes to the parent's published branch and
+  updates its open change request instead of opening a second one, so the result is one cumulative
+  diff against the original base. A parent that is still running is refused with `409`; an unknown
+  parent or one from another project with `422`. The workspace setup runs under a new workflow
+  patch, `continues`, which only continuing runs record, so existing runs replay unchanged.
+- Epochvane Bridge: a message after a run finishes starts a follow-up that continues the chat's
+  last run and updates its change request; a new chat or a project switch starts fresh. A parent
+  that is still closing over is retried briefly (`409`), and any other refusal is reported in the
+  chat without recording a run.
 
 ### Changed
 - Plans no longer wait for approval by default (`approvals.plan` defaults to `NotRequired`): a run

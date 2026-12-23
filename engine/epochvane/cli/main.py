@@ -15,6 +15,7 @@ from epochvane.events import JsonlEventStore, Redactor
 from epochvane.models import ModelProxy
 from epochvane.orchestration import (
     AgentRunWorkflow,
+    ContinuationError,
     Decision,
     Guidance,
     RunActivities,
@@ -77,7 +78,10 @@ def run(
     snapshot = _snapshot(run_file, config, model)
 
     async def start() -> None:
-        handle = await start_run(await connect(address, namespace), snapshot)
+        try:
+            handle = await start_run(await connect(address, namespace), snapshot)
+        except ContinuationError as error:
+            raise typer.BadParameter(str(error)) from error
         typer.echo(handle.id)
 
     asyncio.run(start())

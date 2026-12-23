@@ -24,6 +24,7 @@ def build_worker(
         activities=[
             activities.emit,
             activities.prepare_workspace,
+            activities.continue_workspace,
             activities.plan,
             activities.implement,
             activities.take_over,

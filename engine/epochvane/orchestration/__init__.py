@@ -1,5 +1,12 @@
 from .activities import RunActivities
-from .client import TASK_QUEUE, connect, start_run
+from .client import (
+    TASK_QUEUE,
+    ContinuationError,
+    ParentNotFound,
+    ParentStillRunning,
+    connect,
+    start_run,
+)
 from .contract import (
     Decision,
     Failure,
@@ -16,9 +23,12 @@ from .workflow import AgentRunWorkflow
 __all__ = [
     "TASK_QUEUE",
     "AgentRunWorkflow",
+    "ContinuationError",
     "Decision",
     "Failure",
     "Guidance",
+    "ParentNotFound",
+    "ParentStillRunning",
     "PendingDecision",
     "Phase",
     "Publication",

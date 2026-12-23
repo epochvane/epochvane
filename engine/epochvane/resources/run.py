@@ -1,6 +1,11 @@
-from typing import Literal
+from typing import Annotated, Literal
+
+from pydantic import Field
 
 from .base import Model, RefField, Resource
+
+UID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
+RunUid = Annotated[str, Field(pattern=UID_PATTERN)]
 
 
 class RunLimits(Model):
@@ -17,6 +22,7 @@ class AgentRunSpec(Model):
     profile_ref: RefField | None = None
     workflow_ref: RefField | None = None
     objective: str
+    continues: RunUid | None = None
     limits: RunLimits = RunLimits()
     publication: Publication = Publication()
 
