@@ -121,6 +121,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   output produced so far for the diagnostic.
 
 ### Fixed
+- Paseo plugin: a message sent while a run works steers the step in progress even when Paseo
+  shows the chat as idle (as it can after a plugin reload); it was queued for the next step. A
+  message at a decision is still feedback for that decision.
 - Reviewing a change whose diff exceeded 128 KiB failed with "Argument list too long" and retried
   forever, because the review prompt carried the whole diff as one command-line argument. The
   prompt now carries whole per-file diffs up to 48 KB and lists the remaining files for the

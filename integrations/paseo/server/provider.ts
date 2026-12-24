@@ -446,7 +446,10 @@ class Connection {
     }
 
     const active = session.active;
-    if (active && (await this.guide(session, active.run, text, prompt))) {
+    // While the run works, a message steers the step in progress (it resumes the same session
+    // with the message), as a coding agent would. At a decision it is feedback for that decision.
+    const steer = prompt.delivery === "steer" || !active?.permission;
+    if (active && (await this.guide(session, active.run, text, prompt, steer))) {
       return reply({ type: "steer", turnId: active.turnId });
     }
     const parked = this.unpark(session);
