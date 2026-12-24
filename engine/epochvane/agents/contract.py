@@ -28,6 +28,17 @@ class Plan(Model):
 class TaskResult(Model):
     task_id: str
     summary: str
+    loop: str = ""
+    """Why the build was interrupted for making no progress; empty when it finished."""
+
+
+TaskDecision = Literal["accept", "fix", "revise", "take_over", "ask"]
+
+
+class TaskCheck(Model):
+    decision: TaskDecision
+    summary: str
+    issues: tuple[str, ...] = ()
 
 
 class Validation(Model):

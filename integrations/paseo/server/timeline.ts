@@ -57,6 +57,13 @@ export function timelineItem(event: RunEvent): ProviderTimelineItem | null {
       return { type: "notification", id, level: "warning", message: retrying(event) };
     case "agent.failed":
       return { type: "notification", id, level: "error", message: retrying(event) };
+    case "task.check":
+      return {
+        type: "notification",
+        id,
+        level: event.data.state === "accepted" ? "info" : "warning",
+        message: `${event.step ?? "Task"}: ${event.message}`,
+      };
     case "checkpoint":
       return {
         type: "notification",
@@ -109,7 +116,11 @@ function phase(id: string, value: string): ProviderTimelineItem | null {
 
 function decisionText(event: RunEvent): string {
   const subjects: Record<string, string> = { failure: "Step failed", budget: "Run budget used up" };
-  const fallback = event.step?.startsWith("publish") ? "Ready to publish" : "Proposed plan";
+  const fallback = event.step?.startsWith("publish")
+    ? "Ready to publish"
+    : event.step?.startsWith("check")
+      ? "Task needs your decision"
+      : "Proposed plan";
   const subject = subjects[String(event.data.kind)] ?? fallback;
   return `**${subject}** (${event.step})\n\n${event.message}`;
 }

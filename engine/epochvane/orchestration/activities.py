@@ -15,14 +15,18 @@ from epochvane.agents import (
     Plan,
     Review,
     Route,
+    TaskCheck,
     TaskResult,
     Validation,
+    checker_prompt,
     continuation_prompt,
     implementer_prompt,
+    parse_check,
     parse_plan,
     parse_review,
     parse_route,
     planner_prompt,
+    replanner_prompt,
     resumed_prompt,
     reviewer_prompt,
     route_prompt,
@@ -45,10 +49,13 @@ from epochvane.runtimes import (
     AgentUsage,
     FailureKind,
     Liveness,
+    Looping,
+    ProgressWatchdog,
     RuntimeAdapter,
     RuntimeFailure,
     Shell,
     scrub_state,
+    unless_looping,
     watched,
 )
 from epochvane.sandboxes import Sandbox, SandboxProvider, SandboxRequest
@@ -64,10 +71,12 @@ from epochvane.scm import (
 
 from .closing import closing_message
 from .contract import (
+    CheckInput,
     Closing,
     FinishInput,
     Publication,
     PublishInput,
+    ReplanInput,
     ReviewInput,
     RouteInput,
     StepInput,
@@ -107,6 +116,18 @@ def _recoverable[A: StepInput, R](role: str) -> Callable[[_Activity[A, R]], _Act
         return recover
 
     return decorate
+
+
+def _build_watchdog(task_input: TaskInput) -> ProgressWatchdog | None:
+    if not task_input.watch:
+        return None
+    limits = task_input.snapshot.limits
+    return ProgressWatchdog(
+        limits.max_repeated_test_runs,
+        limits.max_scratch_files,
+        test_commands=(task_input.task.test, *task_input.snapshot.project.validation.commands),
+        roots=(task_input.workspace.path, "/workspace"),
+    )
 
 
 class RunActivities:
@@ -217,8 +238,30 @@ class RunActivities:
         def result(reply: str) -> TaskResult:
             return TaskResult(task_id=task.id, summary=reply[-1000:])
 
-        done = await self._agent(task_input, role, task.id, prompt, result)
+        try:
+            done = await self._agent(
+                task_input,
+                role,
+                task.id,
+                prompt,
+                result,
+                state_key=f"{task.id}-attempt-{task_input.attempt}" if task_input.attempt else None,
+                watchdog=_build_watchdog(task_input),
+            )
+        except Looping as loop:
+            done = TaskResult(
+                task_id=task.id, summary="interrupted: no progress", loop=loop.evidence
+            )
         await self._checkpoint(task_input, task.id, role)
+        if done.loop:
+            await self._emit(
+                task_input,
+                "task.check",
+                "looping: checking",
+                role,
+                task.id,
+                {"state": "looping", "evidence": done.loop},
+            )
         return done
 
     async def _checkpoint(self, step: StepInput, step_name: str, role: str = IMPLEMENTER) -> None:
@@ -239,6 +282,17 @@ class RunActivities:
         data = checkpoint.model_dump(mode="json", by_alias=True)
         await self._emit(step, "checkpoint", message, role, step_name, data)
 
+    async def _run_command(
+        self, step: StepInput, shell: Shell, command: str, step_name: str
+    ) -> tuple[bool, str]:
+        result = await shell(["sh", "-c", command], None, COMMAND_TIMEOUT)
+        output = (result.stdout + result.stderr)[-3000:]
+        entry = f"$ {command}\nexit {result.exit_code}\n{output}"
+        await self._emit(
+            step, "validation", f"{command} → exit {result.exit_code}", step_name=step_name
+        )
+        return result.ok, entry
+
     @activity.defn(name="validate")
     @_recoverable(IMPLEMENTER)
     async def validate(self, step: StepInput) -> Validation:
@@ -249,14 +303,69 @@ class RunActivities:
             self._sandbox(step, IMPLEMENTER, "validate") as (_, shell),
         ):
             for command in commands:
-                result = await shell(["sh", "-c", command], None, COMMAND_TIMEOUT)
-                passed &= result.ok
-                output = (result.stdout + result.stderr)[-3000:]
-                reports.append(f"$ {command}\nexit {result.exit_code}\n{output}")
-                await self._emit(
-                    step, "validation", f"{command} → exit {result.exit_code}", step_name="validate"
-                )
+                ok, entry = await self._run_command(step, shell, command, "validate")
+                passed &= ok
+                reports.append(entry)
         return Validation(passed=passed, report="\n\n".join(reports) or "no validation commands")
+
+    @activity.defn(name="task_base")
+    @_recoverable(IMPLEMENTER)
+    async def task_base(self, step: StepInput) -> str:
+        return await self._git.last_checkpoint(step.workspace)
+
+    @activity.defn(name="test_task")
+    @_recoverable(IMPLEMENTER)
+    async def run_task_test(self, task_input: TaskInput) -> Validation:
+        async with (
+            _Pulse(self._heartbeat_every),
+            self._sandbox(task_input, IMPLEMENTER, "validate") as (_, shell),
+        ):
+            passed, report = await self._run_command(
+                task_input, shell, task_input.task.test, task_input.task.id
+            )
+        return Validation(passed=passed, report=Redactor().text(report))
+
+    @activity.defn(name="check_task")
+    @_recoverable(REVIEWER)
+    async def check_task(self, check_input: CheckInput) -> TaskCheck:
+        diff = await self._git.diff(check_input.workspace, check_input.base)
+        prompt = checker_prompt(
+            check_input.snapshot,
+            check_input.task,
+            diff,
+            check_input.test,
+            check_input.loop,
+            check_input.guidance,
+            can_take_over=TAKEOVER in check_input.snapshot.roles,
+        )
+        name = f"check-{check_input.task.id}"
+        return await self._agent(
+            check_input,
+            REVIEWER,
+            name,
+            prompt,
+            parse_check,
+            state_key=f"{name}-{check_input.attempt}",
+        )
+
+    @activity.defn(name="replan")
+    @_recoverable(PLANNER)
+    async def replan(self, replan_input: ReplanInput) -> Plan:
+        prompt = replanner_prompt(
+            replan_input.snapshot,
+            replan_input.finished,
+            replan_input.remaining,
+            replan_input.check,
+            replan_input.guidance,
+        )
+        return await self._agent(
+            replan_input,
+            PLANNER,
+            "plan",
+            prompt,
+            partial(parse_plan, first=replan_input.first),
+            state_key=f"replan-{replan_input.first}",
+        )
 
     @activity.defn(name="review")
     @_recoverable(REVIEWER)
@@ -376,6 +485,7 @@ class RunActivities:
         parse: Callable[[str], T],
         *,
         state_key: str | None = None,
+        watchdog: ProgressWatchdog | None = None,
     ) -> T:
         role = step.snapshot.roles.get(role_name)
         if role is None:
@@ -387,7 +497,7 @@ class RunActivities:
             raise AgentFailure(FailureKind.INFRASTRUCTURE, message, retryable=False)
         previous = _previous_attempt()
         marker = _state_dir(step.workspace, state_key or step_name) / SESSION_MARKER
-        if state_key is not None and not previous:
+        if state_key is not None and not previous and not step.steered:
             marker.unlink(missing_ok=True)
         saved = _read_session(marker) if previous or step.steered else None
         session = previous.get("session") or saved or step.resume
@@ -406,6 +516,15 @@ class RunActivities:
             liveness.session = session
             narrate = partial(self._narrate, step, role_name, step_name)
             pulse.narrate(liveness, self._quiet_notice, narrate)
+            relay = partial(self._relay, step, role_name, step_name, mask, pulse)
+            if watchdog:
+
+                async def on_activity(item: AgentActivity) -> None:
+                    await relay(item)
+                    watchdog.observe(item)
+
+            else:
+                on_activity = relay
             request = AgentRequest(
                 role=role_name,
                 prompt=_attempt_prompt(prompt, previous, session, step),
@@ -418,17 +537,22 @@ class RunActivities:
                 session_id=session,
                 liveness=liveness,
                 on_session=partial(_remember_session, pulse, marker),
-                on_activity=partial(self._relay, step, role_name, step_name, mask, pulse),
+                on_activity=on_activity,
             )
             try:
                 stall = role.stall_timeout or STALL_TIMEOUT
-                reply = await watched(runtime.run(request, sandbox, shell), liveness, stall)
+                call = runtime.run(request, sandbox, shell)
+                if watchdog:
+                    call = unless_looping(call, watchdog)
+                reply = await watched(call, liveness, stall)
                 if reply.usage:
                     await self._record_usage(step, role, role_name, step_name, reply.usage)
                 if not reply.text.strip():
                     message = "agent produced no reply"
                     raise RuntimeFailure(message, FailureKind.EMPTY_REPLY, session_id=pulse.session)
                 return parse(mask.text(reply.text))
+            except Looping as loop:
+                raise Looping(mask.text(loop.evidence)) from None
             except Exception as error:
                 failure = classify(error, pulse.session).masked(mask)
                 failure.step = step_name

@@ -1473,6 +1473,21 @@ export function permissionRequest(
       ],
     };
   }
+  if (pending.id.startsWith("check")) {
+    return {
+      id: pending.id,
+      name: "check",
+      kind: "other",
+      title: "This task needs your decision. Go on?",
+      description:
+        "Go on with the task as it is, or end the run. Reply in the chat to have the task fixed instead.",
+      detail,
+      actions: [
+        { id: "approve", label: "Go on", behavior: "allow", variant: "primary" },
+        { id: "reject", label: "End run", behavior: "deny", variant: "danger" },
+      ],
+    };
+  }
   const publish = pending.id.startsWith("publish");
   return {
     id: pending.id,
