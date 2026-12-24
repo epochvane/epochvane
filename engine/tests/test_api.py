@@ -2,6 +2,7 @@ import asyncio
 import shutil
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 
 import httpx
 import pytest
@@ -18,6 +19,7 @@ from epochvane.models import ModelProxy
 from epochvane.orchestration import RunActivities, build_worker
 from epochvane.runtimes import ScriptedRuntime
 from epochvane.sandboxes import LocalSandboxProvider
+from epochvane.scm import Git
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
 
@@ -63,6 +65,11 @@ async def test_lists_projects_with_repositories(api):
     assert [p["name"] for p in projects] == ["platform-ops"]
     assert projects[0]["repository"].endswith("origin.git")
     assert projects[0]["profile"] == "private-development"
+
+
+async def test_projects_report_default_branch(api):
+    projects = (await api.get("/projects")).json()
+    assert projects[0]["defaultBranch"] == "main"
 
 
 async def test_lists_profiles_with_role_models(api):
@@ -282,3 +289,56 @@ async def test_continuing_a_parent_without_a_result_recovers_its_base_from_the_s
     status = (await api.get(child_path)).json()
     assert status["workspace"]["base"] == base
     assert (await api.post(f"{child_path}/stop")).status_code == 202
+
+
+async def test_a_run_publishes_to_a_named_branch(api):
+    body = {"project": "platform-ops", "objective": "Do it", "branch": "architect-step-3"}
+    created = await api.post("/runs", json=body)
+    assert created.status_code == 201
+    run = created.json()
+    path = f"/runs/{run['namespace']}/{run['uid']}"
+    assert await pending_decision(api, path) == "plan-1"
+    assert (await api.get(path)).json()["workspace"]["branch"] == "architect-step-3"
+    assert (await api.post(f"{path}/stop")).status_code == 202
+
+
+async def test_the_default_branch_is_refused(api):
+    response = await api.post(
+        "/runs", json={"project": "platform-ops", "objective": "Do it", "branch": "main"}
+    )
+    assert response.status_code == 422
+    assert "default branch" in response.text
+
+
+async def test_an_invalid_branch_name_is_refused(api):
+    response = await api.post(
+        "/runs", json={"project": "platform-ops", "objective": "Do it", "branch": "a..b"}
+    )
+    assert response.status_code == 422
+
+
+async def test_a_branch_with_a_foreign_commit_is_refused(api, origin, tmp_path):
+    git = Git()
+    workspace = await git.clone(str(origin), "main", "taken", tmp_path / "stranger")
+    Path(workspace.path, "new.txt").write_text("hello\n")
+    await git.commit(workspace, "Add file")
+    await git.push(workspace)
+
+    response = await api.post(
+        "/runs", json={"project": "platform-ops", "objective": "Do it", "branch": "taken"}
+    )
+    assert response.status_code == 422
+    assert "not in main" in response.text
+
+
+async def test_branch_with_continues_is_refused(api):
+    response = await api.post(
+        "/runs",
+        json={
+            "project": "platform-ops",
+            "objective": "Do it",
+            "branch": "architect-step-3",
+            "continues": "absent",
+        },
+    )
+    assert response.status_code == 422

@@ -1,5 +1,6 @@
 import asyncio
 import os
+import tempfile
 from pathlib import Path
 
 from epochvane.resources.base import Model
@@ -89,6 +90,21 @@ class Git:
         await self._run(workspace, "update-ref", CHECKPOINT_REF, commit)
         numstat = await self._run(workspace, "diff", "--numstat", workspace.base, commit)
         return Checkpoint(commit=commit, git_dir=workspace.git_dir, files=_changes(numstat))
+
+    async def advance_to_checkpoint(self, workspace: Workspace) -> None:
+        """Move the run's branch onto its checkpoint chain, so a worktree that followed the
+        checkpoints can fast-forward to what is published."""
+        if not await self._has_ref(workspace, CHECKPOINT_REF):
+            return
+        head = await self._run(workspace, "rev-parse", "HEAD^{tree}")
+        checkpoint = await self._run(workspace, "rev-parse", f"{CHECKPOINT_REF}^{{tree}}")
+        if head == checkpoint:
+            return
+        try:
+            await self._run(workspace, "merge-base", "--is-ancestor", "HEAD", CHECKPOINT_REF)
+        except GitError:
+            return
+        await self._run(workspace, "update-ref", f"refs/heads/{workspace.branch}", CHECKPOINT_REF)
 
     async def clone(self, url: str, base_branch: str, branch: str, dest: Path) -> Workspace:
         workspace = await self._clone(url, base_branch, dest)
@@ -240,9 +256,38 @@ class Git:
     async def branch_pushed(self, workspace: Workspace) -> bool:
         return await self._has_ref(workspace, f"origin/{workspace.branch}")
 
+    async def has_foreign_commits(self, url: str, base_branch: str, branch: str) -> bool:
+        base_ref, branch_ref = f"refs/heads/{base_branch}", f"refs/heads/{branch}"
+        with tempfile.TemporaryDirectory(prefix="epochvane-branch-") as scratch:
+            cwd = Path(scratch)
+            listed = await self._exec(
+                cwd, "ls-remote", ("ls-remote", "--", url, base_ref, branch_ref)
+            )
+            heads = {}
+            for line in listed.stdout.splitlines():
+                commit, ref = line.split("\t", 1)
+                heads[ref] = commit
+            if branch_ref not in heads or heads[branch_ref] == heads.get(base_ref):
+                return False
+            git_dir = str(cwd / "check.git")
+            await self._exec(cwd, "init", ("init", "--quiet", "--bare", git_dir))
+            refspecs = (f"+{base_ref}:refs/epochvane/base", f"+{branch_ref}:refs/epochvane/branch")
+            fetch = ("--git-dir", git_dir, "fetch", "--quiet", "--no-tags", "--", url, *refspecs)
+            await self._exec(cwd, "fetch", fetch)
+            count = ("--git-dir", git_dir, "rev-list", "--count")
+            outside = await self._exec(
+                cwd, "rev-list", (*count, "refs/epochvane/base..refs/epochvane/branch")
+            )
+            return outside.stdout.strip() != "0"
+
     async def push(self, workspace: Workspace) -> None:
         await self._run(
-            workspace, "push", "--no-verify", "--set-upstream", "origin", workspace.branch
+            workspace,
+            "push",
+            "--no-verify",
+            "--set-upstream",
+            "origin",
+            f"refs/heads/{workspace.branch}:refs/heads/{workspace.branch}",
         )
 
     async def _stage(self, workspace: Workspace) -> None:

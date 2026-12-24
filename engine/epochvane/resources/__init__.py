@@ -6,7 +6,7 @@ from .base import API_VERSION, ObjectMeta, Ref, Resource
 from .models import AgentModel, ModelProvider
 from .profile import AgentProfile
 from .project import AgentProject
-from .run import UID_PATTERN, AgentRun, RunUid
+from .run import UID_PATTERN, AgentRun, BranchName, RunUid
 from .runtime import AgentRuntime
 from .tools import CapabilityLease, ToolAccessPolicy, ToolProvider
 
@@ -39,6 +39,7 @@ __all__ = [
     "AgentRun",
     "AgentRuntime",
     "AnyResource",
+    "BranchName",
     "CapabilityLease",
     "ModelProvider",
     "ObjectMeta",

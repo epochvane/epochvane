@@ -31,12 +31,14 @@ import {
   refusalText,
   routeMessage,
 } from "./conversation";
-import { matchProject } from "./projects";
+import { matchProject, repositoryKey } from "./projects";
 import { RunSummary } from "./summary";
 import { RunTasks } from "./tasks";
 import { FOLLOW_UP, guidanceId, requestId, timelineItem } from "./timeline";
 import {
   checkpointOf,
+  currentBranch,
+  followBranch,
   type Git,
   runGit,
   type SyncResult,
@@ -512,9 +514,12 @@ class Connection {
         session.profile,
         session.models,
         undefined,
+        false,
+        undefined,
+        await this.publishBranch(session, project),
       );
     } catch (error) {
-      return reply({ type: "failed", error: { message: message(error) } });
+      return reply({ type: "failed", error: { message: refusalText(error) } });
     }
     session.objective = text;
     session.runs.push({ ...run, project });
@@ -592,8 +597,9 @@ class Connection {
     }
     if (route.kind === "publish") {
       let publishedText: string;
+      let publication: Publication | undefined;
       try {
-        const publication = await this.deps.api.post<Publication>(
+        publication = await this.deps.api.post<Publication>(
           `${runPath(parent)}/publish`,
           { pullRequest: route.pullRequest },
         );
@@ -612,6 +618,7 @@ class Connection {
           text: publishedText,
         },
       });
+      await this.followPush(session, parent.uid, publication);
       if (!routing.canceled)
         this.emit({
           type: "session.turn",
@@ -688,6 +695,17 @@ class Connection {
   // A just-stopped or still-closing parent makes the engine refuse with 409 for a moment, so a
   // continuing run retries briefly. Any other failure, and a continued run that never starts,
   // would lose the parent's unpublished work, so it is reported instead of retried differently.
+  // The branch a new run publishes to, so tools that follow the worktree's branch find its pull
+  // request. Nothing is sent for the default branch or for a checkout of another repository.
+  private async publishBranch(session: Session, name: string): Promise<string | undefined> {
+    const project = session.projects.find((p) => p.name === name);
+    if (!project?.defaultBranch) return undefined;
+    const origin = await this.deps.origin(session.cwd);
+    if (!origin || repositoryKey(origin) !== repositoryKey(project.repository)) return undefined;
+    const branch = await currentBranch(this.deps.git ?? runGit, session.cwd);
+    return branch === project.defaultBranch ? undefined : branch;
+  }
+
   private async createRun(
     project: string,
     objectiveText: string,
@@ -696,6 +714,7 @@ class Connection {
     continues: string | undefined,
     skipPlanning = false,
     clientMessageId?: string,
+    branch?: string,
   ): Promise<RunRef> {
     const body = {
       project,
@@ -706,6 +725,7 @@ class Connection {
       ...(continues ? { continues } : {}),
       ...(skipPlanning ? { skipPlanning: true } : {}),
       ...(clientMessageId ? { clientMessageId } : {}),
+      ...(branch ? { branch } : {}),
     };
     if (!continues) return this.deps.api.post<RunRef>("/runs", body);
     return this.whileClosing(() => this.deps.api.post<RunRef>("/runs", body));
@@ -879,6 +899,37 @@ class Connection {
         },
       });
     });
+  }
+
+  // The run pushed from its own clone; bring the pushed branch into the chat's worktree so tools
+  // that follow the worktree show it.
+  private followPush(session: Session, run: string, publication?: Publication | null): Promise<void> {
+    if (!publication?.pushed || !publication.branch) return Promise.resolve();
+    const { branch } = publication;
+    const git = this.deps.git ?? runGit;
+    const following = (session.syncing ?? Promise.resolve()).then(async () => {
+      const result: SyncResult = await followBranch(git, session.cwd, branch).catch(
+        (error) => ({ synced: false, reason: message(error) }),
+      );
+      if (result.synced) {
+        const hadNote = session.syncNote !== undefined;
+        session.syncNote = undefined;
+        if (hadNote) this.publishMetrics(session, summaryOf(session, run).metrics());
+        return;
+      }
+      this.emit({
+        type: "timeline.item",
+        sessionId: session.id,
+        item: {
+          type: "notification",
+          id: `follow-${run}-${randomUUID()}`,
+          level: "warning",
+          message: `This workspace was not updated to the pushed branch \`${branch}\`: ${result.reason}.`,
+        },
+      });
+    });
+    session.syncing = following;
+    return following;
   }
 
   private requestPermission(session: Session, pending: PendingDecision): void {
@@ -1081,6 +1132,7 @@ class Connection {
       this.emit({ ...base, state: "completed", metrics });
     }
     this.publishMetrics(session, metrics);
+    void this.followPush(session, active.run.uid, status?.publication);
   }
 
   private publishMetrics(session: Session, metrics: ProviderMetric[]): void {

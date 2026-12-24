@@ -1,7 +1,11 @@
 from .activities import RunActivities
+from .branches import BranchCheckWorkflow
 from .chat import PublishWorkflow, RouteWorkflow
 from .client import (
     TASK_QUEUE,
+    BranchCheckFailed,
+    BranchError,
+    BranchRefused,
     ContinuationError,
     ParentNotFound,
     ParentStillRunning,
@@ -38,6 +42,10 @@ __all__ = [
     "TASK_QUEUE",
     "AgentRunWorkflow",
     "AlreadyPublishing",
+    "BranchCheckFailed",
+    "BranchCheckWorkflow",
+    "BranchError",
+    "BranchRefused",
     "ContinuationError",
     "Decision",
     "Failure",

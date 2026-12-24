@@ -64,6 +64,8 @@ from epochvane.scm import (
 
 from .closing import closing_message
 from .contract import (
+    BranchCheck,
+    BranchVerdict,
     Closing,
     FinishInput,
     Publication,
@@ -166,6 +168,24 @@ class RunActivities:
             )
         except (LegacyWorkspaceError, ContinuationWorkspaceError) as error:
             raise ApplicationError(str(error), non_retryable=True) from error
+
+    @activity.defn(name="check_branch")
+    async def check_branch(self, check: BranchCheck) -> BranchVerdict:
+        repository = check.repository
+        base = repository.default_branch
+        try:
+            foreign = await self._git.has_foreign_commits(repository.url, base, check.branch)
+        except GitError as error:
+            raise ApplicationError(Redactor().text(str(error))) from None
+        if not foreign:
+            return BranchVerdict()
+        return BranchVerdict(
+            refusal=(
+                f"branch {check.branch} already has commits that are not in {base}; "
+                "a run never publishes over existing work, so continue the run that made them "
+                "or use another branch"
+            )
+        )
 
     @activity.defn(name="plan")
     @_recoverable(PLANNER)
@@ -280,6 +300,8 @@ class RunActivities:
             await self._git.checkpoint(workspace, f"epochvane: {snapshot.run_name} publish")
         except GitError as error:
             activity.logger.warning("checkpoint before publish failed: %s", error)
+        if snapshot.publishes_checkpoints:
+            await self._git.advance_to_checkpoint(workspace)
         return await self._git.commit(workspace, message) or await self._git.unpublished(workspace)
 
     async def _publish(self, step: StepInput, *, pull_request: bool, reuse: bool) -> Publication:
@@ -332,7 +354,7 @@ class RunActivities:
         return await self._publish(
             step,
             pull_request=snapshot.approvals.pull_request != "OnRequest",
-            reuse=snapshot.continuation is not None,
+            reuse=snapshot.continuation is not None or snapshot.run.branch is not None,
         )
 
     @activity.defn(name="publish_on_request")

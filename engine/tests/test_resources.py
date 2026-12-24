@@ -3,7 +3,7 @@ from datetime import timedelta
 import pytest
 from pydantic import ValidationError
 
-from epochvane.resources import AgentModel, AgentProfile, parse_resource
+from epochvane.resources import AgentModel, AgentProfile, AgentRun, parse_resource
 from epochvane.resources.profile import Approvals
 
 
@@ -101,3 +101,52 @@ def test_publish_approvals_accept_on_request():
 
     with pytest.raises(ValidationError):
         Approvals.model_validate({"plan": "OnRequest"})
+
+
+def _run_with_branch(name: str) -> AgentRun:
+    return AgentRun(
+        metadata={"name": "r", "namespace": "epochvane", "uid": "u"},
+        spec={"projectRef": "p", "objective": "o", "branch": name},
+    )
+
+
+@pytest.mark.parametrize("name", ["architect-step-3", "feature/a.b_c", "user/fix-1"])
+def test_run_branch_accepts_valid_names(name):
+    assert _run_with_branch(name).spec.branch == name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "",
+        "-x",
+        "/x",
+        "x/",
+        ".x",
+        "a/.b",
+        "a..b",
+        "a b",
+        "a~1",
+        "a:b",
+        "a.lock",
+        "a.lock/b",
+        "a@{b",
+        "@",
+        "HEAD",
+        "refs/heads/main",
+        "a//b",
+        "a.",
+        "a\nb",
+    ],
+)
+def test_run_branch_rejects_invalid_names(name):
+    with pytest.raises(ValidationError):
+        _run_with_branch(name)
+
+
+def test_run_branch_defaults_to_none():
+    run = AgentRun(
+        metadata={"name": "r", "namespace": "epochvane", "uid": "u"},
+        spec={"projectRef": "p", "objective": "o"},
+    )
+    assert run.spec.branch is None

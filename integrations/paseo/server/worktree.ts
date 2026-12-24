@@ -65,6 +65,49 @@ export async function syncWorktree(git: Git, cwd: string, checkpoint: Checkpoint
   return { synced: true };
 }
 
+/** The branch a folder has checked out; undefined when detached or not a git worktree. */
+export async function currentBranch(git: Git, cwd: string): Promise<string | undefined> {
+  try {
+    return (await git(cwd, ["branch", "--show-current"])).trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Fast-forward the chat's worktree to the branch a run pushed. Only a clean worktree on that
+ * branch is moved, and only forward.
+ */
+export async function followBranch(git: Git, cwd: string, branch: string): Promise<SyncResult> {
+  const refused = (reason: string): SyncResult => ({ synced: false, reason });
+  try {
+    await git(cwd, ["rev-parse", "--show-toplevel"]);
+  } catch {
+    return refused("this chat's folder is not a git worktree");
+  }
+  const current = await currentBranch(git, cwd);
+  if (current !== branch)
+    return refused(
+      current
+        ? `this chat's worktree is on \`${current}\`, not \`${branch}\``
+        : `this chat's worktree is not on \`${branch}\``,
+    );
+  if ((await git(cwd, ["status", "--porcelain"])).trim())
+    return refused("this chat's worktree has uncommitted changes");
+  const tracking = `refs/remotes/origin/${branch}`;
+  try {
+    await git(cwd, ["fetch", "--no-tags", "--quiet", "origin", `+refs/heads/${branch}:${tracking}`]);
+  } catch (error) {
+    return refused(`the pushed branch could not be fetched (${message(error)})`);
+  }
+  try {
+    await git(cwd, ["merge", "--ff-only", "--quiet", tracking]);
+  } catch (error) {
+    return refused(`it could not be fast-forwarded (${message(error)})`);
+  }
+  return { synced: true };
+}
+
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }

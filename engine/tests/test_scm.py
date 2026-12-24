@@ -51,6 +51,50 @@ async def test_branch_pushed_detects_the_remote_branch(tmp_path, origin):
     assert await git.branch_pushed(workspace) is True
 
 
+async def test_has_foreign_commits_absent_branch_returns_false(tmp_path, origin):
+    assert await Git().has_foreign_commits(str(origin), "main", "absent") is False
+
+
+async def test_has_foreign_commits_branch_at_base_returns_false(tmp_path, origin):
+    _git(origin, "branch", "same", "main")
+    assert await Git().has_foreign_commits(str(origin), "main", "same") is False
+
+
+async def test_has_foreign_commits_stale_branch_returns_false(tmp_path, origin):
+    _git(origin, "branch", "stale", "main")
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "--quiet", str(origin), str(clone))
+    (clone / "advanced.txt").write_text("advanced\n")
+    _git(clone, "add", ".")
+    _git(
+        clone,
+        "-c",
+        "user.name=x",
+        "-c",
+        "user.email=x@localhost",
+        "commit",
+        "--quiet",
+        "-m",
+        "advance main",
+    )
+    _git(clone, "push", "origin", "main")
+    assert await Git().has_foreign_commits(str(origin), "main", "stale") is False
+
+
+async def test_has_foreign_commits_branch_with_own_commit_returns_true(tmp_path, origin):
+    git = Git()
+    workspace = await git.clone(str(origin), "main", "foreign", tmp_path / "ws")
+    (Path(workspace.path) / "new.txt").write_text("hello\n")
+    await git.commit(workspace, "Add file")
+    await git.push(workspace)
+    assert await git.has_foreign_commits(str(origin), "main", "foreign") is True
+
+
+async def test_has_foreign_commits_nonexistent_repository_raises(tmp_path):
+    with pytest.raises(GitError):
+        await Git().has_foreign_commits(str(tmp_path / "missing.git"), "main", "whatever")
+
+
 async def test_changes_lists_new_files_against_the_base(tmp_path, origin):
     git = Git()
     workspace = await git.clone(str(origin), "main", "epochvane/changes", tmp_path / "ws")
@@ -90,6 +134,62 @@ async def test_checkpoints_chain_on_a_private_ref_and_leave_the_branch(tmp_path,
     assert await git.unpublished(workspace) is None
     commit = await git.commit(workspace, "publish")
     assert rev(f"{commit}^") == workspace.base
+
+
+async def test_advance_to_checkpoint_moves_branch_and_head_to_latest_checkpoint(tmp_path, origin):
+    git = Git()
+    workspace = await git.clone(str(origin), "main", "epochvane/test", tmp_path / "ws")
+
+    (Path(workspace.path) / "new.txt").write_text("one\ntwo\n")
+    first = await git.checkpoint(workspace, "task-01")
+    assert first is not None
+    (Path(workspace.path) / "new.txt").write_text("one\ntwo\nthree\n")
+    second = await git.checkpoint(workspace, "task-02")
+    assert second is not None
+
+    await git.advance_to_checkpoint(workspace)
+
+    def rev(*args: str) -> str:
+        cmd = ["git", "--git-dir", workspace.git_dir, "rev-parse", *args]
+        return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.strip()
+
+    assert rev("HEAD") == second.commit
+    assert rev(f"refs/heads/{workspace.branch}") == second.commit
+    assert await git.commit(workspace, "publish") is None
+    assert await git.unpublished(workspace) == second.commit
+
+
+async def test_advance_to_checkpoint_without_checkpoint_leaves_head_at_base(tmp_path, origin):
+    git = Git()
+    workspace = await git.clone(str(origin), "main", "epochvane/test", tmp_path / "ws")
+
+    await git.advance_to_checkpoint(workspace)
+
+    def rev(*args: str) -> str:
+        cmd = ["git", "--git-dir", workspace.git_dir, "rev-parse", *args]
+        return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.strip()
+
+    assert rev("HEAD") == workspace.base
+    assert await git.unpublished(workspace) is None
+
+
+async def test_advance_to_checkpoint_with_cancelled_changes_leaves_head_at_base(tmp_path, origin):
+    git = Git()
+    workspace = await git.clone(str(origin), "main", "epochvane/test", tmp_path / "ws")
+
+    (Path(workspace.path) / "new.txt").write_text("one\n")
+    assert await git.checkpoint(workspace, "task-01") is not None
+    (Path(workspace.path) / "new.txt").unlink()
+    assert await git.checkpoint(workspace, "task-02") is not None
+
+    await git.advance_to_checkpoint(workspace)
+
+    def rev(*args: str) -> str:
+        cmd = ["git", "--git-dir", workspace.git_dir, "rev-parse", *args]
+        return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.strip()
+
+    assert rev("HEAD") == workspace.base
+    assert await git.unpublished(workspace) is None
 
 
 async def _parent_with_checkpoint(git, origin, tmp_path):

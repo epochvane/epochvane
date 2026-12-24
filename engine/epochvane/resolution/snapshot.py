@@ -62,6 +62,7 @@ class Continuation(Model):
     parent_uid: RunUid
     branch: str
     base: str
+    keeps_checkpoints: bool = False
 
 
 class RunSnapshot(Model):
@@ -88,4 +89,12 @@ class RunSnapshot(Model):
 
     @property
     def branch(self) -> str:
+        if self.run.branch is not None:
+            return self.run.branch
         return f"{self.project.publishing.branch_prefix}{self.run_name}-{self.uid[:8]}"
+
+    @property
+    def publishes_checkpoints(self) -> bool:
+        if self.continuation is not None:
+            return self.continuation.keeps_checkpoints
+        return self.run.branch is not None

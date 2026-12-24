@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { checkpointOf, runGit, syncWorktree } from "../server/worktree";
+import { checkpointOf, currentBranch, followBranch, runGit, syncWorktree } from "../server/worktree";
 
 const IDENTITY = ["-c", "user.name=t", "-c", "user.email=t@t"];
 
@@ -42,7 +42,9 @@ function repos() {
     git(run, "update-ref", "refs/epochvane/checkpoint", commit);
     return { commit, ref: "refs/epochvane/checkpoint", gitDir };
   };
-  return { chat, checkpoint };
+  const push = (commit: string) =>
+    git(run, "push", "-q", "origin", `${commit}:refs/heads/chat-branch`);
+  return { chat, checkpoint, push };
 }
 
 test("a clean chat worktree follows each checkpoint", async () => {
@@ -78,6 +80,65 @@ test("a chat branch with its own commits is left alone", async () => {
   const result = await syncWorktree(runGit, chat, checkpoint("b.txt"));
   assert.equal(result.synced, false);
   assert.equal(git(chat, "log", "-1", "--format=%s"), "mine");
+});
+
+test("a pushed branch fast-forwards a clean worktree on that branch", async () => {
+  const { chat, checkpoint, push } = repos();
+  const first = checkpoint("b.txt");
+  push(first.commit);
+  assert.deepEqual(await followBranch(runGit, chat, "chat-branch"), { synced: true });
+  assert.equal(git(chat, "rev-parse", "HEAD"), first.commit);
+  assert.equal(git(chat, "rev-parse", "--abbrev-ref", "HEAD"), "chat-branch");
+});
+
+test("followBranch fast-forwards after syncWorktree to a first checkpoint", async () => {
+  const { chat, checkpoint, push } = repos();
+  assert.deepEqual(await syncWorktree(runGit, chat, checkpoint("b.txt")), { synced: true });
+  const second = checkpoint("c.txt");
+  push(second.commit);
+  assert.deepEqual(await followBranch(runGit, chat, "chat-branch"), { synced: true });
+  assert.equal(git(chat, "rev-parse", "HEAD"), second.commit);
+});
+
+test("followBranch leaves an untracked file's worktree alone", async () => {
+  const { chat, checkpoint, push } = repos();
+  writeFileSync(join(chat, "mine.txt"), "mine\n");
+  push(checkpoint("b.txt").commit);
+  assert.deepEqual(await followBranch(runGit, chat, "chat-branch"), {
+    synced: false,
+    reason: "this chat's worktree has uncommitted changes",
+  });
+  assert.equal(git(chat, "log", "-1", "--format=%s"), "base");
+});
+
+test("followBranch refuses a worktree on another branch", async () => {
+  const { chat, checkpoint, push } = repos();
+  git(chat, "checkout", "-q", "-b", "other");
+  push(checkpoint("b.txt").commit);
+  assert.deepEqual(await followBranch(runGit, chat, "chat-branch"), {
+    synced: false,
+    reason: "this chat's worktree is on `other`, not `chat-branch`",
+  });
+  assert.equal(git(chat, "log", "-1", "--format=%s"), "base");
+});
+
+test("followBranch refuses a local commit the pushed branch lacks", async () => {
+  const { chat, checkpoint, push } = repos();
+  writeFileSync(join(chat, "mine.txt"), "mine\n");
+  git(chat, "add", ".");
+  git(chat, "commit", "-q", "-m", "mine");
+  push(checkpoint("b.txt").commit);
+  const result = await followBranch(runGit, chat, "chat-branch");
+  assert.equal(result.synced, false);
+  assert.equal(git(chat, "log", "-1", "--format=%s"), "mine");
+});
+
+test("currentBranch reports the checked-out branch or undefined", async () => {
+  const { chat } = repos();
+  assert.equal(await currentBranch(runGit, chat), "chat-branch");
+  git(chat, "checkout", "--detach", "-q", "HEAD");
+  assert.equal(await currentBranch(runGit, chat), undefined);
+  assert.equal(await currentBranch(runGit, mkdtempSync(join(tmpdir(), "epv-nongit-"))), undefined);
 });
 
 test("only well-formed checkpoint data is used", () => {

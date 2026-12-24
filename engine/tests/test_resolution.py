@@ -119,3 +119,24 @@ def test_a_role_can_run_on_another_permitted_model(resolver):
 def test_a_model_the_role_does_not_permit_is_refused(resolver, models, message):
     with pytest.raises(ResolutionError, match=message):
         resolver.resolve(make_run(), models)
+
+
+def test_requested_branch_is_the_snapshot_branch(resolver):
+    assert resolver.resolve(make_run(branch="architect-step-3")).branch == "architect-step-3"
+
+
+def test_generated_branch_without_requested_branch(resolver):
+    snapshot = resolver.resolve(make_run())
+
+    assert snapshot.branch.startswith(snapshot.project.publishing.branch_prefix)
+    assert snapshot.branch.endswith("review-uid-1")
+
+
+def test_default_branch_is_refused(resolver):
+    with pytest.raises(ResolutionError, match="default branch"):
+        resolver.resolve(make_run(branch="main"))
+
+
+def test_branch_with_continues_is_refused(resolver):
+    with pytest.raises(ResolutionError, match="parent's branch"):
+        resolver.resolve(make_run(branch="x", continues="u-0"))
