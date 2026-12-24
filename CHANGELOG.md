@@ -7,6 +7,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 ### Added
+- Per-task checks, off by default: a profile opts in with `spec.limits.checkEachTask: true`, and
+  after each task the task's `test` runs in the validation sandbox and the reviewer role checks
+  the task on its diff and test output alone. The reviewer returns one of five decisions:
+  `accept` (next task), `fix` (issues go back to the implementer, up to `maxRepairRounds` per
+  task), `revise` (unfinished tasks are planned again, keeping finished ones, up to
+  `maxPlanRevisions` per run), `take over` (the `takeover` role finishes the task, if the profile
+  has one) or `ask` (a `check-N` decision: approve to go on, guidance to fix, reject to end the
+  run). A progress watchdog interrupts a builder that repeats test runs with the same failures
+  and no newly passing test (`maxRepeatedTestRuns`, default 6) or writes scratch files outside
+  the repository (`maxScratchFiles`, default 10) without progress, counting tool events only,
+  and checks the task early with that evidence. Each check emits a `task.check` event
+  (`data.state`: `looping`, `accepted`, `fixing`, `revised`, `taken_over` or `asked`), shown on
+  the task's row in Epochvane Bridge. Guarded by a new workflow patch, `check-each-task`, which
+  only runs with the option on, so profiles without it replay unchanged.
 - Runs emit a `plan` event with the plan's summary and tasks, whether or not the plan needs
   approval (a new workflow patch, `plan-events`, so runs already in flight still replay).
 - `agent.tool` events carry the tool call's detail: the file and unified diff of an edit, with lines

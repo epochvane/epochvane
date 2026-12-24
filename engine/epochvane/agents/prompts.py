@@ -1,6 +1,6 @@
 from epochvane.resolution import RunSnapshot
 
-from .contract import Plan, PlannedTask, Validation
+from .contract import Plan, PlannedTask, TaskCheck, Validation
 
 _PLAN_FORMAT = """Respond with only a JSON object:
 {"summary": "<one paragraph>", "tasks": [{"title": "<short>", "instructions": "<detailed>",
@@ -15,6 +15,16 @@ _REVIEW_FORMAT = """Respond with only a JSON object:
 {"approved": true|false, "summary": "<one paragraph>", "issues": ["<actionable issue>"]}
 Approve only if the change fully meets the objective and all operator guidance, and validation
 passed."""
+
+_CHECK_FORMAT = """Respond with only a JSON object:
+{"decision": "accept|fix|revise|take_over|ask", "summary": "<one or two sentences>",
+ "issues": ["<actionable issue>"]}
+accept: the task is done and its test passes.
+fix: the builder can correct it; list every issue.
+revise: the plan itself is wrong, so the remaining tasks must be planned again; say why in issues.
+take_over: the builder cannot do this task and a stronger model should finish it.
+ask: only the operator can decide; put the question in summary.
+Later tasks are not built yet, so their absence is not an issue."""
 
 
 _ROUTE_FORMAT = """Respond with only a JSON object:
@@ -57,6 +67,36 @@ def planner_prompt(snapshot: RunSnapshot, guidance: tuple[str, ...] = ()) -> str
         [
             "You are the planner. Inspect the repository but do not modify it.",
             _context(snapshot, guidance),
+            _PLAN_FORMAT,
+        ]
+    )
+
+
+def replanner_prompt(
+    snapshot: RunSnapshot,
+    finished: tuple[PlannedTask, ...],
+    remaining: tuple[PlannedTask, ...],
+    check: TaskCheck,
+    guidance: tuple[str, ...] = (),
+) -> str:
+    finished_lines = "\n".join(f"- {task.title}" for task in finished) or "- none"
+    remaining_lines = (
+        "\n".join(f"- {task.title}: {task.instructions[:300]}" for task in remaining) or "- none"
+    )
+    why = f"Why the plan is wrong:\n{check.summary}"
+    if check.issues:
+        why += "\n" + "\n".join(f"- {issue}" for issue in check.issues)
+    return "\n\n".join(
+        [
+            "You are the planner. The plan for this run turned out to be wrong and its remaining "
+            "tasks must be planned again. Inspect the repository but do not modify it.",
+            _context(snapshot, guidance),
+            "Finished tasks, already in the working directory (keep them; do not plan them "
+            f"again):\n{finished_lines}",
+            "Tasks to replace (the first may be partly built in the working directory):\n"
+            f"{remaining_lines}",
+            why,
+            "Return only the tasks still to do; the summary describes the whole change.",
             _PLAN_FORMAT,
         ]
     )
@@ -172,6 +212,49 @@ def reviewer_prompt(
     return "\n\n".join(parts)
 
 
+CHECK_DIFF_BUDGET = 24_000
+
+
+def checker_prompt(
+    snapshot: RunSnapshot,
+    task: PlannedTask,
+    diff: str,
+    test: Validation | None,
+    loop: str = "",
+    guidance: tuple[str, ...] = (),
+    can_take_over: bool = False,
+) -> str:
+    shown, omitted = fit_diff(diff, CHECK_DIFF_BUDGET)
+    parts: list[str] = [
+        "You are the architect checking one finished task. Inspect the change but do not "
+        "modify anything.",
+        f"Project: {snapshot.project_name}",
+    ]
+    if guidance:
+        notes = "\n".join(f"- {note.strip()}" for note in guidance)
+        parts.append(f"{_GUIDANCE}\n{notes}")
+    if snapshot.project.context.exclude:
+        parts.append(f"Never read or modify: {', '.join(snapshot.project.context.exclude)}")
+    parts.append(task_brief(task))
+    parts.append(f"Diff made by this task:\n```diff\n{shown or '(no changes)'}\n```")
+    if omitted:
+        listing = "\n".join(f"- {path} (+{added} -{removed})" for path, added, removed in omitted)
+        parts.append(
+            "The change is too large to show in full. These files also changed; read them in "
+            f"the working directory and check them as carefully as the diff above:\n{listing}"
+        )
+    if test is None:
+        parts.append("The task has no test; judge the diff alone.")
+    else:
+        parts.append(f"Task test {'passed' if test.passed else 'FAILED'}:\n{test.report}")
+    if loop:
+        parts.append(f"The builder was interrupted because it was looping:\n{loop}")
+    parts.append(_CHECK_FORMAT)
+    if not can_take_over:
+        parts.append("This profile has no takeover role; do not choose take_over.")
+    return "\n\n".join(parts)
+
+
 def fit_diff(diff: str, budget: int) -> tuple[str, list[tuple[str, int, int]]]:
     """The per-file sections of a git diff that fit in `budget` bytes, whole and in order; the
     rest as (path, added, removed)."""
@@ -213,6 +296,19 @@ def repair_task(
         title="Address review feedback",
         instructions=f"Resolve these issues:\n{issues or '- validation failed'}{failures}",
     )
+
+
+def fix_task(task: PlannedTask, check: TaskCheck, test: Validation | None) -> PlannedTask:
+    issues = check.issues or (check.summary,)
+    listed = "\n".join(f"- {issue}" for issue in issues)
+    instructions = (
+        f"{task.instructions}\n\nAn earlier attempt at this task is already in the working "
+        "directory. It was checked and is not finished. Keep what is right and resolve these "
+        f"issues:\n{listed}"
+    )
+    if test is not None and not test.passed:
+        instructions += f"\n\nTest output:\n{test.report}"
+    return task.model_copy(update={"instructions": instructions})
 
 
 def feedback_task(number: int, notes: tuple[str, ...], prefix: str = "feedback") -> PlannedTask:

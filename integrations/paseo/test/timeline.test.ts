@@ -171,6 +171,38 @@ test("prose with braces that is not JSON is shown", () => {
   );
 });
 
+test("an accepted task check shows as an info notification", () => {
+  assert.deepEqual(
+    timelineItem(
+      event("task.check", "accepted: good", { step: "task-01", data: { state: "accepted" } }),
+    ),
+    { type: "notification", id: "r-1", level: "info", message: "task-01: accepted: good" },
+  );
+});
+
+test("a non-accepted task check shows as a warning notification", () => {
+  assert.deepEqual(
+    timelineItem(
+      event("task.check", "fixing: issue", { step: "task-01", data: { state: "fixing" } }),
+    ),
+    { type: "notification", id: "r-1", level: "warning", message: "task-01: fixing: issue" },
+  );
+  assert.deepEqual(
+    timelineItem(event("task.check", "looping: checking", { data: { state: "looping" } })),
+    { type: "notification", id: "r-1", level: "warning", message: "Task: looping: checking" },
+  );
+});
+
+test("a task check decision shows as a task decision, not a plan approval", () => {
+  const item = timelineItem(
+    event("decision.requested", "The reviewer could not decide", { step: "check-1" }),
+  );
+  assert.equal(
+    item?.type === "assistant_message" && item.text.startsWith("**Task needs your decision**"),
+    true,
+  );
+});
+
 test("usage has no timeline item", () => {
   assert.equal(timelineItem(event("usage", "1 token", { step: "route" })), null);
 });

@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from epochvane.resources import AgentModel, AgentProfile, parse_resource
-from epochvane.resources.profile import Approvals
+from epochvane.resources.profile import Approvals, ProfileLimits
 
 
 def test_parses_kind_by_discriminator():
@@ -101,3 +101,31 @@ def test_publish_approvals_accept_on_request():
 
     with pytest.raises(ValidationError):
         Approvals.model_validate({"plan": "OnRequest"})
+
+
+def test_profile_limits_check_each_task_defaults():
+    limits = ProfileLimits()
+    assert limits.check_each_task is False
+    assert limits.max_plan_revisions == 3
+    assert limits.max_repeated_test_runs == 6
+    assert limits.max_scratch_files == 10
+
+
+def test_profile_limits_check_each_task_camel_case():
+    limits = ProfileLimits.model_validate(
+        {
+            "checkEachTask": True,
+            "maxPlanRevisions": 1,
+            "maxRepeatedTestRuns": 4,
+            "maxScratchFiles": 2,
+        }
+    )
+    assert limits.check_each_task is True
+    assert limits.max_plan_revisions == 1
+    assert limits.max_repeated_test_runs == 4
+    assert limits.max_scratch_files == 2
+
+
+def test_profile_limits_rejects_too_few_repeated_test_runs():
+    with pytest.raises(ValidationError):
+        ProfileLimits.model_validate({"maxRepeatedTestRuns": 1})

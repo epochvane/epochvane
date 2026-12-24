@@ -2,7 +2,9 @@ import pytest
 
 from epochvane.agents import (
     ReplyFormatError,
+    TaskResult,
     Validation,
+    parse_check,
     parse_plan,
     parse_review,
     parse_route,
@@ -24,6 +26,33 @@ def test_parses_plan_wrapped_in_prose():
 def test_rejects_bad_plans(text):
     with pytest.raises(ReplyFormatError):
         parse_plan(text)
+
+
+def test_parses_check_wrapped_in_prose():
+    check = parse_check(
+        'Here is the check:\n```json\n{"decision": "fix", "summary": "s", "issues": ["fix x"]}\n```'
+    )
+    assert check.decision == "fix"
+    assert check.summary == "s"
+    assert check.issues == ("fix x",)
+
+
+def test_parse_check_rejects_unknown_decision():
+    with pytest.raises(ReplyFormatError):
+        parse_check('{"decision": "shrug", "summary": "s"}')
+
+
+def test_parse_plan_can_start_numbering_after_earlier_tasks():
+    plan = parse_plan(
+        '{"summary": "s", "tasks": [{"title": "A", "instructions": "do a"}, '
+        '{"title": "B", "instructions": "do b"}]}',
+        4,
+    )
+    assert [t.id for t in plan.tasks] == ["task-04", "task-05"]
+
+
+def test_task_result_loop_defaults_to_empty():
+    assert TaskResult(task_id="task-01", summary="s").loop == ""
 
 
 def test_parses_review():
@@ -237,3 +266,118 @@ def test_a_takeover_task_lists_what_is_left():
     assert task.id == "takeover"
     assert "- tests fail" in task.instructions
     assert "exit 1" in task.instructions
+
+
+def _snapshot(config_dir):
+    from epochvane.config import YamlConfigurationProvider
+    from epochvane.resolution import RunResolver
+    from epochvane.resources import AgentRun
+
+    run = AgentRun(
+        metadata={"name": "r", "namespace": "epochvane", "uid": "u-1"},
+        spec={"projectRef": "platform-ops", "objective": "Write a report"},
+    )
+    return RunResolver(YamlConfigurationProvider(config_dir).load()).resolve(run)
+
+
+def test_checker_prompt_carries_brief_diff_test_and_loop_but_not_objective(config_dir):
+    from epochvane.agents import PlannedTask, checker_prompt
+
+    snapshot = _snapshot(config_dir)
+    task = PlannedTask(
+        id="task-01",
+        title="Add Div",
+        instructions="Add it next to Add.",
+        files=("calc.go",),
+        done_when="Div(1, 0) returns an error",
+        test="go test ./...",
+    )
+    prompt = checker_prompt(
+        snapshot,
+        task,
+        _section("calc.go", 2),
+        Validation(passed=False, report="boom-test"),
+        loop="ran go test ./... 3 times with the same failures",
+    )
+    assert prompt.startswith(
+        "You are the architect checking one finished task. "
+        "Inspect the change but do not modify anything."
+    )
+    assert "Task: Add Div" in prompt
+    assert "diff --git a/calc.go" in prompt
+    assert "Task test FAILED:\nboom-test" in prompt
+    assert "The builder was interrupted because it was looping:" in prompt
+    assert "ran go test ./... 3 times" in prompt
+    assert "Write a report" not in prompt
+    assert "This profile has no takeover role; do not choose take_over." in prompt
+
+
+def test_checker_prompt_stays_small_and_names_files_left_out(config_dir):
+    from epochvane.agents import PlannedTask, checker_prompt
+
+    snapshot = _snapshot(config_dir)
+    task = PlannedTask(id="task-01", title="T", instructions="I")
+    diff = "".join(_section(f"f{i}.js", 400) for i in range(60))
+    assert len(diff) > 200_000
+    prompt = checker_prompt(snapshot, task, diff, Validation(passed=True, report="ok"))
+    assert len(prompt.encode()) < 40_000
+    assert "read them in the working directory" in prompt
+    assert "- f49.js (+400 -0)" in prompt
+    assert "The task has no test" not in prompt
+    assert "(no changes)" in checker_prompt(snapshot, task, "", None)
+
+
+def test_checker_prompt_without_a_test_judges_the_diff_alone(config_dir):
+    from epochvane.agents import PlannedTask, checker_prompt
+
+    prompt = checker_prompt(
+        _snapshot(config_dir), PlannedTask(id="t", title="T", instructions="I"), "", None
+    )
+    assert "The task has no test; judge the diff alone." in prompt
+
+
+def test_fix_task_keeps_identity_and_lists_issues_and_failed_output():
+    from epochvane.agents import PlannedTask, TaskCheck, fix_task
+
+    task = PlannedTask(
+        id="task-01",
+        title="Add Div",
+        instructions="Add it.",
+        files=("calc.go",),
+        done_when="Div(1, 0) errors",
+        test="go test ./...",
+    )
+    fixed = fix_task(
+        task,
+        TaskCheck(decision="fix", summary="s", issues=("fix x", "fix y")),
+        Validation(passed=False, report="boom"),
+    )
+    assert (fixed.id, fixed.title, fixed.files, fixed.done_when, fixed.test) == (
+        task.id,
+        task.title,
+        task.files,
+        task.done_when,
+        task.test,
+    )
+    assert fixed.instructions.startswith("Add it.")
+    assert "- fix x" in fixed.instructions and "- fix y" in fixed.instructions
+    assert "Test output:\nboom" in fixed.instructions
+    assert (
+        "Test output"
+        not in fix_task(task, TaskCheck(decision="fix", summary="only"), None).instructions
+    )
+    assert "- only" in fix_task(task, TaskCheck(decision="fix", summary="only"), None).instructions
+
+
+def test_replanner_prompt_lists_finished_replaced_and_the_reason(config_dir):
+    from epochvane.agents import PlannedTask, TaskCheck, replanner_prompt
+
+    finished = (PlannedTask(id="task-01", title="Done task", instructions="done"),)
+    remaining = (PlannedTask(id="task-02", title="Wrong task", instructions="x" * 400),)
+    check = TaskCheck(decision="revise", summary="the approach is wrong", issues=("use b instead",))
+    prompt = replanner_prompt(_snapshot(config_dir), finished, remaining, check)
+    assert "- Done task" in prompt
+    assert "- Wrong task: " + "x" * 300 in prompt
+    assert "the approach is wrong" in prompt
+    assert "- use b instead" in prompt
+    assert "- none" in replanner_prompt(_snapshot(config_dir), (), remaining, check)

@@ -25,6 +25,7 @@ EventKind = Literal[
     "closing",
     "checkpoint",
     "takeover",
+    "task.check",
     "usage",
 ]
 

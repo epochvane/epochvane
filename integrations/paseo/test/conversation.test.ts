@@ -300,6 +300,26 @@ test("routeMessage never throws on a non-Error rejection", async () => {
   assert.equal(result.error, "oops");
 });
 
+test("a task check decision needs you without setting a plan metric", () => {
+  const summary = new RunSummary();
+  summary.observe(
+    event("decision.requested", "The reviewer could not decide", { step: "check-1" }),
+  );
+  assert.deepEqual(
+    summary.metrics().filter((metric) => metric.label === "Needs you"),
+    [{ label: "Needs you", value: "a task needs your decision", tone: "warning" }],
+  );
+  assert.equal(
+    summary.metrics().some((metric) => metric.label === "Plan"),
+    false,
+  );
+  summary.observe(event("decision.answered", "approved: go on", { step: "check-1" }));
+  assert.equal(
+    summary.metrics().some((metric) => metric.label === "Needs you"),
+    false,
+  );
+});
+
 function pub(overrides: Partial<Publication> = {}): Publication {
   return { branch: "epochvane/x", pushed: true, url: null, error: null, ...overrides };
 }

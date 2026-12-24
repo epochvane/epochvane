@@ -535,6 +535,30 @@ test("a used-up budget asks to continue or abandon", () => {
   );
 });
 
+test("a task check decision asks to go on or end the run", () => {
+  const request = permissionRequest({
+    id: "check-1",
+    summary: "s",
+    kind: "approval",
+    models: [],
+  });
+  assert.equal(request.id, "check-1");
+  assert.equal(request.name, "check");
+  assert.equal(request.kind, "other");
+  assert.equal(request.title, "This task needs your decision. Go on?");
+  assert.equal(
+    request.description,
+    "Go on with the task as it is, or end the run. Reply in the chat to have the task fixed instead.",
+  );
+  assert.deepEqual(
+    request.actions?.map((action) => [action.id, action.label, action.behavior, action.variant]),
+    [
+      ["approve", "Go on", "allow", "primary"],
+      ["reject", "End run", "deny", "danger"],
+    ],
+  );
+});
+
 async function opened(model?: string, options: Record<string, string> = {}) {
   const api = new FakeApi();
   const events: ProviderEvent[] = [];

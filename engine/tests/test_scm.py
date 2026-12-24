@@ -92,6 +92,26 @@ async def test_checkpoints_chain_on_a_private_ref_and_leave_the_branch(tmp_path,
     assert rev(f"{commit}^") == workspace.base
 
 
+async def test_last_checkpoint_and_diff_since(tmp_path, origin):
+    git = Git()
+    workspace = await git.clone(str(origin), "main", "epochvane/test", tmp_path / "ws")
+    assert await git.last_checkpoint(workspace) == workspace.base
+
+    (Path(workspace.path) / "one.txt").write_text("one\n")
+    first = await git.checkpoint(workspace, "task-01")
+    assert first is not None
+    assert await git.last_checkpoint(workspace) == first.commit
+
+    (Path(workspace.path) / "two.txt").write_text("two\n")
+    since = await git.diff(workspace, since=first.commit)
+    assert "two.txt" in since
+    assert "one.txt" not in since
+
+    full = await git.diff(workspace)
+    assert "one.txt" in full
+    assert "two.txt" in full
+
+
 async def _parent_with_checkpoint(git, origin, tmp_path):
     parent = await git.clone(str(origin), "main", "epochvane/parent", tmp_path / "parent")
     (Path(parent.path) / "new.txt").write_text("one\ntwo\n")

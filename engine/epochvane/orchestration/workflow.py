@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import suppress
+from dataclasses import replace
 from datetime import datetime, timedelta
 from enum import StrEnum
 from functools import partial
@@ -15,10 +16,12 @@ with workflow.unsafe.imports_passed_through():
         Plan,
         PlannedTask,
         Review,
+        TaskCheck,
         TaskResult,
         Validation,
         direct_plan,
         feedback_task,
+        fix_task,
         repair_task,
         takeover_task,
     )
@@ -29,7 +32,9 @@ with workflow.unsafe.imports_passed_through():
     from epochvane.scm import Workspace
 
     from .activities import AGENT_TIMEOUT
+    from .checking import STATES, Progress, carried_out, unreviewed
     from .contract import (
+        CheckInput,
         Closing,
         Decision,
         Failure,
@@ -39,6 +44,7 @@ with workflow.unsafe.imports_passed_through():
         PendingDecision,
         Phase,
         Publication,
+        ReplanInput,
         ReviewInput,
         RunStatus,
         StepInput,
@@ -56,6 +62,7 @@ CONTINUES = "continues"
 CONTINUATION_FAILURES = "continuation-failures"
 ON_REQUEST = "publish-on-request"
 SKIP_PLANNING = "skip-planning"
+CHECK_EACH_TASK = "check-each-task"
 
 _RETRY = RetryPolicy(maximum_attempts=3)
 _AGENT_RETRY = RetryPolicy(
@@ -71,9 +78,11 @@ _HEARTBEAT = timedelta(minutes=1)
 _EMIT = timedelta(seconds=10)
 _STEP_ROLES = {
     "plan": PLANNER,
+    "replan": PLANNER,
     "implement": IMPLEMENTER,
     "take_over": TAKEOVER,
     "review": REVIEWER,
+    "check_task": REVIEWER,
 }
 
 
@@ -106,6 +115,7 @@ class AgentRunWorkflow:
         self._deadline: datetime | None = None
         self._validation: Validation | None = None
         self._repairs = 0
+        self._planned = 0
 
     @workflow.run
     async def run(self, snapshot: RunSnapshot) -> RunStatus:
@@ -164,8 +174,13 @@ class AgentRunWorkflow:
             return await self._enter(Phase.REJECTED)
 
         await self._enter(Phase.IMPLEMENTING)
-        for task in plan.tasks:
-            await self._implement(step, task)
+        if snapshot.limits.check_each_task and workflow.patched(CHECK_EACH_TASK):
+            plan = await self._build_checked(step, plan)
+            if plan is None:
+                return await self._enter(Phase.REJECTED)
+        else:
+            for task in plan.tasks:
+                await self._implement(step, task)
 
         while True:
             heard = len(self._guidance)
@@ -313,6 +328,133 @@ class AgentRunWorkflow:
         result = await self._agent(activity, task_input, TaskResult)
         status = self.status()
         self._update(completed_tasks=status.completed_tasks + 1, results=(*status.results, result))
+
+    async def _build_checked(self, step: StepInput, plan: Plan) -> Plan | None:
+        self._planned = len(plan.tasks)
+        finished: tuple[PlannedTask, ...] = ()
+        remaining, revisions = plan.tasks, 0
+        while remaining:
+            check = await self._complete(step, remaining[0], revisions)
+            if check.decision == "revise":
+                revisions += 1
+                revised = await self._replan(step, finished, remaining, check)
+                if revised is None:
+                    return None
+                plan, remaining = revised, revised.tasks[len(finished) :]
+                continue
+            finished, remaining = (*finished, remaining[0]), remaining[1:]
+            self._update(completed_tasks=len(finished))
+        return plan
+
+    async def _replan(
+        self,
+        step: StepInput,
+        finished: tuple[PlannedTask, ...],
+        remaining: tuple[PlannedTask, ...],
+        check: TaskCheck,
+    ) -> Plan | None:
+        while True:
+            await self._enter(Phase.PLANNING)
+            heard = len(self._guidance)
+            replan_input = ReplanInput(
+                **dict(step),
+                finished=finished,
+                remaining=remaining,
+                check=check,
+                first=self._planned + 1,
+            )
+            rest = await self._agent("replan", replan_input, Plan)
+            heard = max(heard, self._guided)
+            self._planned += len(rest.tasks)
+            plan = Plan(summary=rest.summary, tasks=(*finished, *rest.tasks))
+            revision = self.status().plan_revision + 1
+            self._update(plan_revision=revision, total_tasks=len(plan.tasks))
+            tasks = [
+                {"id": t.id, "title": t.title, "done": i < len(finished)}
+                for i, t in enumerate(plan.tasks)
+            ]
+            await self._emit(
+                "plan", plan.summary, f"plan-{revision}", {"revision": revision, "tasks": tasks}
+            )
+            verdict = await self._gate("plan", step.snapshot.approvals.plan, plan.describe(), heard)
+            if verdict is Verdict.REJECTED:
+                return None
+            if verdict is Verdict.APPROVED:
+                await self._enter(Phase.IMPLEMENTING)
+                return plan
+
+    async def _complete(self, step: StepInput, task: PlannedTask, revisions: int) -> TaskCheck:
+        base = await self._agent("task_base", step, str)
+        limits, can_take_over = step.snapshot.limits, TAKEOVER in step.snapshot.roles
+        progress = Progress(revisions=revisions)
+        built, activity, attempt = task, "implement", 0
+        while True:
+            task_input = TaskInput(**dict(step), task=built, attempt=attempt, watch=True)
+            result = await self._agent(activity, task_input, TaskResult)
+            self._update(results=(*self.status().results, result))
+            test = await self._test(step, task)
+            check = await self._check(step, task, base, attempt, test, result.loop)
+            check = carried_out(check, test, progress, limits, can_take_over)
+            await self._emit_check(task, check)
+            if check.decision == "ask":
+                check = await self._ask_about(task, check)
+                progress = Progress(revisions=revisions)
+                await self._emit_check(task, check)
+            if check.decision in ("accept", "revise"):
+                return check
+            if check.decision == "take_over":
+                activity, progress = "take_over", replace(progress, taken_over=True)
+            else:
+                activity, progress = "implement", replace(progress, fixes=progress.fixes + 1)
+            attempt += 1
+            built = fix_task(task, check, test)
+
+    async def _test(self, step: StepInput, task: PlannedTask) -> Validation | None:
+        if not task.test.strip():
+            return None
+        return await self._agent("test_task", TaskInput(**dict(step), task=task), Validation)
+
+    async def _check(
+        self,
+        step: StepInput,
+        task: PlannedTask,
+        base: str,
+        attempt: int,
+        test: Validation | None,
+        loop: str,
+    ) -> TaskCheck:
+        if REVIEWER not in step.snapshot.roles:
+            return unreviewed(test, loop)
+        check_input = CheckInput(
+            **dict(step), task=task, base=base, attempt=attempt, test=test, loop=loop
+        )
+        return await self._agent("check_task", check_input, TaskCheck)
+
+    async def _emit_check(self, task: PlannedTask, check: TaskCheck) -> None:
+        state = STATES[check.decision]
+        data = {"state": state, "decision": check.decision, "issues": list(check.issues)}
+        await self._emit("task.check", f"{state}: {check.summary}", task.id, data)
+
+    async def _ask_about(self, task: PlannedTask, check: TaskCheck) -> TaskCheck:
+        heard = len(self._guidance)
+        issues = "\n".join(f"- {issue}" for issue in check.issues)
+        summary = (
+            f'Task "{task.title}" needs your decision: {check.summary}\n'
+            f"{issues}\n"
+            "Approve to go on with the task as it is, send guidance to have it fixed, "
+            "or reject to end the run."
+        )
+        verdict = await self._gate("check", "Required", summary, heard)
+        if verdict is Verdict.REJECTED:
+            raise _Abandoned
+        if verdict is Verdict.REVISED:
+            await self._enter(Phase.IMPLEMENTING)
+            return TaskCheck(
+                decision="fix",
+                summary="following your guidance",
+                issues=(*check.issues, *(g.text for g in self._guidance[heard:])),
+            )
+        return TaskCheck(decision="accept", summary="accepted by the operator")
 
     async def _gate(self, subject: str, approval: Approval, summary: str, heard: int) -> Verdict:
         if approval != "Required":
