@@ -10,6 +10,7 @@ from epochvane.resources import (
     ModelProvider,
 )
 from epochvane.resources.profile import AgentProfileSpec, RoleBinding
+from epochvane.resources.run import AgentRunSpec
 
 from .snapshot import ResolvedModel, ResolvedRole, RunSnapshot
 
@@ -44,6 +45,7 @@ class RunResolver:
             }
         except ResourceNotFound as error:
             raise ResolutionError(f"AgentRun {run.metadata.name}: missing {error}") from error
+        _check_branch(run.spec, project.spec.repository.default_branch)
         for role, model_name in (models or {}).items():
             if role not in roles:
                 raise ResolutionError(f"AgentProfile {profile_ref.name} has no {role} role")
@@ -100,6 +102,17 @@ class RunResolver:
             model=model.spec,
             provider_name=provider.metadata.name,
             provider=provider.spec,
+        )
+
+
+def _check_branch(spec: AgentRunSpec, default_branch: str) -> None:
+    if spec.branch is None:
+        return
+    if spec.continues is not None:
+        raise ResolutionError("a continuing run publishes to its parent's branch; leave out branch")
+    if spec.branch == default_branch:
+        raise ResolutionError(
+            f"{spec.branch} is the project's default branch; a run never publishes to it"
         )
 
 

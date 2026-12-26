@@ -355,11 +355,25 @@ provider**. Each run is a normal Paseo chat:
   chat starts fresh, and switching a chat to another project starts fresh in that project.
 - **Changes show in the workspace.** After each task the engine records a checkpoint commit on
   `refs/epochvane/checkpoint` in the run's git directory, each one building on the last; the
-  branch and what publish commits are untouched. The Bridge fetches each checkpoint into the chat's
+  branch and what publish commits are untouched, except that a run with `branch` publishes its
+  checkpoint commits themselves, one per task. The Bridge fetches each checkpoint into the chat's
   worktree and fast-forwards its branch, so Paseo's change counts, file list and diff show the
   run's work. It never overwrites anything: a worktree with uncommitted changes, or a branch with
   commits the run does not have, is left alone and the chat says why. This needs the Paseo daemon
   to read the worker's workspaces, as when both run on the same host.
+- **Publish to the worktree's branch.** When a chat starts a new run in a worktree, the Bridge
+  sends that worktree's branch as `branch`, if the checkout's `origin` is the project's repository
+  and the branch is not the project's default branch; a follow-up in the same chat keeps
+  publishing to its parent's branch. After the run pushes, the Bridge fetches the branch and
+  fast-forwards the chat's worktree with `git merge --ff-only`, only when the worktree is clean
+  and on that branch; otherwise it leaves the worktree alone and the chat says why. Paseo's own
+  Changes view and pull request status, an editor or `gh pr status` then show the run's work,
+  with no Epochvane-specific status. A new chat in a worktree whose branch already has
+  published, unmerged commits is refused; continue in the original chat or use a new worktree.
+  The push is never forced, so if someone pushes to the branch while the run works, the push is
+  rejected and the publish fails. Runs with `branch` publish their checkpoint commits, one per
+  task, so a worktree that followed the checkpoints can fast-forward to the pushed branch; other
+  runs still publish a single commit.
 
 A follow-up has limits. The parent's workspace must still be on the worker for publishing or for a
 continuing run; a run stopped mid-task loses edits made after its last completed task's checkpoint,
@@ -399,9 +413,9 @@ Set the API URL (and namespace) under the plugin's Connection settings.
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /projects` | Configured projects with their default profile |
+| `GET /projects` | Configured projects with their default profile and `defaultBranch` |
 | `GET /profiles` | Profiles with each role's model and permitted `choices`; `?namespace=` (default `epochvane`) |
-| `POST /runs` | Start a run `{project, objective, name?, profile?, models?, continues?, skipPlanning?}`; `models` maps a role to one of its permitted AgentModels, and `continues` names a finished run from the same project whose branch and work this run builds on. `skipPlanning` starts with one task from the request and no planner step, unless the profile requires plan approval. A parent that is still running is refused with `409`; an unknown parent or one from another project with `422` |
+| `POST /runs` | Start a run `{project, objective, name?, profile?, models?, continues?, branch?, skipPlanning?}`; `models` maps a role to one of its permitted AgentModels, and `continues` names a finished run from the same project whose branch and work this run builds on. `skipPlanning` starts with one task from the request and no planner step, unless the profile requires plan approval. A parent that is still running is refused with `409`; an unknown parent or one from another project with `422`. `branch` names the branch to publish to instead of a generated one; it is refused with `422` when it is not a valid branch name, is the project's default branch, is combined with `continues`, or already has commits that are not in the default branch, and with `502` when the repository cannot be read for that check. The check runs on the worker, so a worker must be running to start a run with `branch`; upgrade the worker before the API server |
 | `GET /runs` | Recent runs with status |
 | `GET /runs/{ns}/{uid}` | Run status |
 | `POST /runs/{ns}/{uid}/publish` | Publish a finished run `{pullRequest}`: push its branch and, when asked, open or reuse its change request. The request is the approval; no decision is asked. `404` for an unknown run; `409` while it is still running, already being published, or its workspace is gone; `422` when the profile denies pushing or change requests; `502` when git fails |
@@ -416,8 +430,8 @@ Set the API URL (and namespace) under the plugin's Connection settings.
 | Command | Purpose |
 | --- | --- |
 | `epochvane validate PATH...` | Load and validate resources |
-| `epochvane resolve RUN -c CONFIG` | Print the resolved run snapshot |
-| `epochvane run RUN -c CONFIG` | Start a run and print its workflow id; `--model role=AgentModel` (repeatable) picks a permitted model per role. An AgentRun file may name the run it continues with `spec.continues: <run uid>` and skip planning with `spec.skipPlanning: true`; refusals are reported as errors |
+| `epochvane resolve RUN -c CONFIG` | Print the resolved run snapshot; `--branch <branch>` publishes to that branch instead of a generated one, as with `spec.branch` in an AgentRun file |
+| `epochvane run RUN -c CONFIG` | Start a run and print its workflow id; `--model role=AgentModel` (repeatable) picks a permitted model per role, and `--branch <branch>` publishes to that branch instead of a generated one. An AgentRun file may name the run it continues with `spec.continues: <run uid>`, publish to a branch with `spec.branch`, and skip planning with `spec.skipPlanning: true`; refusals are reported as errors |
 | `epochvane status ID` | Show run phase, progress and pending decision |
 | `epochvane decide ID DECISION --approve/--reject [--model M]` | Answer a pending decision; `--model` retries a failed step with another permitted model |
 | `epochvane guide ID TEXT [--interrupt]` | Steer a run; `--interrupt` makes the running step continue its session with the guidance now |

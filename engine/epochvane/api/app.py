@@ -20,6 +20,8 @@ from epochvane.events import JsonlEventStore, RunEvent
 from epochvane.orchestration import (
     AgentRunWorkflow,
     AlreadyPublishing,
+    BranchCheckFailed,
+    BranchRefused,
     ContinuationError,
     Decision,
     Guidance,
@@ -39,7 +41,14 @@ from epochvane.orchestration import (
 )
 from epochvane.orchestration.activities import ROUTE_FALLBACK
 from epochvane.resolution import ResolutionError, RunResolver, permitted_models
-from epochvane.resources import AgentModel, AgentProfile, AgentProject, AgentRun, RunUid
+from epochvane.resources import (
+    AgentModel,
+    AgentProfile,
+    AgentProject,
+    AgentRun,
+    BranchName,
+    RunUid,
+)
 from epochvane.resources.base import Model
 
 
@@ -52,6 +61,8 @@ class RunRequest(Model):
     """A permitted model per role, by AgentModel name, instead of the profile's own."""
     continues: RunUid | None = None
     """The uid of a finished run whose branch and work this run builds on."""
+    branch: BranchName | None = None
+    """The branch to publish to, instead of a generated one."""
     skip_planning: bool = False
     client_message_id: str | None = None
     namespace: str = "epochvane"
@@ -101,6 +112,7 @@ class ProjectSummary(Model):
     name: str
     repository: str
     profile: str
+    default_branch: str
 
 
 class ModelChoice(Model):
@@ -133,6 +145,7 @@ def create_app(
                 name=p.metadata.name,
                 repository=p.spec.repository.url,
                 profile=p.spec.default_profile_ref.name,
+                default_branch=p.spec.repository.default_branch,
             )
             for p in found
         ]
@@ -174,6 +187,7 @@ def create_app(
                 "profileRef": request.profile,
                 "objective": request.objective,
                 "continues": request.continues,
+                "branch": request.branch,
                 "skipPlanning": request.skip_planning,
                 "clientMessageId": request.client_message_id,
             },
@@ -189,6 +203,10 @@ def create_app(
             raise HTTPException(409, str(error)) from error
         except ContinuationError as error:
             raise HTTPException(422, str(error)) from error
+        except BranchRefused as error:
+            raise HTTPException(422, str(error)) from error
+        except BranchCheckFailed as error:
+            raise HTTPException(502, str(error)) from error
         except RPCError as error:
             raise HTTPException(503, f"the workflow service is unavailable: {error}") from error
         return RunSummary(

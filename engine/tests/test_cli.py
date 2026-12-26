@@ -230,6 +230,22 @@ def test_resolve_takes_a_permitted_model_per_role(examples_dir):
     assert malformed.exit_code != 0
 
 
+def test_resolve_takes_a_branch(examples_dir):
+    base = ["resolve", str(examples_dir / "slugify-truncate.yaml")]
+    config = ["--config", str(examples_dir / "epochvane.yaml")]
+    result = runner.invoke(app, [*base, *config, "--branch", "architect-step-3"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["run"]["branch"] == "architect-step-3"
+
+    default = runner.invoke(app, [*base, *config, "--branch", "main"])
+    assert default.exit_code != 0
+    assert "default branch" in default.output
+
+    invalid = runner.invoke(app, [*base, *config, "--branch", "a..b"])
+    assert invalid.exit_code != 0
+    assert "not a valid branch name" in invalid.output
+
+
 def test_run_reports_continuation_errors(offline, examples_dir, tmp_path, monkeypatch):
     from epochvane.orchestration import ContinuationError, ParentStillRunning
 
@@ -257,3 +273,24 @@ def test_run_reports_continuation_errors(offline, examples_dir, tmp_path, monkey
     result = runner.invoke(app, args)
     assert result.exit_code != 0
     assert "still running" in result.output
+
+
+def test_run_reports_branch_refusals(offline, examples_dir, monkeypatch):
+    from epochvane.orchestration import BranchRefused
+
+    args = [
+        "run",
+        str(examples_dir / "slugify-truncate.yaml"),
+        "--config",
+        str(examples_dir / "epochvane.yaml"),
+        "--branch",
+        "x",
+    ]
+
+    async def raise_refused(client, snapshot):
+        raise BranchRefused("branch x already has commits")
+
+    monkeypatch.setattr(main, "start_run", raise_refused)
+    result = runner.invoke(app, args)
+    assert result.exit_code != 0
+    assert "branch x already has commits" in result.output

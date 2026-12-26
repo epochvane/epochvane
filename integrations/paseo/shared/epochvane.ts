@@ -22,6 +22,7 @@ export const project = z.object({
   name: z.string(),
   repository: z.string(),
   profile: z.string().optional(),
+  defaultBranch: z.string().optional(),
 });
 export type Project = z.infer<typeof project>;
 

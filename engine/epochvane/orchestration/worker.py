@@ -5,6 +5,7 @@ from temporalio.worker import Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
 
 from .activities import RunActivities
+from .branches import BranchCheckWorkflow
 from .chat import PublishWorkflow, RouteWorkflow
 from .client import TASK_QUEUE
 from .workflow import AgentRunWorkflow
@@ -20,12 +21,13 @@ def build_worker(
     return Worker(
         client,
         task_queue=task_queue,
-        workflows=[AgentRunWorkflow, PublishWorkflow, RouteWorkflow],
+        workflows=[AgentRunWorkflow, BranchCheckWorkflow, PublishWorkflow, RouteWorkflow],
         workflow_runner=_RUNNER,
         activities=[
             activities.emit,
             activities.prepare_workspace,
             activities.continue_workspace,
+            activities.check_branch,
             activities.plan,
             activities.route,
             activities.route_fallback,

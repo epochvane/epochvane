@@ -1,7 +1,11 @@
+import uuid
+from datetime import timedelta
+
 from temporalio.client import (
     Client,
     WorkflowExecutionDescription,
     WorkflowExecutionStatus,
+    WorkflowFailureError,
     WorkflowHandle,
     WorkflowQueryFailedError,
 )
@@ -11,6 +15,8 @@ from temporalio.service import RPCError, RPCStatusCode
 
 from epochvane.resolution import Continuation, RunSnapshot
 
+from .branches import BranchCheckWorkflow
+from .contract import BranchCheck
 from .workflow import AgentRunWorkflow
 
 TASK_QUEUE = "epochvane-engine"
@@ -28,6 +34,18 @@ class ParentNotFound(ContinuationError):
     pass
 
 
+class BranchError(ValueError):
+    pass
+
+
+class BranchRefused(BranchError):
+    pass
+
+
+class BranchCheckFailed(BranchError):
+    pass
+
+
 async def connect(address: str, namespace: str = "default") -> Client:
     return await Client.connect(
         address, namespace=namespace, data_converter=pydantic_data_converter
@@ -39,6 +57,8 @@ async def start_run(
 ) -> WorkflowHandle:
     if snapshot.run.continues is not None:
         snapshot = await _with_parent(client, snapshot)
+    elif snapshot.run.branch is not None:
+        await _check_branch(client, snapshot, task_queue)
     continuation = snapshot.continuation
     memo = {
         "name": snapshot.run_name,
@@ -48,6 +68,8 @@ async def start_run(
     }
     if snapshot.run.continues:
         memo["continues"] = snapshot.run.continues
+    if snapshot.publishes_checkpoints:
+        memo["keepsCheckpoints"] = True
     return await client.start_workflow(
         AgentRunWorkflow.run,
         snapshot,
@@ -56,6 +78,26 @@ async def start_run(
         id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
         memo=memo,
     )
+
+
+async def _check_branch(client: Client, snapshot: RunSnapshot, task_queue: str) -> None:
+    check = BranchCheck(repository=snapshot.project.repository, branch=snapshot.branch)
+    try:
+        verdict = await client.execute_workflow(
+            BranchCheckWorkflow.run,
+            check,
+            id=f"epochvane-branch/{snapshot.namespace}/{snapshot.uid}/{uuid.uuid4()}",
+            task_queue=task_queue,
+            execution_timeout=timedelta(minutes=5),
+        )
+    except WorkflowFailureError as error:
+        cause: BaseException = error
+        while (inner := getattr(cause, "cause", None)) is not None:
+            cause = inner
+        reason = getattr(cause, "message", None) or str(cause)
+        raise BranchCheckFailed(f"could not check branch {snapshot.branch}: {reason}") from error
+    if verdict.refusal:
+        raise BranchRefused(verdict.refusal)
 
 
 async def _with_parent(client: Client, snapshot: RunSnapshot) -> RunSnapshot:
@@ -93,7 +135,14 @@ async def _with_parent(client: Client, snapshot: RunSnapshot) -> RunSnapshot:
         )
     base = await _parent_base(client, description, parent_uid)
     return snapshot.model_copy(
-        update={"continuation": Continuation(parent_uid=parent_uid, branch=branch, base=base)}
+        update={
+            "continuation": Continuation(
+                parent_uid=parent_uid,
+                branch=branch,
+                base=base,
+                keeps_checkpoints=memo.get("keepsCheckpoints") is True,
+            )
+        }
     )
 
 

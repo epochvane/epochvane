@@ -8,6 +8,7 @@ from typing import Annotated
 
 import typer
 import uvicorn
+from pydantic import ValidationError
 
 from epochvane.api import create_app
 from epochvane.config import EnvSecretResolver, YamlConfigurationProvider
@@ -15,6 +16,7 @@ from epochvane.events import JsonlEventStore, Redactor
 from epochvane.models import ModelProxy
 from epochvane.orchestration import (
     AgentRunWorkflow,
+    BranchError,
     ContinuationError,
     Decision,
     Guidance,
@@ -26,6 +28,7 @@ from epochvane.orchestration import (
 )
 from epochvane.resolution import ResolutionError, RunResolver, RunSnapshot
 from epochvane.resources import AgentRun
+from epochvane.resources.run import AgentRunSpec
 from epochvane.runtimes import ClaudeCodeRuntime, OpenCodeRuntime, ScriptedRuntime
 from epochvane.sandboxes import (
     DockerLimits,
@@ -41,6 +44,9 @@ ConfigOption = Annotated[list[Path], typer.Option("--config", "-c", exists=True)
 ModelsOption = Annotated[
     list[str] | None,
     typer.Option("--model", "-m", help="role=AgentModel; a permitted model for that role"),
+]
+BranchOption = Annotated[
+    str | None, typer.Option(help="Publish to this branch instead of a generated one")
 ]
 AddressOption = Annotated[str, typer.Option(envvar="TEMPORAL_ADDRESS")]
 NamespaceOption = Annotated[str, typer.Option(envvar="TEMPORAL_NAMESPACE")]
@@ -62,8 +68,10 @@ def validate(paths: Annotated[list[Path], typer.Argument(exists=True)]) -> None:
 
 
 @app.command()
-def resolve(run_file: Path, config: ConfigOption, model: ModelsOption = None) -> None:
-    snapshot = _snapshot(run_file, config, model)
+def resolve(
+    run_file: Path, config: ConfigOption, model: ModelsOption = None, branch: BranchOption = None
+) -> None:
+    snapshot = _snapshot(run_file, config, model, branch)
     typer.echo(snapshot.model_dump_json(by_alias=True, indent=2))
 
 
@@ -72,15 +80,16 @@ def run(
     run_file: Path,
     config: ConfigOption,
     model: ModelsOption = None,
+    branch: BranchOption = None,
     address: AddressOption = "localhost:7233",
     namespace: NamespaceOption = "default",
 ) -> None:
-    snapshot = _snapshot(run_file, config, model)
+    snapshot = _snapshot(run_file, config, model, branch)
 
     async def start() -> None:
         try:
             handle = await start_run(await connect(address, namespace), snapshot)
-        except ContinuationError as error:
+        except (ContinuationError, BranchError) as error:
             raise typer.BadParameter(str(error)) from error
         typer.echo(handle.id)
 
@@ -290,11 +299,22 @@ def _sandboxes(
     return LocalSandboxProvider()
 
 
-def _snapshot(run_file: Path, config: list[Path], models: list[str] | None = None) -> RunSnapshot:
+def _snapshot(
+    run_file: Path,
+    config: list[Path],
+    models: list[str] | None = None,
+    branch: str | None = None,
+) -> RunSnapshot:
     runs = YamlConfigurationProvider(run_file).load().all(AgentRun)
     if len(runs) != 1:
         raise typer.BadParameter(f"expected one AgentRun in {run_file}, found {len(runs)}")
     agent_run = _with_uid(runs[0])
+    if branch is not None:
+        try:
+            spec = AgentRunSpec.model_validate({**dict(agent_run.spec), "branch": branch})
+        except ValidationError as error:
+            raise typer.BadParameter(f"{branch!r} is not a valid branch name") from error
+        agent_run = agent_run.model_copy(update={"spec": spec})
     chosen = {}
     for item in models or []:
         role, sep, name = item.partition("=")

@@ -4,6 +4,7 @@ from typing import Literal
 from epochvane.agents import PlannedTask, Review, TaskCheck, TaskResult, Validation
 from epochvane.resolution import RunSnapshot
 from epochvane.resources.base import Model
+from epochvane.resources.project import Repository
 from epochvane.runtimes import FailureKind
 from epochvane.scm import FileChange, Workspace
 
@@ -86,6 +87,15 @@ class RunStatus(Model):
     results: tuple[TaskResult, ...] = ()
     failure: Failure | None = None
     models: dict[str, str] = {}
+
+
+class BranchCheck(Model):
+    repository: Repository
+    branch: str
+
+
+class BranchVerdict(Model):
+    refusal: str | None = None
 
 
 class StepInput(Model):

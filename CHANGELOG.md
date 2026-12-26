@@ -111,6 +111,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - `POST /runs` accepts `skipPlanning` (`spec.skipPlanning` in an AgentRun file): the run starts
   with one task from the request and no planner step, unless the profile requires plan approval.
   The change is guarded by a new workflow patch, `skip-planning`.
+- Runs may name the branch they publish to: `branch` on `POST /runs`, `spec.branch` in an
+  AgentRun file, and `--branch` on `epochvane run` and `epochvane resolve`; without it the name
+  is generated as before. The branch is refused with `422` when it is not a valid branch name,
+  is the project's default branch, is combined with `continues`, or already has commits that
+  are not in the default branch, and with `502` when the repository cannot be read for that
+  check; the check runs on the worker, so a worker must be running to start a run with `branch`
+  and the worker should be upgraded before the API server. The push is never forced, so a push
+  to the branch while the run works rejects the run's push and the publish fails. Runs with
+  `branch`, and runs that continue them, publish their checkpoint commits, one per task; other
+  runs still publish a single commit. `GET /projects` also returns `defaultBranch`.
+  `AgentRunWorkflow` is unchanged, so runs already in flight replay as before and no new
+  workflow patch is needed.
+- Epochvane Bridge: when a chat starts a new run in a worktree, it sends the worktree's branch
+  if the checkout's `origin` is the project's repository and the branch is not the default
+  branch; a follow-up in the same chat keeps publishing to its parent's branch. After a push,
+  the Bridge fetches the branch and fast-forwards the chat's worktree with `git merge --ff-only`,
+  only when it is clean and on that branch; otherwise it leaves the worktree alone and the chat
+  says why, so Paseo's own Changes view and pull request status, an editor or `gh pr status`
+  show the run's work with no Epochvane-specific status. A new chat in a worktree whose branch
+  already has published, unmerged commits is refused; continue in the original chat or use a
+  new worktree.
 
 ### Changed
 - Messages after a finished run are handled conversationally in Epochvane Bridge: every such

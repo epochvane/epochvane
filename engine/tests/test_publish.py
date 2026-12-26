@@ -14,6 +14,7 @@ from epochvane.orchestration.activities import ROUTE_FALLBACK, WORKSPACE_GONE
 from epochvane.orchestration.contract import FinishInput, PublishInput, RouteInput
 from epochvane.resolution import Continuation, RunResolver
 from epochvane.resources import AgentRun
+from epochvane.resources.project import Repository
 from epochvane.runtimes import (
     AgentReply,
     AgentRequest,
@@ -23,7 +24,7 @@ from epochvane.runtimes import (
     ScriptedRuntime,
     Shell,
 )
-from epochvane.sandboxes import LocalSandboxProvider, Sandbox
+from epochvane.sandboxes import ExecResult, LocalSandboxProvider, Sandbox
 from epochvane.scm import GitError
 
 
@@ -109,10 +110,13 @@ async def test_finish_after_publish_says_new_changes_are_not_pushed(config_dir, 
     assert remote.stdout.strip() == workspace.branch
 
 
-async def _prepared(config_dir, origin, tmp_path):
+async def _prepared(config_dir, origin, tmp_path, *, branch: str | None = None):
+    spec = {"projectRef": "platform-ops", "objective": "Write a report"}
+    if branch is not None:
+        spec["branch"] = branch
     run = AgentRun(
         metadata={"name": "r", "namespace": "epochvane", "uid": "u-1"},
-        spec={"projectRef": "platform-ops", "objective": "Write a report"},
+        spec=spec,
     )
     snapshot = RunResolver(YamlConfigurationProvider(config_dir).load()).resolve(run)
     events = JsonlEventStore(tmp_path / "events")
@@ -147,6 +151,100 @@ async def test_publish_on_request_push_only(config_dir, origin, tmp_path):
     stored = [event for event in events.read(snapshot.uid) if event.kind == "publication"]
     assert len(stored) == 1
     assert stored[0].message == workspace.branch
+
+
+async def test_publish_with_branch_pushes_checkpoint_chain(config_dir, origin, tmp_path):
+    snapshot, activities, _events, workspace = await _prepared(
+        config_dir, origin, tmp_path, branch="architect-step-3"
+    )
+    assert workspace.branch == "architect-step-3"
+    checkpoint = await activities._git.checkpoint(workspace, "task-01")
+    assert checkpoint is not None
+
+    publication = await activities.publish_on_request(
+        PublishInput(snapshot=snapshot, workspace=workspace)
+    )
+
+    assert publication.branch == "architect-step-3"
+    listed = subprocess.run(
+        ["git", "-C", str(origin), "branch", "--list", "architect-step-3"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert listed.stdout.strip() == "architect-step-3"
+    head = subprocess.run(
+        ["git", "-C", str(origin), "rev-parse", "architect-step-3"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert head.stdout.strip() == checkpoint.commit
+
+
+async def test_publish_with_branch_opens_pull_request_from_branch(
+    config_dir, origin, tmp_path, monkeypatch
+):
+    snapshot, activities, _events, workspace = await _prepared(
+        config_dir, origin, tmp_path, branch="architect-step-3"
+    )
+    snapshot = snapshot.model_copy(
+        update={
+            "project": snapshot.project.model_copy(
+                update={
+                    "repository": Repository(
+                        provider="GitHub",
+                        url=f"file://localhost{origin}",
+                        default_branch="main",
+                    )
+                }
+            )
+        }
+    )
+    commands = []
+
+    async def fake_run_process(command, cwd, env=None):
+        commands.append(list(command))
+        if "list" in command:
+            return ExecResult(exit_code=0, stdout="[]", stderr="")
+        return ExecResult(exit_code=0, stdout="https://example.test/pr/8\n", stderr="")
+
+    monkeypatch.setattr("epochvane.scm.pull_requests.run_process", fake_run_process)
+
+    publication = await activities.publish_on_request(
+        PublishInput(snapshot=snapshot, workspace=workspace, pull_request=True)
+    )
+
+    assert publication.pushed
+    assert publication.url == "https://example.test/pr/8"
+    create = next(command for command in commands if "create" in command)
+    assert create[create.index("--head") + 1] == "architect-step-3"
+
+
+async def test_publish_without_branch_pushes_one_commit(config_dir, origin, tmp_path):
+    snapshot, activities, _events, workspace = await _prepared(config_dir, origin, tmp_path)
+    checkpoint = await activities._git.checkpoint(workspace, "task-01")
+    assert checkpoint is not None
+
+    publication = await activities.publish_on_request(
+        PublishInput(snapshot=snapshot, workspace=workspace)
+    )
+
+    assert publication.pushed
+    count = subprocess.run(
+        ["git", "-C", str(origin), "rev-list", "--count", f"main..{workspace.branch}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert count.stdout.strip() == "1"
+    head = subprocess.run(
+        ["git", "-C", str(origin), "rev-parse", workspace.branch],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert head.stdout.strip() != checkpoint.commit
 
 
 async def test_publish_on_request_opens_change_request(config_dir, origin, tmp_path, monkeypatch):

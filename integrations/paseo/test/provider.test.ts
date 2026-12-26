@@ -59,7 +59,9 @@ class FakeApi {
     },
   ];
   profileQueries: string[] = [];
-  projects = [{ name: "demo", repository: "r", profile: "default" }];
+  projects: Array<{ name: string; repository: string; profile: string; defaultBranch?: string }> = [
+    { name: "demo", repository: "r", profile: "default" },
+  ];
   runUids: string[] = ["run-1", "run-2", "run-3"];
   usable: Record<string, boolean> = {};
   statuses: Record<string, unknown> = {};
@@ -248,6 +250,74 @@ async function startedWithPersistence(
       prompt: { clientMessageId: id, delivery: "auto", input: { type: "message", content: [{ type: "text", text: "Do it" }] } },
     });
   return { api, events, send, connection, prompt };
+}
+
+async function inWorktree(
+  branch: string,
+  options?: { origin?: string; defaultBranch?: string },
+) {
+  const api = new FakeApi();
+  api.projects = [
+    {
+      name: "demo",
+      repository: "git@github.com:acme/app.git",
+      profile: "default",
+      ...(options && "defaultBranch" in options
+        ? { defaultBranch: options.defaultBranch }
+        : { defaultBranch: "main" }),
+    },
+  ];
+  const events: ProviderEvent[] = [];
+  const provider = createEpochvaneProvider({
+    api: api as unknown as EpochvaneApi,
+    namespace: async () => "epochvane",
+    origin: async () => options?.origin ?? "https://github.com/acme/app",
+    stopGraceMs: 50,
+    git: async (_cwd, args) => {
+      if (args[0] === "branch" && args[1] === "--show-current") return `${branch}\n`;
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return "b".repeat(40);
+      return "";
+    },
+  });
+  const connection = await provider.connect({
+    versions: [1],
+    capabilities: ["prompt.message"],
+  });
+  connection.onEvent((event) => void events.push(event));
+  const send = async (input: ProviderInput) => {
+    await connection.send(input);
+    await settle();
+  };
+  await send({
+    type: "session.open",
+    requestId: "open",
+    sessionId: "s1",
+    history: "skip",
+    config: {
+      cwd: "/repo",
+      env: {},
+      mcpServers: {},
+      settings: {},
+      providerOptions: { project: "demo" },
+      persist: true,
+    },
+  });
+  const prompt = (id: string) =>
+    send({
+      type: "session.prompt",
+      sessionId: "s1",
+      prompt: {
+        clientMessageId: id,
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "Do it" }] },
+      },
+    });
+  return { api, events, send, connection, prompt };
+}
+
+function runBody(api: FakeApi, index = 0): Record<string, unknown> {
+  const post = api.posts.filter((p) => p.path === "/runs")[index];
+  return post?.body as Record<string, unknown>;
 }
 
 function settle(): Promise<void> {
@@ -2226,6 +2296,188 @@ test("a finished task lists its files with lines added and removed", () => {
   });
   assert.ok(item?.type === "notification");
   assert.equal(item.message, "task-01 done: 2 files changed (+12 -0): calc.go +3 −0, calc_test.go +9 −0");
+});
+
+test("a new run from a worktree publishes to the worktree's branch", async () => {
+  const chat = await inWorktree("architect-step-3", {
+    origin: "https://github.com/acme/app",
+  });
+  await chat.prompt("m1");
+  assert.equal(runBody(chat.api).branch, "architect-step-3");
+  await chat.connection.close();
+});
+
+test("no branch is sent from the default branch, a detached checkout, another repository, or an older engine", async () => {
+  for (const chat of [
+    await inWorktree("main"),
+    await inWorktree(""),
+    await inWorktree("architect-step-3", { origin: "https://github.com/acme/other" }),
+    await inWorktree("architect-step-3", { defaultBranch: undefined }),
+  ]) {
+    await chat.prompt("m1");
+    assert.ok(!("branch" in runBody(chat.api)));
+    await chat.connection.close();
+  }
+});
+
+test("a follow-up continues its parent without sending a branch", async () => {
+  const chat = await inWorktree("architect-step-3");
+  await chat.prompt("m1");
+  assert.equal(runBody(chat.api).branch, "architect-step-3");
+  chat.api.push("phase", "Completed");
+  await settle();
+  await chat.prompt("m2");
+  assert.equal(runBody(chat.api, 1).continues, "run-1");
+  assert.ok(!("branch" in runBody(chat.api, 1)));
+  await chat.connection.close();
+});
+
+test("a refused branch shows the engine's sentence", async () => {
+  const chat = await inWorktree("architect-step-3");
+  chat.api.reject = () =>
+    new ApiError('POST /runs: {"detail":"branch x already has commits"}', 422);
+  await chat.prompt("m1");
+  const result = chat.events.find(
+    (e) => e.type === "session.prompt_result" && e.clientMessageId === "m1",
+  );
+  assert.ok(result?.type === "session.prompt_result" && result.result.type === "failed");
+  assert.equal(result.result.error?.message, "branch x already has commits");
+  await chat.connection.close();
+});
+
+async function startedOnWorktreeBranch() {
+  const api = new FakeApi();
+  const events: ProviderEvent[] = [];
+  const calls: string[][] = [];
+  let dirty = false;
+  const provider = createEpochvaneProvider({
+    api: api as unknown as EpochvaneApi,
+    namespace: async () => "epochvane",
+    origin: async () => undefined,
+    stopGraceMs: 50,
+    git: async (cwd, args) => {
+      calls.push([cwd, ...args]);
+      if (args[0] === "branch" && args[1] === "--show-current") return "architect-step-3\n";
+      if (args[0] === "status") return dirty ? " M mine.txt\n" : "";
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return "b".repeat(40);
+      return "";
+    },
+  });
+  const connection = await provider.connect({ versions: [1], capabilities: ["prompt.message"] });
+  connection.onEvent((event) => void events.push(event));
+  const send = async (input: ProviderInput) => {
+    await connection.send(input);
+    await settle();
+  };
+  await send({
+    type: "session.open",
+    requestId: "open",
+    sessionId: "s1",
+    history: "skip",
+    config: { cwd: "/repo", env: {}, mcpServers: {}, settings: {}, providerOptions: { project: "demo" }, persist: true },
+  });
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: { clientMessageId: "m1", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "Do it" }] } },
+  });
+  const notifications = () =>
+    events.flatMap((e) =>
+      e.type === "timeline.item" && e.item.type === "notification" ? [e.item.message] : [],
+    );
+  const fetchIndex = () =>
+    calls.findIndex((c) => c[1] === "fetch" && c.includes("+refs/heads/architect-step-3:refs/remotes/origin/architect-step-3"));
+  const mergeIndex = () => calls.findIndex((c) => c[1] === "merge" && c.includes("--ff-only"));
+  return {
+    api,
+    events,
+    connection,
+    send,
+    calls,
+    notifications,
+    fetchIndex,
+    mergeIndex,
+    setDirty: (value: boolean) => {
+      dirty = value;
+    },
+  };
+}
+
+test("a finished run fast-forwards a clean worktree on the pushed branch", async () => {
+  const { api, connection, notifications, fetchIndex, mergeIndex } = await startedOnWorktreeBranch();
+  api.status = {
+    phase: "Completed",
+    pendingDecision: null,
+    publication: { branch: "architect-step-3", pushed: true, url: "https://example.test/pull/1" },
+  };
+  api.push("phase", "Completed");
+  await settle();
+  assert.ok(fetchIndex() !== -1, "expected a fetch of the pushed branch");
+  assert.ok(mergeIndex() > fetchIndex(), "expected a fast-forward merge after the fetch");
+  assert.ok(!notifications().some((n) => n.includes("was not updated")));
+  await connection.close();
+});
+
+test("a finished run leaves a dirty worktree alone and says why", async () => {
+  const { api, connection, notifications, fetchIndex, mergeIndex, setDirty } =
+    await startedOnWorktreeBranch();
+  setDirty(true);
+  api.status = {
+    phase: "Completed",
+    pendingDecision: null,
+    publication: { branch: "architect-step-3", pushed: true, url: "https://example.test/pull/1" },
+  };
+  api.push("phase", "Completed");
+  await settle();
+  assert.equal(fetchIndex(), -1);
+  assert.equal(mergeIndex(), -1);
+  const explained = notifications().filter((n) => n.includes("was not updated"));
+  assert.equal(explained.length, 1);
+  assert.match(explained[0], /uncommitted changes/);
+  await connection.close();
+});
+
+test("a routed publish fast-forwards the worktree and completes the turn", async () => {
+  const { api, events, connection, send, fetchIndex, mergeIndex } =
+    await startedOnWorktreeBranch();
+  api.push("phase", "Completed");
+  await settle();
+  api.routes = [
+    { kind: "publish", reply: "Pushing the branch and opening a PR.", pullRequest: true },
+  ];
+  api.publication = {
+    branch: "architect-step-3",
+    pushed: true,
+    url: "https://example.test/pull/1",
+    error: null,
+  };
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "create a PR" }] },
+    },
+  });
+  assert.ok(fetchIndex() !== -1, "expected a fetch of the pushed branch");
+  assert.ok(mergeIndex() > fetchIndex(), "expected a fast-forward merge after the fetch");
+  assert.equal(turns(events).at(-1)?.state, "completed");
+  await connection.close();
+});
+
+test("a publication that was not pushed neither fetches nor merges", async () => {
+  const { api, connection, fetchIndex, mergeIndex } = await startedOnWorktreeBranch();
+  api.status = {
+    phase: "Completed",
+    pendingDecision: null,
+    publication: { branch: "architect-step-3", pushed: false, url: null },
+  };
+  api.push("phase", "Completed");
+  await settle();
+  assert.equal(fetchIndex(), -1);
+  assert.equal(mergeIndex(), -1);
+  await connection.close();
 });
 
 test("a message while the run works steers the step even when Paseo thinks the chat is idle", async () => {

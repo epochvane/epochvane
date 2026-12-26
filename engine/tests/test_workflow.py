@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import uuid
 from datetime import timedelta
+from pathlib import Path
 
 import httpx
 import pytest
@@ -19,6 +20,7 @@ from epochvane.events import JsonlEventStore
 from epochvane.models import ModelProxy
 from epochvane.orchestration import (
     AgentRunWorkflow,
+    BranchRefused,
     ContinuationError,
     Decision,
     Guidance,
@@ -1217,6 +1219,107 @@ async def test_a_follow_up_gives_one_cumulative_diff_and_reuses_the_change_reque
     # the parent opens one change request; the child reuses it and never opens a second
     create_calls = [call for call in calls if "create" in call]
     assert len(create_calls) == 1
+
+
+async def test_continuing_a_requested_branch_chain_keeps_publishing_checkpoints(
+    env, make_worker, snapshot_for, origin, event_store
+):
+    def remote_head() -> str:
+        return subprocess.run(
+            ["git", "-C", origin, "rev-parse", "architect-step-3"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+    def assert_ancestor(old: str, new: str) -> None:
+        subprocess.run(
+            ["git", "-C", origin, "merge-base", "--is-ancestor", old, new],
+            capture_output=True,
+            check=True,
+        )
+
+    def assert_follow_up(snapshot, status, previous_head: str) -> str:
+        assert status.phase == Phase.COMPLETED
+        assert status.publication is not None
+        assert status.publication.branch == "architect-step-3"
+        new_head = remote_head()
+        assert_ancestor(previous_head, new_head)
+        checkpoints = kinds(event_store, snapshot, "checkpoint")
+        assert checkpoints
+        assert_ancestor(checkpoints[-1].data["commit"], new_head)
+        return new_head
+
+    parent = snapshot_for(approvals={"plan": "NotRequired"})
+    parent = parent.model_copy(
+        update={"run": parent.run.model_copy(update={"branch": "architect-step-3"})}
+    )
+    async with make_worker(WritingRuntime("parent work")) as worker:
+        handle = await start_run(env.client, parent, worker.task_queue)
+        await answer(handle, "publish-1")
+        parent_status = await result(handle)
+    assert parent_status.publication is not None
+    assert parent_status.publication.branch == "architect-step-3"
+    previous_head = remote_head()
+
+    child = snapshot_for(approvals={"plan": "NotRequired"})
+    child = child.model_copy(update={"run": child.run.model_copy(update={"continues": parent.uid})})
+    async with make_worker(WritingRuntime("child work")) as worker:
+        handle = await start_run(env.client, child, worker.task_queue)
+        await answer(handle, "publish-1")
+        child_status = await result(handle)
+    previous_head = assert_follow_up(child, child_status, previous_head)
+
+    grandchild = snapshot_for(approvals={"plan": "NotRequired"})
+    grandchild = grandchild.model_copy(
+        update={"run": grandchild.run.model_copy(update={"continues": child.uid})}
+    )
+    async with make_worker(WritingRuntime("grandchild work")) as worker:
+        handle = await start_run(env.client, grandchild, worker.task_queue)
+        await answer(handle, "publish-1")
+        grandchild_status = await result(handle)
+    assert_follow_up(grandchild, grandchild_status, previous_head)
+
+
+async def test_requested_branch_is_checked_and_used(env, make_worker, snapshot_for, origin):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired"})
+    snapshot = snapshot.model_copy(
+        update={"run": snapshot.run.model_copy(update={"branch": "architect-step-4"})}
+    )
+    async with make_worker() as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await answer(handle, "publish-1")
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert status.publication is not None
+    assert status.publication.branch == "architect-step-4"
+    assert "EPOCHVANE.md" in branch_files(origin, "architect-step-4")
+
+
+async def test_taken_branch_is_refused_before_run_starts(
+    env, make_worker, snapshot_for, origin, tmp_path
+):
+    name = "architect-step-4"
+    git = Git()
+    stranger = await git.clone(str(origin), "main", name, tmp_path / "stranger")
+    Path(stranger.path, "stranger.txt").write_text("someone else\n")
+    await git.commit(stranger, "Stranger work")
+    await git.push(stranger)
+    before = subprocess.run(
+        ["git", "-C", origin, "rev-parse", name], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    snapshot = snapshot_for(approvals={"plan": "NotRequired"})
+    snapshot = snapshot.model_copy(update={"run": snapshot.run.model_copy(update={"branch": name})})
+    async with make_worker() as worker:
+        with pytest.raises(BranchRefused):
+            await start_run(env.client, snapshot, worker.task_queue)
+
+    after = subprocess.run(
+        ["git", "-C", origin, "rev-parse", name], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    assert after == before
 
 
 async def test_a_follow_up_without_an_open_change_request_opens_one(
