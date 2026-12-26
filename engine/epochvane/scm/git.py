@@ -2,6 +2,7 @@ import asyncio
 import os
 import tempfile
 from pathlib import Path
+from typing import Literal
 
 from epochvane.resources.base import Model
 from epochvane.sandboxes import ExecResult, run_process
@@ -72,6 +73,12 @@ class Checkpoint(Model):
     files: tuple[FileChange, ...] = ()
 
 
+class BaseMerge(Model):
+    status: Literal["current", "merged", "conflicts"]
+    base: str
+    files: tuple[str, ...] = ()
+
+
 class Git:
     async def last_checkpoint(self, workspace: Workspace) -> str:
         try:
@@ -83,6 +90,8 @@ class Git:
         """Record the work so far as a commit on a private ref, each one building on the last,
         so a client can follow a run's changes. The branch, HEAD and what publish commits are
         untouched. Returns None when nothing changed since the previous checkpoint."""
+        if await self.merging(workspace):
+            return None
         await self._stage(workspace)
         tree = (await self._run(workspace, "write-tree")).strip()
         parent = await self.last_checkpoint(workspace)
@@ -93,6 +102,126 @@ class Git:
         await self._run(workspace, "update-ref", CHECKPOINT_REF, commit)
         numstat = await self._run(workspace, "diff", "--numstat", workspace.base, commit)
         return Checkpoint(commit=commit, git_dir=workspace.git_dir, files=_changes(numstat))
+
+    async def merging(self, workspace: Workspace) -> bool:
+        return await self._has_ref(workspace, "MERGE_HEAD")
+
+    async def _is_ancestor(self, workspace: Workspace, old: str, new: str) -> bool:
+        try:
+            await self._run(workspace, "merge-base", "--is-ancestor", old, new)
+        except GitError:
+            return False
+        return True
+
+    async def merge_base(self, workspace: Workspace, base_branch: str) -> BaseMerge:
+        if not await self.merging(workspace):
+            remote = f"refs/remotes/origin/{base_branch}"
+            await self._run(
+                workspace,
+                "fetch",
+                "--no-tags",
+                "origin",
+                f"+refs/heads/{base_branch}:{remote}",
+            )
+            base = (await self._run(workspace, "rev-parse", remote)).strip()
+            if await self._is_ancestor(workspace, base, "HEAD"):
+                if (
+                    await self._has_ref(workspace, "HEAD^2")
+                    and (await self._run(workspace, "rev-parse", "HEAD^2")).strip() == base
+                ):
+                    return BaseMerge(status="merged", base=base)
+                return BaseMerge(status="current", base=base)
+            try:
+                await self._run(
+                    workspace,
+                    "merge",
+                    "--no-ff",
+                    "--no-commit",
+                    base,
+                    config=(
+                        *_IDENTITY,
+                        "-c",
+                        "rerere.enabled=false",
+                        "-c",
+                        "merge.conflictStyle=merge",
+                    ),
+                )
+            except GitError:
+                if not await self.merging(workspace):
+                    raise
+        base = (await self._run(workspace, "rev-parse", "MERGE_HEAD")).strip()
+        raw = await self._run(workspace, "diff", "--name-only", "-z", "--diff-filter=U")
+        files = tuple(path for path in raw.split("\0") if path)
+        if files:
+            return BaseMerge(status="conflicts", base=base, files=files)
+        await self._conclude_merge(workspace, base_branch)
+        return BaseMerge(status="merged", base=base)
+
+    async def commit_merge(
+        self, workspace: Workspace, base_branch: str, files: tuple[str, ...]
+    ) -> BaseMerge:
+        if not await self.merging(workspace):
+            if await self._has_ref(workspace, "HEAD^2"):
+                return BaseMerge(
+                    status="merged",
+                    base=(await self._run(workspace, "rev-parse", "HEAD^2")).strip(),
+                )
+            raise GitError("no merge is in progress")
+        base = (await self._run(workspace, "rev-parse", "MERGE_HEAD")).strip()
+        await self._stage(workspace)
+        remaining: tuple[str, ...] = ()
+        if files:
+            result = await run_process(
+                (
+                    "git",
+                    *_HARDENING_ARGS,
+                    "--git-dir",
+                    workspace.git_dir,
+                    "--work-tree",
+                    workspace.path,
+                    "grep",
+                    "--cached",
+                    "-I",
+                    "-l",
+                    "-z",
+                    "-E",
+                    "^(<<<<<<<|>>>>>>>)( |$)",
+                    "--",
+                    *(f":(literal){f}" for f in files),
+                ),
+                Path(workspace.path),
+            )
+            if result.exit_code == 1:
+                remaining = ()
+            elif result.exit_code != 0:
+                raise GitError(f"git grep failed: {result.stderr.strip()}")
+            else:
+                remaining = tuple(path for path in result.stdout.split("\0") if path)
+        if remaining:
+            return BaseMerge(status="conflicts", base=base, files=remaining)
+        await self._conclude_merge(workspace, base_branch)
+        return BaseMerge(status="merged", base=base)
+
+    async def _conclude_merge(self, workspace: Workspace, base_branch: str) -> None:
+        await self._stage(workspace)
+        await self._run(
+            workspace,
+            "commit",
+            "--no-verify",
+            "--message",
+            f"Merge {base_branch} into {workspace.branch}",
+            config=_IDENTITY,
+        )
+
+    async def checkpoint_merge(self, workspace: Workspace) -> Checkpoint | None:
+        if not await self._has_ref(workspace, CHECKPOINT_REF) or await self._is_ancestor(
+            workspace, CHECKPOINT_REF, "HEAD"
+        ):
+            head = (await self._run(workspace, "rev-parse", "HEAD")).strip()
+            await self._run(workspace, "update-ref", CHECKPOINT_REF, "HEAD")
+            numstat = await self._run(workspace, "diff", "--numstat", workspace.base, "HEAD")
+            return Checkpoint(commit=head, git_dir=workspace.git_dir, files=_changes(numstat))
+        return await self.checkpoint(workspace, f"epochvane: update {workspace.branch}")
 
     async def advance_to_checkpoint(self, workspace: Workspace) -> None:
         """Move the run's branch onto its checkpoint chain, so a worktree that followed the
@@ -246,6 +375,8 @@ class Git:
         return _changes(await self._run(workspace, "diff", "--cached", "--numstat", workspace.base))
 
     async def commit(self, workspace: Workspace, message: str) -> str | None:
+        if await self.merging(workspace):
+            raise GitError("a merge with the base branch is still in progress")
         await self._stage(workspace)
         if not await self._run(workspace, "status", "--porcelain"):
             return None

@@ -1,6 +1,7 @@
 from .git import (
     CHECKPOINT_REF,
     CONTINUED_REF,
+    BaseMerge,
     Checkpoint,
     ContinuationWorkspaceError,
     FileChange,
@@ -14,6 +15,7 @@ from .pull_requests import find_change_request, open_pull_request, pull_request_
 __all__ = [
     "CHECKPOINT_REF",
     "CONTINUED_REF",
+    "BaseMerge",
     "Checkpoint",
     "ContinuationWorkspaceError",
     "FileChange",
