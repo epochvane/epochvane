@@ -87,6 +87,18 @@ def test_parses_review():
     assert review.issues == ("fix x",)
 
 
+def test_parse_review_reads_repeats_and_defaults_to_empty():
+    review = parse_review(
+        '{"approved": false, "summary": "s", "issues": ["fix x"], "repeats": ["fix x"]}'
+    )
+    assert review.repeats == ("fix x",)
+    assert parse_review('{"approved": false, "summary": "s", "issues": ["fix x"]}').repeats == ()
+    from epochvane.agents import Review
+
+    assert Review(approved=False, summary="s", issues=("fix x",)).commit == ""
+    assert Review(approved=False, summary="s", issues=("fix x",)).repeats == ()
+
+
 def test_repair_task_includes_issues_and_failed_validation():
     task = repair_task(1, ("fix x",), Validation(passed=False, report="boom"))
     assert task.id == "repair-01"
@@ -304,6 +316,58 @@ def _snapshot(config_dir):
         spec={"projectRef": "platform-ops", "objective": "Write a report"},
     )
     return RunResolver(YamlConfigurationProvider(config_dir).load()).resolve(run)
+
+
+def test_reviewer_prompt_shows_previous_issues_and_diff_since(config_dir):
+    from epochvane.agents import Review, Validation, reviewer_prompt
+
+    snapshot = _snapshot(config_dir)
+    prompt = reviewer_prompt(
+        snapshot,
+        "",
+        Validation(passed=True, report="ok"),
+        previous=Review(approved=False, summary="s", issues=("fix x",)),
+    )
+    assert "Issues from the previous review" in prompt
+    assert "- fix x" in prompt
+    assert "(no changes)" in prompt
+    assert "repeats" in prompt
+    assert "still open" in prompt
+    assert "not a repeat" in prompt
+    with_since = reviewer_prompt(
+        snapshot,
+        "",
+        Validation(passed=True, report="ok"),
+        previous=Review(approved=False, summary="s", issues=("fix x",)),
+        since=_section("a.go", 2),
+    )
+    assert "Diff since the previous review" in with_since
+    assert "diff --git a/a.go" in with_since
+    assert "Issues from the previous review" not in reviewer_prompt(
+        snapshot, "", Validation(passed=True, report="ok")
+    )
+    assert "Issues from the previous review" not in reviewer_prompt(
+        snapshot,
+        "",
+        Validation(passed=True, report="ok"),
+        previous=Review(approved=False, summary="s"),
+    )
+
+
+def test_reviewer_prompt_lists_files_left_out_of_diff_since(config_dir):
+    from epochvane.agents import Review, Validation, reviewer_prompt
+
+    snapshot = _snapshot(config_dir)
+    since = "".join(_section(f"f{i}.js", 400) for i in range(40))
+    prompt = reviewer_prompt(
+        snapshot,
+        "",
+        Validation(passed=True, report="ok"),
+        previous=Review(approved=False, summary="s", issues=("fix x",)),
+        since=since,
+    )
+    assert "read them in the working directory" in prompt
+    assert "- f39.js (+400 -0)" in prompt
 
 
 def test_checker_prompt_carries_brief_diff_test_and_loop_but_not_objective(config_dir):

@@ -1,6 +1,6 @@
 from epochvane.resolution import RunSnapshot
 
-from .contract import Plan, PlannedTask, TaskCheck, Validation
+from .contract import Plan, PlannedTask, Review, TaskCheck, Validation
 
 _CAPABILITIES = """Epochvane itself commits, merges, pushes and opens pull requests, on the worker,
 outside these steps. The builder only edits files and runs commands in the sandbox, where the
@@ -28,9 +28,10 @@ Prefer several small ordered tasks over one broad one. Put in the instructions w
 would otherwise have to search for: names, signatures, where things are and how they connect."""
 
 _REVIEW_FORMAT = """Respond with only a JSON object:
-{"approved": true|false, "summary": "<one paragraph>", "issues": ["<actionable issue>"]}
+{"approved": true|false, "summary": "<one paragraph>", "issues": ["<actionable issue>"],
+ "repeats": ["<issue repeated from the previous review>"]}
 Approve only if the change fully meets the objective and all operator guidance, and validation
-passed."""
+passed. Leave repeats empty unless a previous review is shown."""
 
 _CHECK_FORMAT = """Respond with only a JSON object:
 {"decision": "accept|fix|revise|take_over|ask", "summary": "<one or two sentences>",
@@ -212,6 +213,8 @@ def reviewer_prompt(
     validation: Validation,
     guidance: tuple[str, ...] = (),
     budget: int = DIFF_BUDGET,
+    previous: Review | None = None,
+    since: str = "",
 ) -> str:
     shown, omitted = fit_diff(diff, budget)
     parts = [
@@ -225,6 +228,25 @@ def reviewer_prompt(
             "The change is too large to show in full. These files also changed; read them in "
             f"the working directory and review them as carefully as the diff above:\n{listing}"
         )
+    if previous is not None and previous.issues:
+        since_shown, since_omitted = fit_diff(since, CHECK_DIFF_BUDGET)
+        previous_lines = "\n".join(f"- {issue}" for issue in previous.issues)
+        parts.append(
+            f"Issues from the previous review:\n{previous_lines}\n\n"
+            f"Diff since the previous review:\n```diff\n{since_shown or '(no changes)'}\n```\n\n"
+            "List an issue in repeats, as well as in issues, when it is still open and the diff "
+            "since that review did not change what the issue is about; an issue the diff did "
+            "work on, even if not finished, is not a repeat."
+        )
+        if since_omitted:
+            listing = "\n".join(
+                f"- {path} (+{added} -{removed})" for path, added, removed in since_omitted
+            )
+            parts.append(
+                "The change since the previous review is too large to show in full. These files "
+                f"also changed; read them in the working directory and review them as carefully "
+                f"as the diff above:\n{listing}"
+            )
     parts += [
         f"Validation {'passed' if validation.passed else 'FAILED'}:\n{validation.report}",
         _CAPABILITIES,

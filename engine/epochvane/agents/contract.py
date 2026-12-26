@@ -52,6 +52,11 @@ class Review(Model):
     approved: bool
     summary: str
     issues: tuple[str, ...] = ()
+    repeats: tuple[str, ...] = ()
+    """Issues from the previous review that are still open and that the change since did not
+    affect."""
+    commit: str = ""
+    """The checkpoint this review looked at; set by Epochvane, not by the reviewer."""
 
 
 RouteKind = Literal["answer", "publish", "change", "work"]
