@@ -262,6 +262,8 @@ def test_route_prompt_carries_context_and_stays_bounded(config_dir):
         snapshot, "what did you change in git.py?", "Changed git.py", "Fix git.py", ("git.py",)
     )
     assert prompt.startswith("You are the architect in a chat about finished work.")
+    assert "base branch: main" in prompt
+    assert "update:" in prompt
     assert "what did you change in git.py?" in prompt
     assert "Changed git.py" in prompt
     assert "git.py" in prompt
@@ -286,6 +288,7 @@ def test_parse_route_accepts_prose_and_reads_pull_request():
     )
     assert (route.kind, route.pull_request) == ("publish", True)
     assert parse_route('{"kind": "answer", "reply": "It changed git.py."}').pull_request is False
+    assert parse_route('{"kind": "update", "reply": "Merging main."}').kind == "update"
 
 
 @pytest.mark.parametrize(

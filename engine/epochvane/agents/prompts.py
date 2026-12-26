@@ -45,7 +45,7 @@ Later tasks are not built yet, so their absence is not an issue."""
 
 
 _ROUTE_FORMAT = """Respond with only a JSON object:
-{"kind": "answer|publish|change|work", "reply": "<text shown to the user>",
+{"kind": "answer|publish|change|update|work", "reply": "<text shown to the user>",
  "pullRequest": true|false}
 answer: a question about the work; reply is the full answer.
 publish: the user only wants to commit, push or open a pull or merge request; set pullRequest to
@@ -53,9 +53,15 @@ true only if they want a pull or merge request; reply is one short sentence such
 'Pushing the branch and opening a PR.'
 change: one small, clear change that needs no plan; reply is one short sentence saying what you
 will do.
+update: the user wants the branch brought up to date with the base branch: update, sync, merge or
+rebase it, or resolve its conflicts, even if they also ask to push; Epochvane merges the base
+into the branch and never rebases; reply is one short sentence such as 'Merging main into the
+branch.'
 work: anything larger or unclear; reply is one short sentence.
+If the user wants other changes as well as an update, choose update and say in the reply that
+they can ask for the other changes afterwards.
 If the user wants changes as well as publishing, choose change or work and say in the reply that
-they can ask to push afterwards."""
+they can ask to push afterwards; this does not apply to update."""
 
 _GUIDANCE = "Operator guidance (follow all of it; later notes override earlier ones):"
 
@@ -126,11 +132,14 @@ def replanner_prompt(
 def route_prompt(
     snapshot: RunSnapshot, message: str, summary: str, plan: str, files: tuple[str, ...]
 ) -> str:
+    base = snapshot.project.repository.default_branch
+    branch = snapshot.continuation.branch if snapshot.continuation else snapshot.branch
     parts = [
         "You are the architect in a chat about finished work. "
         "The working directory holds the work. Read files only if you need them to answer; "
         "do not modify anything.",
         f"Project: {snapshot.project_name}",
+        f"Branch: {branch}, base branch: {base}",
     ]
     if summary:
         parts.append(f"What the run did:\n{summary[:4000]}")

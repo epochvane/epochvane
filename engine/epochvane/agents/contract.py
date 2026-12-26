@@ -59,7 +59,7 @@ class Review(Model):
     """The checkpoint this review looked at; set by Epochvane, not by the reviewer."""
 
 
-RouteKind = Literal["answer", "publish", "change", "work"]
+RouteKind = Literal["answer", "publish", "change", "update", "work"]
 
 
 class Route(Model):
