@@ -64,6 +64,7 @@ ON_REQUEST = "publish-on-request"
 SKIP_PLANNING = "skip-planning"
 CHECK_EACH_TASK = "check-each-task"
 BLOCKED_PLANS = "blocked-plans"
+REPEATED_REVIEWS = "repeated-reviews"
 
 _RETRY = RetryPolicy(maximum_attempts=3)
 _AGENT_RETRY = RetryPolicy(
@@ -117,6 +118,7 @@ class AgentRunWorkflow:
         self._validation: Validation | None = None
         self._repairs = 0
         self._planned = 0
+        self._last_review: Review | None = None
 
     @workflow.run
     async def run(self, snapshot: RunSnapshot) -> RunStatus:
@@ -296,7 +298,7 @@ class AgentRunWorkflow:
             approved = review.approved and validation.passed
             review = review.model_copy(update={"approved": approved})
             self._update(review=review)
-            if approved or attempt == max_repairs:
+            if approved or attempt == max_repairs or self._repeated(review):
                 return review
             await self._enter(Phase.IMPLEMENTING)
             self._repairs += 1
@@ -307,7 +309,7 @@ class AgentRunWorkflow:
         """Repairs ran out. The takeover role, if the profile has one, finishes the work; if the
         review still fails, you are asked: more rounds, guidance, or end the run."""
         rounds = step.snapshot.limits.max_repair_rounds
-        if TAKEOVER in step.snapshot.roles:
+        if TAKEOVER in step.snapshot.roles and not self._repeated(review):
             model = step.snapshot.roles[TAKEOVER].model_name
             message = f"the review still fails after {rounds} repair rounds; {model} takes over"
             await self._emit("takeover", message, "takeover", {"issues": list(review.issues)})
@@ -316,11 +318,16 @@ class AgentRunWorkflow:
             await self._implement(step, takeover_task(review.issues, validation), "take_over")
             review = await self._review_until_approved(step, 0)
         while not review.approved:
+            if self._repeated(review):
+                review = await self._ask_about_repeat(step, review)
+                continue
             heard = len(self._guidance)
             issues = "\n".join(f"- {issue}" for issue in review.issues) or "- validation failed"
             summary = (
-                f"The change is still not approved:\n{issues}\n\nApprove to keep repairing, "
-                "send guidance to steer the repairs, or reject to end the run."
+                f"The change is still not approved:\n{issues}\n\n"
+                f"The repair budget of {rounds} rounds is used up. Approving runs up to "
+                f"{rounds + 1} more repair rounds; send guidance to steer the next one, "
+                "or reject to end the run."
             )
             verdict = await self._gate("repairs", "Required", summary, heard)
             if verdict is Verdict.REJECTED:
@@ -328,7 +335,7 @@ class AgentRunWorkflow:
             await self._enter(Phase.IMPLEMENTING)
             if verdict is Verdict.REVISED:
                 notes = tuple(g.text for g in self._guidance[heard:])
-                task = feedback_task(self._gates["repairs"], notes, "steer")
+                task = feedback_task(self._steers(), notes, "steer")
             else:
                 self._repairs += 1
                 validation = self._validation or Validation(passed=False, report="")
@@ -337,11 +344,52 @@ class AgentRunWorkflow:
             review = await self._review_until_approved(step, rounds)
         return review
 
+    def _repeated(self, review: Review) -> bool:
+        return bool(review.repeats) and workflow.patched(REPEATED_REVIEWS)
+
+    def _steers(self) -> int:
+        return self._gates.get("repairs", 0) + self._gates.get("repeated", 0)
+
+    async def _ask_about_repeat(self, step: StepInput, review: Review) -> Review:
+        heard = len(self._guidance)
+        repeated = "\n".join(f"- {issue}" for issue in review.repeats)
+        summary = (
+            "The review asks for the same thing again and the last change did not affect it:\n"
+            f"{repeated}\n\n"
+        )
+        if self._validation is not None and not self._validation.passed:
+            summary += "Validation is failing too.\n"
+        summary += (
+            "Approve to accept the change as it is, reject to stop the run, "
+            "or send guidance to have it changed."
+        )
+        verdict = await self._gate("repeated", "Required", summary, heard)
+        if verdict is Verdict.APPROVED:
+            accepted = review.model_copy(
+                update={
+                    "approved": True,
+                    "repeats": (),
+                    "summary": "Accepted by the operator with an open issue: "
+                    + "; ".join(review.repeats),
+                }
+            )
+            self._update(review=accepted)
+            self._last_review = None
+            return accepted
+        if verdict is Verdict.REJECTED:
+            raise _Stopped
+        await self._enter(Phase.IMPLEMENTING)
+        notes = tuple(g.text for g in self._guidance[heard:])
+        await self._implement(step, feedback_task(self._steers(), notes, "steer"))
+        return await self._review_until_approved(step, step.snapshot.limits.max_repair_rounds)
+
     async def _review(self, step: StepInput, validation: Validation) -> Review:
         if "reviewer" not in step.snapshot.roles:
             return Review(approved=validation.passed, summary=validation.report)
-        review_input = ReviewInput(**dict(step), validation=validation)
-        return await self._agent("review", review_input, Review)
+        review_input = ReviewInput(**dict(step), validation=validation, previous=self._last_review)
+        review = await self._agent("review", review_input, Review)
+        self._last_review = None if review.approved else review
+        return review
 
     async def _implement(
         self, step: StepInput, task: PlannedTask, activity: str = "implement"

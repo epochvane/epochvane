@@ -132,6 +132,16 @@ class SkepticalRuntime(ScriptedRuntime):
         return await super().run(request, sandbox, shell)
 
 
+async def rejecting_review(request):
+    return AgentReply(text=json.dumps({"approved": False, "summary": "no", "issues": ["x"]}))
+
+
+async def repeating_review(request):
+    return AgentReply(
+        text=json.dumps({"approved": False, "summary": "no", "issues": ["x"], "repeats": ["x"]})
+    )
+
+
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
 async def env():
     async with await WorkflowEnvironment.start_time_skipping(
@@ -454,6 +464,77 @@ async def test_a_takeover_role_finishes_when_repairs_run_out(
     assert takeover.data["issues"] == ["x"]
     checkpoints = {e.step: e.role for e in events if e.kind == "checkpoint"}
     assert checkpoints.get("takeover") == "takeover"
+
+
+async def test_a_repeated_review_opens_a_decision_after_one_repair(env, make_worker, snapshot_for):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
+    runtime = Scripted("reviewer", rejecting_review, repeating_review)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        pending = await answer(handle, "repeated-1")
+        assert pending.pending_decision is not None
+        assert "- x" in pending.pending_decision.summary
+        assert "more repair rounds" not in pending.pending_decision.summary
+        assert [r.task_id for r in pending.results] == ["task-01", "repair-01"]
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert status.review.approved
+    assert [r.task_id for r in status.results] == ["task-01", "repair-01"]
+
+
+async def test_rejecting_a_repeated_review_stops_the_run(env, make_worker, snapshot_for):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
+    runtime = Scripted("reviewer", rejecting_review, repeating_review)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await answer(handle, "repeated-1", approved=False)
+        status = await result(handle)
+
+    assert status.phase == Phase.STOPPED
+    assert not status.review.approved
+
+
+async def test_guidance_on_a_repeated_review_steers_and_completes(env, make_worker, snapshot_for):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
+    runtime = Scripted("reviewer", rejecting_review, repeating_review)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await wait_for(handle, "repeated-1")
+        await handle.signal(AgentRunWorkflow.guide, Guidance(text="Use the helper in util.py"))
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert [r.task_id for r in status.results] == ["task-01", "repair-01", "steer-01"]
+
+
+async def test_a_repeated_review_skips_a_takeover_role(env, make_worker, snapshot_for):
+    approvals = {"plan": "NotRequired", "push": "Denied"}
+    base = snapshot_for(approvals=approvals)
+    roles = {**base.roles, "takeover": base.roles["implementer"]}
+    snapshot = base.model_copy(update={"roles": roles})
+    runtime = Scripted("reviewer", rejecting_review, repeating_review)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await answer(handle, "repeated-1")
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert [r.task_id for r in status.results] == ["task-01", "repair-01"]
+    assert "takeover" not in [r.task_id for r in status.results]
+
+
+async def test_repairs_gate_says_approving_runs_more_rounds(env, make_worker, snapshot_for):
+    approvals = {"plan": "NotRequired", "push": "Denied"}
+    snapshot = snapshot_for(approvals=approvals, limits={"max_repair_rounds": 0})
+    async with make_worker(SkepticalRuntime(rejections=5)) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        pending = await answer(handle, "repairs-1", approved=False)
+        status = await handle.result()
+
+    assert pending.pending_decision is not None
+    assert "Approving runs up to 1 more repair rounds" in pending.pending_decision.summary
+    assert status.phase == Phase.FAILED
 
 
 async def test_start_is_idempotent(env, make_worker, snapshot_for):
