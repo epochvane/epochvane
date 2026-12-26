@@ -23,13 +23,14 @@ with workflow.unsafe.imports_passed_through():
         feedback_task,
         fix_task,
         repair_task,
+        resolve_conflicts_task,
         takeover_task,
     )
     from epochvane.events import EventKind, RunEvent
     from epochvane.resolution import IMPLEMENTER, PLANNER, REVIEWER, TAKEOVER, RunSnapshot
     from epochvane.resources.profile import Approval
     from epochvane.runtimes import FailureKind
-    from epochvane.scm import Workspace
+    from epochvane.scm import BaseMerge, Workspace
 
     from .activities import AGENT_TIMEOUT
     from .checking import STATES, Progress, carried_out, unreviewed
@@ -41,6 +42,7 @@ with workflow.unsafe.imports_passed_through():
         FinishInput,
         GateKind,
         Guidance,
+        MergeInput,
         PendingDecision,
         Phase,
         Publication,
@@ -67,6 +69,7 @@ CHECK_EACH_TASK = "check-each-task"
 BLOCKED_PLANS = "blocked-plans"
 REPEATED_REVIEWS = "repeated-reviews"
 STOP_MESSAGES = "stop-messages"
+UPDATE_FROM_BASE = "update-from-base"
 
 _RETRY = RetryPolicy(maximum_attempts=3)
 _AGENT_RETRY = RetryPolicy(
@@ -121,6 +124,7 @@ class AgentRunWorkflow:
         self._repairs = 0
         self._planned = 0
         self._last_review: Review | None = None
+        self._resolved: tuple[str, ...] | None = None
 
     @workflow.run
     async def run(self, snapshot: RunSnapshot) -> RunStatus:
@@ -180,6 +184,13 @@ class AgentRunWorkflow:
         self._update(workspace=workspace)
         step = StepInput(snapshot=snapshot, workspace=workspace)
 
+        if snapshot.run.update_from_base and workflow.patched(UPDATE_FROM_BASE):
+            try:
+                step, plan, review = await self._update_branch(step)
+            except ActivityError as error:
+                return await self._fail(failure_of(error, "update", None, None))
+            return await self._deliver(step, plan, review)
+
         plan = await self._agree_plan(step)
         if plan is None:
             return await self._enter(Phase.REJECTED)
@@ -195,6 +206,70 @@ class AgentRunWorkflow:
                 self._update(completed_tasks=done)
 
         return await self._deliver(step, plan)
+
+    async def _update_branch(self, step: StepInput) -> tuple[StepInput, Plan, Review | None]:
+        base_branch = step.snapshot.project.repository.default_branch
+        merge = await self._activity("merge_base", step, BaseMerge, _SHORT)
+        conflicted = merge.files
+        if merge.status == "current":
+            summary = f"{step.workspace.branch} already contains the latest {base_branch}."
+        else:
+            summary = f"Merged {base_branch} into {step.workspace.branch}."
+        plan = Plan(summary=summary, tasks=())
+        if merge.status == "conflicts":
+            plan, merge = await self._resolve_conflicts(step, base_branch, conflicted)
+        workspace = step.workspace.model_copy(update={"base": merge.base})
+        self._update(workspace=workspace)
+        step = step.model_copy(update={"workspace": workspace})
+        self._resolved = conflicted
+        if conflicted:
+            return step, plan, None
+        await self._enter(Phase.REVIEWING)
+        validation = await self._agent("validate", step, Validation)
+        self._validation = validation
+        if not validation.passed or self._guidance:
+            return step, plan, None
+        review = Review(approved=True, summary=f"{summary} Validation passed.")
+        self._update(review=review)
+        return step, plan, review
+
+    async def _resolve_conflicts(
+        self, step: StepInput, base_branch: str, files: tuple[str, ...]
+    ) -> tuple[Plan, BaseMerge]:
+        task = resolve_conflicts_task(base_branch, files)
+        plan = Plan(
+            summary=f"Merge {base_branch} into {step.workspace.branch} and resolve "
+            f"{len(files)} conflicted file(s).",
+            tasks=(task,),
+        )
+        self._update(plan_revision=1, total_tasks=1)
+        if workflow.patched(PLAN_EVENTS):
+            data = {"revision": 1, "tasks": [{"id": task.id, "title": task.title}]}
+            await self._emit("plan", plan.summary, "plan-1", data)
+        await self._enter(Phase.IMPLEMENTING)
+        attempt = tries = 0
+        while True:
+            await self._implement(step, task, attempt=attempt)
+            merge = await self._activity(
+                "commit_merge", MergeInput(**dict(step), files=files), BaseMerge, _SHORT
+            )
+            if merge.status == "merged":
+                self._update(completed_tasks=1)
+                return plan, merge
+            attempt += 1
+            tries += 1
+            task = resolve_conflicts_task(base_branch, files, merge.files)
+            if tries > step.snapshot.limits.max_repair_rounds:
+                listing = "\n".join(f"- {path}" for path in merge.files)
+                summary = (
+                    f"Conflict markers are still in:\n{listing}\n\n"
+                    "Approve to try again, send guidance to steer it, or reject to end the run."
+                )
+                verdict = await self._gate("conflicts", "Required", summary, len(self._guidance))
+                if verdict is Verdict.REJECTED:
+                    raise _Abandoned
+                await self._enter(Phase.IMPLEMENTING)
+                tries = 0
 
     async def _deliver(
         self, step: StepInput, plan: Plan, review: Review | None = None
@@ -403,15 +478,17 @@ class AgentRunWorkflow:
     async def _review(self, step: StepInput, validation: Validation) -> Review:
         if "reviewer" not in step.snapshot.roles:
             return Review(approved=validation.passed, summary=validation.report)
-        review_input = ReviewInput(**dict(step), validation=validation, previous=self._last_review)
+        review_input = ReviewInput(
+            **dict(step), validation=validation, previous=self._last_review, resolved=self._resolved
+        )
         review = await self._agent("review", review_input, Review)
         self._last_review = None if review.approved else review
         return review
 
     async def _implement(
-        self, step: StepInput, task: PlannedTask, activity: str = "implement"
+        self, step: StepInput, task: PlannedTask, activity: str = "implement", attempt: int = 0
     ) -> None:
-        task_input = TaskInput(**dict(step), task=task)
+        task_input = TaskInput(**dict(step), task=task, attempt=attempt)
         result = await self._agent(activity, task_input, TaskResult)
         self._update(results=(*self.status().results, result))
 

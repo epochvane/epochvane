@@ -1832,3 +1832,182 @@ async def test_publish_run_refuses_a_finished_run_whose_workspace_is_gone(
             await publish_run(
                 env.client, snapshot.namespace, snapshot.uid, False, worker.task_queue
             )
+
+
+def _git(cwd, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def _advance_main(tmp_path, origin, name: str, filename: str, content: str) -> str:
+    clone = tmp_path / name
+    _git(tmp_path, "clone", "--quiet", str(origin), str(clone))
+    (clone / filename).write_text(content)
+    _git(clone, "add", filename)
+    _git(
+        clone,
+        "-c",
+        "user.name=main",
+        "-c",
+        "user.email=main@localhost",
+        "commit",
+        "--quiet",
+        "-m",
+        "main work",
+    )
+    _git(clone, "push", "--quiet", "origin", "main")
+    return _git(origin, "rev-parse", "main")
+
+
+async def _published_parent(env, make_worker, snapshot_for):
+    parent = snapshot_for(approvals={"plan": "NotRequired"})
+    async with make_worker(WritingRuntime("parent work")) as worker:
+        handle = await start_run(env.client, parent, worker.task_queue)
+        await answer(handle, "publish-1")
+        status = await result(handle)
+    assert status.phase == Phase.COMPLETED
+    return parent, status
+
+
+def _update_child(snapshot_for, parent_uid, approvals=None, limits=None):
+    snapshot = snapshot_for(approvals=approvals or {"plan": "NotRequired"}, limits=limits or {})
+    return snapshot.model_copy(
+        update={
+            "run": snapshot.run.model_copy(
+                update={"continues": parent_uid, "update_from_base": True}
+            )
+        }
+    )
+
+
+class ResolvingRuntime(ScriptedRuntime):
+    def __init__(self) -> None:
+        self.prompts: dict[str, list[str]] = {}
+
+    async def run(self, request, sandbox, shell):
+        self.prompts.setdefault(request.role, []).append(request.prompt)
+        if request.role == "implementer" and "conflict" in request.prompt.lower():
+            result = await shell(
+                ["sh", "-c", "printf 'parent work\\nmain work\\n' > NOTES.md", "sh"]
+            )
+            if not result.ok:
+                raise RuntimeFailure(result.stderr)
+            return AgentReply(text="resolved NOTES.md")
+        return await super().run(request, sandbox, shell)
+
+
+async def test_update_from_base_resolves_conflicts_with_a_two_parent_merge(
+    env, make_worker, snapshot_for, origin, tmp_path
+):
+    parent, _ = await _published_parent(env, make_worker, snapshot_for)
+    branch = parent.branch
+    pushed_head = _git(origin, "rev-parse", branch)
+    main_head = _advance_main(tmp_path, origin, "main-clone", "NOTES.md", "main work\n")
+
+    runtime = ResolvingRuntime()
+    child = _update_child(snapshot_for, parent.uid)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, child, worker.task_queue)
+        await answer(handle, "publish-1")
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    head = _git(origin, "rev-parse", branch)
+    assert _git(origin, "rev-parse", f"{head}^1") == pushed_head
+    assert _git(origin, "rev-parse", f"{head}^2") == main_head
+    notes = _git(origin, "show", f"{branch}:NOTES.md")
+    assert set(notes.splitlines()) == {"parent work", "main work"}
+    assert "<<<<<<<" not in notes and ">>>>>>>" not in notes
+    subprocess.run(
+        ["git", "-C", str(origin), "merge-base", "--is-ancestor", "main", branch],
+        check=True,
+        capture_output=True,
+    )
+    assert status.completed_tasks == status.total_tasks == 1
+    assert "both parents" in runtime.prompts["reviewer"][-1]
+
+
+async def test_update_from_base_clean_merge_needs_no_agent_step(
+    env, make_worker, snapshot_for, origin, tmp_path
+):
+    parent, _ = await _published_parent(env, make_worker, snapshot_for)
+    main_head = _advance_main(tmp_path, origin, "main-clone", "other.txt", "from main\n")
+
+    runtime = RecordingRuntime()
+    child = _update_child(snapshot_for, parent.uid)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, child, worker.task_queue)
+        await answer(handle, "publish-1")
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert runtime.prompts == {}
+    assert status.results == ()
+    head = _git(origin, "rev-parse", parent.branch)
+    assert _git(origin, "rev-parse", f"{head}^1")
+    assert _git(origin, "rev-parse", f"{head}^2") == main_head
+    assert status.workspace is not None
+    assert status.workspace.base == main_head
+
+
+async def test_update_from_base_clean_merge_on_request_does_not_push_until_requested(
+    env, make_worker, snapshot_for, origin, tmp_path
+):
+    parent, _ = await _published_parent(env, make_worker, snapshot_for)
+    _advance_main(tmp_path, origin, "main-clone", "other.txt", "from main\n")
+
+    child = _update_child(
+        snapshot_for, parent.uid, approvals={"plan": "NotRequired", "push": "OnRequest"}
+    )
+    async with make_worker() as worker:
+        status = await result(await start_run(env.client, child, worker.task_queue))
+        assert status.phase == Phase.COMPLETED
+        assert status.publication is None
+        publication = await publish_run(
+            env.client, child.namespace, child.uid, False, worker.task_queue
+        )
+
+    assert publication.pushed
+    head = _git(origin, "rev-parse", parent.branch)
+    assert _git(origin, "rev-parse", f"{head}^2")
+
+
+async def test_update_from_base_leftover_markers_open_the_conflicts_gate(
+    env, make_worker, snapshot_for, origin, tmp_path
+):
+    parent, _ = await _published_parent(env, make_worker, snapshot_for)
+    _advance_main(tmp_path, origin, "main-clone", "NOTES.md", "main work\n")
+
+    child = _update_child(snapshot_for, parent.uid, limits={"max_repair_rounds": 0})
+    async with make_worker() as worker:
+        handle = await start_run(env.client, child, worker.task_queue)
+        pending = await answer(handle, "conflicts-1", approved=False)
+        assert pending.pending_decision is not None
+        assert "NOTES.md" in pending.pending_decision.summary
+        status = await result(handle)
+
+    assert status.phase == Phase.FAILED
+
+
+async def test_a_follow_up_of_a_clean_update_has_the_merged_base(
+    env, make_worker, snapshot_for, origin, tmp_path
+):
+    parent, _ = await _published_parent(env, make_worker, snapshot_for)
+    main_head = _advance_main(tmp_path, origin, "main-clone", "other.txt", "from main\n")
+
+    child = _update_child(snapshot_for, parent.uid)
+    async with make_worker() as worker:
+        handle = await start_run(env.client, child, worker.task_queue)
+        await answer(handle, "publish-1")
+        assert (await result(handle)).phase == Phase.COMPLETED
+
+    grandchild = _update_child(
+        snapshot_for, child.uid, approvals={"plan": "NotRequired", "push": "Denied"}
+    )
+    async with make_worker() as worker:
+        status = await result(await start_run(env.client, grandchild, worker.task_queue))
+
+    assert status.phase == Phase.COMPLETED
+    assert status.workspace is not None
+    assert status.workspace.base == main_head
