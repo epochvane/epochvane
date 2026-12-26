@@ -390,13 +390,33 @@ class RunActivities:
     @activity.defn(name="review")
     @_recoverable(REVIEWER)
     async def review(self, review_input: ReviewInput) -> Review:
+        commit = await self._git.last_checkpoint(review_input.workspace)
+        previous = review_input.previous
+        since = (
+            await self._git.diff(review_input.workspace, previous.commit)
+            if previous and previous.commit
+            else ""
+        )
         diff = await self._git.diff(review_input.workspace)
         prompt = reviewer_prompt(
-            review_input.snapshot, diff, review_input.validation, review_input.guidance
+            review_input.snapshot,
+            diff,
+            review_input.validation,
+            review_input.guidance,
+            previous=previous,
+            since=since,
         )
         review = await self._agent(review_input, REVIEWER, "review", prompt, parse_review)
+        repeats = review.repeats if previous and previous.issues and not review.approved else ()
+        review = review.model_copy(update={"commit": commit, "repeats": repeats})
         verdict = "approved" if review.approved else "changes requested"
-        await self._emit(review_input, "review", f"{verdict}: {review.summary}", role=REVIEWER)
+        await self._emit(
+            review_input,
+            "review",
+            f"{verdict}: {review.summary}",
+            role=REVIEWER,
+            data={"issues": list(review.issues), "repeats": list(review.repeats)},
+        )
         return review
 
     async def _commit(self, step: StepInput) -> str | None:

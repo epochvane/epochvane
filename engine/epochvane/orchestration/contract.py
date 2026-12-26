@@ -129,6 +129,7 @@ class ReplanInput(StepInput):
 
 class ReviewInput(StepInput):
     validation: Validation
+    previous: Review | None = None
 
 
 class PublishInput(StepInput):
