@@ -284,6 +284,7 @@ async def test_review_rejection_triggers_repair(env, make_worker, snapshot_for):
     assert status.phase == Phase.COMPLETED
     assert status.repair_round == 1
     assert [r.task_id for r in status.results] == ["task-01", "repair-01"]
+    assert status.completed_tasks == status.total_tasks == 1
     assert status.publication is None
 
 
@@ -621,6 +622,7 @@ async def test_guidance_at_the_publish_gate_applies_feedback_before_publishing(
     assert status.phase == Phase.COMPLETED
     assert [r.task_id for r in status.results] == ["task-01", "feedback-01"]
     assert "Add a changelog entry" in runtime.prompts["implementer"][-1]
+    assert status.completed_tasks <= status.total_tasks
     assert status.publication.pushed
 
 

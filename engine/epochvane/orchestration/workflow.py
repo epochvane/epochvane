@@ -179,8 +179,9 @@ class AgentRunWorkflow:
             if plan is None:
                 return await self._enter(Phase.REJECTED)
         else:
-            for task in plan.tasks:
+            for done, task in enumerate(plan.tasks, start=1):
                 await self._implement(step, task)
+                self._update(completed_tasks=done)
 
         while True:
             heard = len(self._guidance)
@@ -326,8 +327,7 @@ class AgentRunWorkflow:
     ) -> None:
         task_input = TaskInput(**dict(step), task=task)
         result = await self._agent(activity, task_input, TaskResult)
-        status = self.status()
-        self._update(completed_tasks=status.completed_tasks + 1, results=(*status.results, result))
+        self._update(results=(*self.status().results, result))
 
     async def _build_checked(self, step: StepInput, plan: Plan) -> Plan | None:
         self._planned = len(plan.tasks)
