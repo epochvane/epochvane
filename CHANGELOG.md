@@ -132,6 +132,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   show the run's work with no Epochvane-specific status. A new chat in a worktree whose branch
   already has published, unmerged commits is refused; continue in the original chat or use a
   new worktree.
+- Update from the base: a follow-up asking to update, sync, rebase or resolve conflicts with the
+  base branch is routed as `update` and starts a continuing run with `updateFromBase`
+  (`spec.updateFromBase` in an AgentRun file; needs `continues`, else `422`). The worker merges
+  the current base into the run's branch on the host, outside the sandbox. A clean merge is
+  committed with two parents and validated, with no agent step unless validation fails or you
+  send guidance. With conflicts, the builder gets one task to remove the conflict markers in
+  the conflicted files, keeping both sides' intent; Epochvane then commits the merge with both
+  parents and the reviewer checks only the resolved content. If markers remain after the
+  repair rounds, a `conflicts-N` decision asks. Publishing follows the profile's approvals,
+  with no plan to approve; a published branch is never rebased or force-pushed and an
+  unfinished merge is never published. Guarded by a new workflow patch, `update-from-base`.
+- Blocked plans: when the planner finds a request needs something a run cannot do, it returns
+  `blocked` with the reason and the run opens a `blocked-N` decision instead of planning around
+  it, starting no task. Guarded by a new workflow patch, `blocked-plans`.
+- Repeated reviews: when a review repeats the previous round's issue (the reviewer's typed
+  `repeats` field) and the change since did not affect it, the run stops repairing and opens a
+  `repeated-N` decision naming the repeated issue, offering accept as is, stop, or guidance
+  instead of another repair round or the takeover role. Guarded by a new workflow patch,
+  `repeated-reviews`.
+- Stop messages: a chat message that only says stop (such as "stop" or "cancel this") stops
+  the run like the Stop button and says so in the chat, instead of steering the current step.
+  Guarded by a new workflow patch, `stop-messages`.
 
 ### Changed
 - Messages after a finished run are handled conversationally in Epochvane Bridge: every such
@@ -154,8 +176,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - The OpenCode step timeout is now a `24h` ceiling (was `45m`); stalls are detected separately.
 - OpenCode runs with `--thinking`, so reasoning counts as progress, and a step timeout keeps the
   output produced so far for the diagnostic.
+- The `repairs-N` decision for a used-up repair budget now says plainly that approving runs more
+  repair rounds.
 
 ### Fixed
+- `completedTasks` counts tasks, not repair rounds, so it never exceeds `totalTasks`.
+- Epochvane Bridge: decision prompts for repairs, repeated reviews, blocked plans and
+  unresolved conflicts were shown with the "Proposed plan" heading; they now name the decision.
+- A follow-up now starts from the base its parent ended with, not the base recorded when the
+  parent started.
 - Paseo plugin: a message sent while a run works steers the step in progress even when Paseo
   shows the chat as idle (as it can after a plugin reload); it was queued for the next step. A
   message at a decision is still feedback for that decision.

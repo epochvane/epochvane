@@ -18,7 +18,7 @@ It runs standalone with plain YAML files, or on Kubernetes with the same resourc
 | **Durable** | Runs are Temporal workflows. Workers can restart and approvals can wait for days without losing progress. |
 | **Governed** | Every run executes against a frozen snapshot of its configuration. Humans approve the publish, and can require plan approval per profile. Tool access policies are default-deny (enforcement in agent runtimes is in progress). |
 | **Isolated** | Agents only run inside sandboxes. Git and model credentials, pushes and PR creation stay with the trusted worker. |
-| **Verified** | A change is done only when your project's tests pass **and** a reviewer agent approves, within a bounded number of repair rounds. |
+| **Verified** | A change is done only when your project's tests pass **and** a reviewer agent approves, within a bounded number of repair rounds. A review that repeats the previous round's issue stops for a decision, where you can accept the change as it is, stop, or give guidance. |
 | **Swappable** | Interfaces, configuration, agent runtimes, models, sandboxes and Git hosts sit behind small ports. |
 
 *Epoch* is time and durability; *vane* is direction. Epochvane steers autonomous work through time.
@@ -257,6 +257,22 @@ spec:
     maxScratchFiles: 10
 ```
 
+## Updating from the base branch
+
+Updating a run's branch from the base branch is Epochvane's job, not the builder's. A follow-up
+asking to update, sync, rebase or resolve conflicts with the base is routed as `update` and starts
+a continuing run with `updateFromBase` (`spec.updateFromBase` in an AgentRun file; it needs
+`continues`, else `422`). The worker merges the current base into the run's branch on the host,
+outside the sandbox, and records the merge itself.
+
+A clean merge is committed with two parents and validated, with no agent step unless validation
+fails or you send guidance. With conflicts, the builder gets one task: remove the conflict markers
+in the conflicted files, keeping both sides' intent. Epochvane then commits the merge with both
+parents, and the reviewer checks only the resolved content. If markers remain after the repair
+rounds, a `conflicts-N` decision asks what to do next. Publishing follows the profile's approvals;
+there is no plan to approve. A published branch is never rebased or force-pushed, and an unfinished
+merge is never published.
+
 ## Resources
 
 | Kind | Purpose |
@@ -334,7 +350,8 @@ provider**. Each run is a normal Paseo chat:
   continues its agent session with your guidance; the guidance also applies to every later step. A
   message while a plan or publish decision is pending revises it instead: the plan is redrawn, or
   your feedback is applied before publishing is asked again. There is no publish decision to revise
-  when `push: OnRequest` finishes a run without asking.
+  when `push: OnRequest` finishes a run without asking. A message that only asks to stop is not
+  guidance: it stops the run, as the **Stop** button does.
 - **Failures** never end the chat. Automatic retries show as notes ("resuming the session (attempt
   2)"), and a hard failure appears as a permission prompt with the classification and a short
   diagnostic, offering **Retry**, **Retry with** each permitted model, and **Abandon**. You can keep
@@ -342,15 +359,19 @@ provider**. Each run is a normal Paseo chat:
 - **Stop** ends the run. Typing a message while a run works never stops it: Paseo interrupts the
   turn before delivering a typed message, so the Bridge waits a few seconds before stopping, and a
   message in that window interrupts the current step instead. The step continues its agent session
-  with your message, so nothing it has done so far is lost. A message after a run finishes gets a
-  short reply first, then it is handled as a conversation: a question about the work is answered
-  with no new run, a request to push or open a pull or merge request publishes the run, a small
-  clear change starts a continuing run with planning skipped, and anything larger starts a
+  with your message, so nothing it has done so far is lost. A message that only says stop, such as
+  "stop" or "cancel this", stops the run like the Stop button and the chat says so. A message after
+  a run finishes gets a short reply first, then it is handled as a conversation: a question about
+  the work is answered with no new run, a request to push or open a pull or merge request
+  publishes the run, a request to update, sync, rebase or resolve conflicts with the base branch
+  starts a continuing run that merges the base in (see
+  [Updating from the base branch](#updating-from-the-base-branch)),
+  a small clear change starts a continuing run with planning skipped, and anything larger starts a
   continuing run with a plan, as before. A continuing run keeps the earlier work: it runs on the
-  same branch from the same base commit, starting from the files of the parent's latest checkpoint,
-  so the result is one cumulative diff against the original base. When the run publishes, an open
-  change request is updated instead of duplicated; with `push: OnRequest` the continuing run pushes
-  nothing, so an open change request is only updated when you ask to push.
+  same branch from the base the parent ended with, starting from the files of the parent's latest
+  checkpoint, so the result is one cumulative diff against that base. When the run publishes, an
+  open change request is updated instead of duplicated; with `push: OnRequest` the continuing run
+  pushes nothing, so an open change request is only updated when you ask to push.
 - Chats survive restarts: reopening replays the run and resumes a run that is still going. A new
   chat starts fresh, and switching a chat to another project starts fresh in that project.
 - **Changes show in the workspace.** After each task the engine records a checkpoint commit on
@@ -375,9 +396,10 @@ provider**. Each run is a normal Paseo chat:
   task, so a worktree that followed the checkpoints can fast-forward to the pushed branch; other
   runs still publish a single commit.
 
-A follow-up has limits. The parent's workspace must still be on the worker for publishing or for a
-continuing run; a run stopped mid-task loses edits made after its last completed task's checkpoint,
-and those are not carried over. If the published branch has commits the parent run did not make, the
+A follow-up has limits. A follow-up starts from the base its parent ended with, not the base it
+started from. The parent's workspace must still be on the worker for publishing or for a continuing
+run; a run stopped mid-task loses edits made after its last completed task's checkpoint, and those
+are not carried over. If the published branch has commits the parent run did not make, the
 continuing run fails early with that message instead of building on it. If the change request was
 merged or closed, a new one is opened.
 
@@ -415,11 +437,11 @@ Set the API URL (and namespace) under the plugin's Connection settings.
 | --- | --- |
 | `GET /projects` | Configured projects with their default profile and `defaultBranch` |
 | `GET /profiles` | Profiles with each role's model and permitted `choices`; `?namespace=` (default `epochvane`) |
-| `POST /runs` | Start a run `{project, objective, name?, profile?, models?, continues?, branch?, skipPlanning?}`; `models` maps a role to one of its permitted AgentModels, and `continues` names a finished run from the same project whose branch and work this run builds on. `skipPlanning` starts with one task from the request and no planner step, unless the profile requires plan approval. A parent that is still running is refused with `409`; an unknown parent or one from another project with `422`. `branch` names the branch to publish to instead of a generated one; it is refused with `422` when it is not a valid branch name, is the project's default branch, is combined with `continues`, or already has commits that are not in the default branch, and with `502` when the repository cannot be read for that check. The check runs on the worker, so a worker must be running to start a run with `branch`; upgrade the worker before the API server |
+| `POST /runs` | Start a run `{project, objective, name?, profile?, models?, continues?, branch?, skipPlanning?, updateFromBase?}`; `models` maps a role to one of its permitted AgentModels, and `continues` names a finished run from the same project whose branch and work this run builds on. `skipPlanning` starts with one task from the request and no planner step, unless the profile requires plan approval. `updateFromBase` merges the current base into the continued run's branch (see [Updating from the base branch](#updating-from-the-base-branch)); it needs `continues`, else `422`. A parent that is still running is refused with `409`; an unknown parent or one from another project with `422`. `branch` names the branch to publish to instead of a generated one; it is refused with `422` when it is not a valid branch name, is the project's default branch, is combined with `continues`, or already has commits that are not in the default branch, and with `502` when the repository cannot be read for that check. The check runs on the worker, so a worker must be running to start a run with `branch`; upgrade the worker before the API server |
 | `GET /runs` | Recent runs with status |
 | `GET /runs/{ns}/{uid}` | Run status |
 | `POST /runs/{ns}/{uid}/publish` | Publish a finished run `{pullRequest}`: push its branch and, when asked, open or reuse its change request. The request is the approval; no decision is asked. `404` for an unknown run; `409` while it is still running, already being published, or its workspace is gone; `422` when the profile denies pushing or change requests; `502` when git fails |
-| `POST /chats/route` | Route a message after a finished run `{namespace?, run, message, summary?, plan?, files?, clientMessageId?}` and return `{kind, reply, pullRequest, error}`, where `kind` is `answer`, `publish`, `change` or `work`. The planner's runtime and model answer read-only and no run is started. If routing fails it returns `work` with `error` set. Like every agent step, routing stores a `usage` event with its token counts when the runtime reports them |
+| `POST /chats/route` | Route a message after a finished run `{namespace?, run, message, summary?, plan?, files?, clientMessageId?}` and return `{kind, reply, pullRequest, error}`, where `kind` is `answer`, `publish`, `change`, `update` or `work`. The planner's runtime and model answer read-only and no run is started. `update` starts a continuing run with `updateFromBase`, merging the current base into the run's branch. If routing fails it returns `work` with `error` set. Like every agent step, routing stores a `usage` event with its token counts when the runtime reports them |
 | `POST /runs/{ns}/{uid}/decisions/{id}` | Answer a decision `{approved, comment?, model?}`; `model` retries a failed step with another permitted model |
 | `POST /runs/{ns}/{uid}/messages` | Send guidance `{text, interrupt?, clientMessageId?}`; revises a pending decision |
 | `POST /runs/{ns}/{uid}/stop` | Stop the run |
@@ -431,7 +453,7 @@ Set the API URL (and namespace) under the plugin's Connection settings.
 | --- | --- |
 | `epochvane validate PATH...` | Load and validate resources |
 | `epochvane resolve RUN -c CONFIG` | Print the resolved run snapshot; `--branch <branch>` publishes to that branch instead of a generated one, as with `spec.branch` in an AgentRun file |
-| `epochvane run RUN -c CONFIG` | Start a run and print its workflow id; `--model role=AgentModel` (repeatable) picks a permitted model per role, and `--branch <branch>` publishes to that branch instead of a generated one. An AgentRun file may name the run it continues with `spec.continues: <run uid>`, publish to a branch with `spec.branch`, and skip planning with `spec.skipPlanning: true`; refusals are reported as errors |
+| `epochvane run RUN -c CONFIG` | Start a run and print its workflow id; `--model role=AgentModel` (repeatable) picks a permitted model per role, and `--branch <branch>` publishes to that branch instead of a generated one. An AgentRun file may name the run it continues with `spec.continues: <run uid>`, publish to a branch with `spec.branch`, skip planning with `spec.skipPlanning: true`, and update from the base with `spec.updateFromBase: true` (needs `spec.continues`); refusals are reported as errors |
 | `epochvane status ID` | Show run phase, progress and pending decision |
 | `epochvane decide ID DECISION --approve/--reject [--model M]` | Answer a pending decision; `--model` retries a failed step with another permitted model |
 | `epochvane guide ID TEXT [--interrupt]` | Steer a run; `--interrupt` makes the running step continue its session with the guidance now |
@@ -554,10 +576,11 @@ do not, and (in mode b) the internet does.
   `*_SECRET` and `*_PASSWORD` environment variables, are masked before an event is stored, so they
   never reach the API or the Paseo Bridge.
 - **Upgrading the worker.** Workflow changes are guarded with Temporal patches (`failure-gates`,
-  `run-budget`, `continues`, `publish-on-request`, `skip-planning`, `check-each-task`), and histories recorded before
-  them are replayed in the test suite, so
+  `run-budget`, `continues`, `publish-on-request`, `skip-planning`, `check-each-task`,
+  `update-from-base`, `blocked-plans`, `repeated-reviews`, `stop-messages`), and histories recorded
+  before them are replayed in the test suite, so
   runs started on older code keep replaying after an upgrade and pick up failure gates for any later
-  failure. Runs
+  failure. Upgrade the worker before the API server and the Bridge. Runs
   started before this release still carry `maxRunDuration` as a Temporal execution timeout and are
   terminated at it; only new runs get the budget gate. Changes without a patch still need a drain:
   let in-flight runs finish (or reject their pending decisions) before upgrading.
