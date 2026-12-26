@@ -116,11 +116,22 @@ function phase(id: string, value: string): ProviderTimelineItem | null {
 
 function decisionText(event: RunEvent): string {
   const subjects: Record<string, string> = { failure: "Step failed", budget: "Run budget used up" };
-  const fallback = event.step?.startsWith("publish")
-    ? "Ready to publish"
-    : event.step?.startsWith("check")
-      ? "Task needs your decision"
-      : "Proposed plan";
+  const headings: Record<string, string> = {
+    repairs: "Repair rounds used up",
+    repeated: "The review repeats an issue",
+    blocked: "A run cannot do this",
+    conflicts: "Conflicts left to resolve",
+  };
+  const heading = Object.entries(headings).find(
+    ([prefix]) => event.step === prefix || event.step?.startsWith(`${prefix}-`),
+  )?.[1];
+  const fallback =
+    heading ??
+    (event.step?.startsWith("publish")
+      ? "Ready to publish"
+      : event.step?.startsWith("check")
+        ? "Task needs your decision"
+        : "Proposed plan");
   const subject = subjects[String(event.data.kind)] ?? fallback;
   return `**${subject}** (${event.step})\n\n${event.message}`;
 }

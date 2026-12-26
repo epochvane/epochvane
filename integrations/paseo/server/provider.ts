@@ -1544,6 +1544,64 @@ export function permissionRequest(
       ],
     };
   }
+  const decisions: Record<
+    string,
+    { title: string; description: string; approveLabel: string; rejectLabel: string }
+  > = {
+    repairs: {
+      title: "Repair rounds used up. Run more?",
+      description:
+        "Approving runs more repair rounds. Reply in the chat to steer the next one, or end the run.",
+      approveLabel: "Run more rounds",
+      rejectLabel: "End run",
+    },
+    repeated: {
+      title: "The review keeps asking for the same thing. Accept it as it is?",
+      description:
+        "Accept the change as it is, or stop the run. Reply in the chat with guidance to have it changed.",
+      approveLabel: "Accept as is",
+      rejectLabel: "Stop run",
+    },
+    blocked: {
+      title: "A run cannot do this request. Plan again?",
+      description:
+        "Reply in the chat to plan again with your guidance, plan again as it is, or end the run.",
+      approveLabel: "Plan again",
+      rejectLabel: "End run",
+    },
+    conflicts: {
+      title: "Conflicts are still unresolved. Try again?",
+      description:
+        "Try again, or end the run. Reply in the chat to steer the resolution.",
+      approveLabel: "Try again",
+      rejectLabel: "End run",
+    },
+  };
+  for (const [subject, decision] of Object.entries(decisions)) {
+    if (!pending.id.startsWith(`${subject}-`)) continue;
+    return {
+      id: pending.id,
+      name: subject,
+      kind: "other",
+      title: decision.title,
+      description: decision.description,
+      detail,
+      actions: [
+        {
+          id: "approve",
+          label: decision.approveLabel,
+          behavior: "allow",
+          variant: "primary",
+        },
+        {
+          id: "reject",
+          label: decision.rejectLabel,
+          behavior: "deny",
+          variant: "danger",
+        },
+      ],
+    };
+  }
   const publish = pending.id.startsWith("publish");
   return {
     id: pending.id,

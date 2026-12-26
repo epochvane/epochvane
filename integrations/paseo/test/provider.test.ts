@@ -629,6 +629,126 @@ test("a task check decision asks to go on or end the run", () => {
   );
 });
 
+test("repairs, repeated, blocked and conflicts decisions are named for their subject", () => {
+  const cases = [
+    {
+      subject: "repairs",
+      title: "Repair rounds used up. Run more?",
+      description:
+        "Approving runs more repair rounds. Reply in the chat to steer the next one, or end the run.",
+      approveLabel: "Run more rounds",
+      rejectLabel: "End run",
+    },
+    {
+      subject: "repeated",
+      title: "The review keeps asking for the same thing. Accept it as it is?",
+      description:
+        "Accept the change as it is, or stop the run. Reply in the chat with guidance to have it changed.",
+      approveLabel: "Accept as is",
+      rejectLabel: "Stop run",
+    },
+    {
+      subject: "blocked",
+      title: "A run cannot do this request. Plan again?",
+      description:
+        "Reply in the chat to plan again with your guidance, plan again as it is, or end the run.",
+      approveLabel: "Plan again",
+      rejectLabel: "End run",
+    },
+    {
+      subject: "conflicts",
+      title: "Conflicts are still unresolved. Try again?",
+      description:
+        "Try again, or end the run. Reply in the chat to steer the resolution.",
+      approveLabel: "Try again",
+      rejectLabel: "End run",
+    },
+  ];
+  for (const { subject, title, description, approveLabel, rejectLabel } of cases) {
+    const request = permissionRequest({
+      id: `${subject}-1`,
+      summary: "s",
+      kind: "approval",
+      models: [],
+    });
+    assert.equal(request.id, `${subject}-1`);
+    assert.equal(request.name, subject);
+    assert.equal(request.kind, "other");
+    assert.equal(request.title, title);
+    assert.equal(request.description, description);
+    assert.deepEqual(
+      request.actions?.map((action) => [
+        action.id,
+        action.label,
+        action.behavior,
+        action.variant,
+      ]),
+      [
+        ["approve", approveLabel, "allow", "primary"],
+        ["reject", rejectLabel, "deny", "danger"],
+      ],
+    );
+  }
+});
+
+test("a repeated review decision offers no more rounds", () => {
+  const request = permissionRequest({
+    id: "repeated-1",
+    summary: "s",
+    kind: "approval",
+    models: [],
+  });
+  const shown = [request.title, request.description, ...(request.actions ?? []).map((a) => a.label)]
+    .join(" ");
+  assert.ok(!/rounds/i.test(shown));
+});
+
+test("a repeated decision shows as a repeated issue in the timeline", () => {
+  const item = timelineItem({
+    run: "r",
+    seq: 1,
+    at: "",
+    kind: "decision.requested",
+    message: "The same issue again.",
+    role: null,
+    step: "repeated-1",
+    data: {},
+  });
+  assert.equal(item?.type === "assistant_message" && item.text.includes("The review repeats an issue"), true);
+});
+
+test("decision headings name repairs, blocked and conflicts in the timeline", () => {
+  const headings: Array<[string, string]> = [
+    ["repairs-1", "Repair rounds used up"],
+    ["blocked-1", "A run cannot do this"],
+    ["conflicts-1", "Conflicts left to resolve"],
+  ];
+  for (const [step, heading] of headings) {
+    const item = timelineItem({
+      run: "r",
+      seq: 1,
+      at: "",
+      kind: "decision.requested",
+      message: "s",
+      role: null,
+      step,
+      data: {},
+    });
+    assert.equal(item?.type === "assistant_message" && item.text.includes(heading), true, step);
+  }
+});
+
+test("a plan decision still asks to approve the plan", () => {
+  const request = permissionRequest({
+    id: "plan-1",
+    summary: "s",
+    kind: "approval",
+    models: [],
+  });
+  assert.equal(request.name, "plan");
+  assert.equal(request.title, "Approve this plan?");
+});
+
 async function opened(model?: string, options: Record<string, string> = {}) {
   const api = new FakeApi();
   const events: ProviderEvent[] = [];
