@@ -18,8 +18,9 @@ class _TaskReply(Model):
 
 
 class _PlanReply(Model):
-    summary: str
-    tasks: tuple[_TaskReply, ...]
+    summary: str = ""
+    tasks: tuple[_TaskReply, ...] = ()
+    blocked: str = ""
 
 
 def parse_json[T: BaseModel](text: str, model: type[T]) -> T:
@@ -34,6 +35,14 @@ def parse_json[T: BaseModel](text: str, model: type[T]) -> T:
 
 def parse_plan(text: str, first: int = 1) -> Plan:
     reply = parse_json(text, _PlanReply)
+    if reply.blocked.strip():
+        return Plan(
+            summary=reply.summary or reply.blocked.strip(),
+            tasks=(),
+            blocked=reply.blocked.strip(),
+        )
+    if "summary" not in reply.model_fields_set:
+        raise ReplyFormatError("plan has no summary")
     if not reply.tasks:
         raise ReplyFormatError("plan has no tasks")
     tasks = tuple(

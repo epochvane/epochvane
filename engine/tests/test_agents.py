@@ -28,6 +28,32 @@ def test_rejects_bad_plans(text):
         parse_plan(text)
 
 
+def test_blocked_plan_reply_has_no_tasks():
+    plan = parse_plan('{"blocked": "needs a merge"}')
+    assert plan.blocked == "needs a merge"
+    assert plan.tasks == ()
+    assert plan.summary == "needs a merge"
+
+
+def test_blocked_plan_reply_ignores_tasks():
+    plan = parse_plan(
+        '{"summary": "s", "blocked": "needs a merge", '
+        '"tasks": [{"title": "A", "instructions": "a"}]}'
+    )
+    assert plan.blocked == "needs a merge"
+    assert plan.tasks == ()
+
+
+def test_normal_plan_has_no_blocked_reason():
+    plan = parse_plan('{"summary": "s", "tasks": [{"title": "A", "instructions": "a"}]}')
+    assert plan.blocked == ""
+
+
+def test_plan_without_summary_is_rejected():
+    with pytest.raises(ReplyFormatError):
+        parse_plan('{"tasks": [{"title": "A", "instructions": "a"}]}')
+
+
 def test_parses_check_wrapped_in_prose():
     check = parse_check(
         'Here is the check:\n```json\n{"decision": "fix", "summary": "s", "issues": ["fix x"]}\n```'

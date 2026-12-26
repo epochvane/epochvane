@@ -20,6 +20,8 @@ class PlannedTask(Model):
 class Plan(Model):
     summary: str
     tasks: tuple[PlannedTask, ...]
+    blocked: str = ""
+    """Why a run cannot do this request; empty for a normal plan."""
 
     def describe(self) -> str:
         return "\n".join([self.summary, *(f"- {task.title}" for task in self.tasks)])
