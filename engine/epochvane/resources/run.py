@@ -42,6 +42,7 @@ class AgentRunSpec(Model):
     continues: RunUid | None = None
     branch: BranchName | None = None
     skip_planning: bool = False
+    update_from_base: bool = False
     client_message_id: str | None = None
     limits: RunLimits = RunLimits()
     publication: Publication = Publication()

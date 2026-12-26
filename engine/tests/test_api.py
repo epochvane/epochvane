@@ -331,6 +331,14 @@ async def test_a_branch_with_a_foreign_commit_is_refused(api, origin, tmp_path):
     assert "not in main" in response.text
 
 
+async def test_update_from_base_without_continues_is_refused(api):
+    response = await api.post(
+        "/runs",
+        json={"project": "platform-ops", "objective": "Do it", "updateFromBase": True},
+    )
+    assert response.status_code == 422
+
+
 async def test_branch_with_continues_is_refused(api):
     response = await api.post(
         "/runs",

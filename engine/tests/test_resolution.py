@@ -140,3 +140,14 @@ def test_default_branch_is_refused(resolver):
 def test_branch_with_continues_is_refused(resolver):
     with pytest.raises(ResolutionError, match="parent's branch"):
         resolver.resolve(make_run(branch="x", continues="u-0"))
+
+
+def test_update_from_base_with_continues_resolves(resolver):
+    snapshot = resolver.resolve(make_run(updateFromBase=True, continues="u-0"))
+
+    assert snapshot.run.update_from_base is True
+
+
+def test_update_from_base_without_continues_is_refused(resolver):
+    with pytest.raises(ResolutionError, match="updateFromBase"):
+        resolver.resolve(make_run(updateFromBase=True))

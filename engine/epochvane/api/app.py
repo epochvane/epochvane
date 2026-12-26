@@ -64,6 +64,7 @@ class RunRequest(Model):
     branch: BranchName | None = None
     """The branch to publish to, instead of a generated one."""
     skip_planning: bool = False
+    update_from_base: bool = False
     client_message_id: str | None = None
     namespace: str = "epochvane"
 
@@ -189,6 +190,7 @@ def create_app(
                 "continues": request.continues,
                 "branch": request.branch,
                 "skipPlanning": request.skip_planning,
+                "updateFromBase": request.update_from_base,
                 "clientMessageId": request.client_message_id,
             },
         )
