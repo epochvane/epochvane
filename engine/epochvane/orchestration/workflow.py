@@ -194,11 +194,18 @@ class AgentRunWorkflow:
                 await self._implement(step, task)
                 self._update(completed_tasks=done)
 
+        return await self._deliver(step, plan)
+
+    async def _deliver(
+        self, step: StepInput, plan: Plan, review: Review | None = None
+    ) -> RunStatus:
+        snapshot = step.snapshot
         while True:
             heard = len(self._guidance)
-            review = await self._review_until_approved(step, snapshot.limits.max_repair_rounds)
-            if not review.approved and workflow.patched(TAKEOVER_OR_ASK):
-                review = await self._take_over_or_ask(step, review)
+            if review is None:
+                review = await self._review_until_approved(step, snapshot.limits.max_repair_rounds)
+                if not review.approved and workflow.patched(TAKEOVER_OR_ASK):
+                    review = await self._take_over_or_ask(step, review)
             if not review.approved:
                 return await self._enter(Phase.FAILED)
             if snapshot.approvals.push == "Denied":
@@ -214,6 +221,7 @@ class AgentRunWorkflow:
                 await self._enter(Phase.IMPLEMENTING)
                 notes = tuple(g.text for g in unheard)
                 await self._implement(step, feedback_task(self._gates["publish"], notes))
+                review = None
                 continue
             verdict = await self._gate("publish", snapshot.approvals.push, review.summary, heard)
             if verdict is Verdict.APPROVED:
@@ -223,6 +231,7 @@ class AgentRunWorkflow:
             await self._enter(Phase.IMPLEMENTING)
             notes = tuple(g.text for g in self._guidance[heard:])
             await self._implement(step, feedback_task(self._gates["publish"], notes))
+            review = None
 
         await self._enter(Phase.PUBLISHING)
         try:
