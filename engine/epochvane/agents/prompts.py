@@ -1,6 +1,22 @@
 from epochvane.resolution import RunSnapshot
 
-from .contract import Plan, PlannedTask, TaskCheck, Validation
+from .contract import Plan, PlannedTask, Review, TaskCheck, Validation
+
+_CAPABILITIES = """Epochvane itself commits, merges, pushes and opens pull requests, on the worker,
+outside these steps. The builder only edits files and runs commands in the sandbox, where the
+git directory is read-only, so it cannot commit, merge, rebase, push or open a pull request.
+Bringing the branch up to date with the base branch, including its conflicts, is done by
+Epochvane when the user asks for it in the chat after a run has finished."""
+
+_BLOCKED = """Never plan a task that needs a git operation, and do not plan around something a run
+cannot do. If the request needs it, respond with only
+{"summary": "<one sentence>", "blocked": "<what is needed, why a run cannot do it, and what the
+operator can do instead>"}. Committing, pushing or opening a pull request for the finished work
+is not a reason to block, because Epochvane does that after the review."""
+
+_NO_GIT_ISSUES = """Never ask the builder for a git operation (commit, merge, rebase, push, pull
+request) and never list a missing git operation as an issue; judge only the content of the
+files."""
 
 _PLAN_FORMAT = """Respond with only a JSON object:
 {"summary": "<one paragraph>", "tasks": [{"title": "<short>", "instructions": "<detailed>",
@@ -12,9 +28,10 @@ Prefer several small ordered tasks over one broad one. Put in the instructions w
 would otherwise have to search for: names, signatures, where things are and how they connect."""
 
 _REVIEW_FORMAT = """Respond with only a JSON object:
-{"approved": true|false, "summary": "<one paragraph>", "issues": ["<actionable issue>"]}
+{"approved": true|false, "summary": "<one paragraph>", "issues": ["<actionable issue>"],
+ "repeats": ["<issue repeated from the previous review>"]}
 Approve only if the change fully meets the objective and all operator guidance, and validation
-passed."""
+passed. Leave repeats empty unless a previous review is shown."""
 
 _CHECK_FORMAT = """Respond with only a JSON object:
 {"decision": "accept|fix|revise|take_over|ask", "summary": "<one or two sentences>",
@@ -28,7 +45,7 @@ Later tasks are not built yet, so their absence is not an issue."""
 
 
 _ROUTE_FORMAT = """Respond with only a JSON object:
-{"kind": "answer|publish|change|work", "reply": "<text shown to the user>",
+{"kind": "answer|publish|change|update|work", "reply": "<text shown to the user>",
  "pullRequest": true|false}
 answer: a question about the work; reply is the full answer.
 publish: the user only wants to commit, push or open a pull or merge request; set pullRequest to
@@ -36,9 +53,15 @@ true only if they want a pull or merge request; reply is one short sentence such
 'Pushing the branch and opening a PR.'
 change: one small, clear change that needs no plan; reply is one short sentence saying what you
 will do.
+update: the user wants the branch brought up to date with the base branch: update, sync, merge or
+rebase it, or resolve its conflicts, even if they also ask to push; Epochvane merges the base
+into the branch and never rebases; reply is one short sentence such as 'Merging main into the
+branch.'
 work: anything larger or unclear; reply is one short sentence.
+If the user wants other changes as well as an update, choose update and say in the reply that
+they can ask for the other changes afterwards.
 If the user wants changes as well as publishing, choose change or work and say in the reply that
-they can ask to push afterwards."""
+they can ask to push afterwards; this does not apply to update."""
 
 _GUIDANCE = "Operator guidance (follow all of it; later notes override earlier ones):"
 
@@ -67,6 +90,8 @@ def planner_prompt(snapshot: RunSnapshot, guidance: tuple[str, ...] = ()) -> str
         [
             "You are the planner. Inspect the repository but do not modify it.",
             _context(snapshot, guidance),
+            _CAPABILITIES,
+            _BLOCKED,
             _PLAN_FORMAT,
         ]
     )
@@ -97,6 +122,8 @@ def replanner_prompt(
             f"{remaining_lines}",
             why,
             "Return only the tasks still to do; the summary describes the whole change.",
+            _CAPABILITIES,
+            _BLOCKED,
             _PLAN_FORMAT,
         ]
     )
@@ -105,11 +132,14 @@ def replanner_prompt(
 def route_prompt(
     snapshot: RunSnapshot, message: str, summary: str, plan: str, files: tuple[str, ...]
 ) -> str:
+    base = snapshot.project.repository.default_branch
+    branch = snapshot.continuation.branch if snapshot.continuation else snapshot.branch
     parts = [
         "You are the architect in a chat about finished work. "
         "The working directory holds the work. Read files only if you need them to answer; "
         "do not modify anything.",
         f"Project: {snapshot.project_name}",
+        f"Branch: {branch}, base branch: {base}",
     ]
     if summary:
         parts.append(f"What the run did:\n{summary[:4000]}")
@@ -192,6 +222,9 @@ def reviewer_prompt(
     validation: Validation,
     guidance: tuple[str, ...] = (),
     budget: int = DIFF_BUDGET,
+    previous: Review | None = None,
+    since: str = "",
+    resolved: tuple[str, ...] | None = None,
 ) -> str:
     shown, omitted = fit_diff(diff, budget)
     parts = [
@@ -205,8 +238,45 @@ def reviewer_prompt(
             "The change is too large to show in full. These files also changed; read them in "
             f"the working directory and review them as carefully as the diff above:\n{listing}"
         )
+    if previous is not None and previous.issues:
+        since_shown, since_omitted = fit_diff(since, CHECK_DIFF_BUDGET)
+        previous_lines = "\n".join(f"- {issue}" for issue in previous.issues)
+        parts.append(
+            f"Issues from the previous review:\n{previous_lines}\n\n"
+            f"Diff since the previous review:\n```diff\n{since_shown or '(no changes)'}\n```\n\n"
+            "List an issue in repeats, as well as in issues, when it is still open and the diff "
+            "since that review did not change what the issue is about; an issue the diff did "
+            "work on, even if not finished, is not a repeat."
+        )
+        if since_omitted:
+            listing = "\n".join(
+                f"- {path} (+{added} -{removed})" for path, added, removed in since_omitted
+            )
+            parts.append(
+                "The change since the previous review is too large to show in full. These files "
+                f"also changed; read them in the working directory and review them as carefully "
+                f"as the diff above:\n{listing}"
+            )
+    if resolved is not None:
+        base = snapshot.project.repository.default_branch
+        section = (
+            f"Epochvane has already merged the base branch {base} into this branch and records "
+            "that merge itself, with both parents, so do not check for it or ask for it."
+        )
+        if resolved:
+            listing = "\n".join(f"- {path}" for path in resolved)
+            section += (
+                "\n\nCheck only the resolved content of these files:\n"
+                f"{listing}\n"
+                "that both sides' intent is kept and no conflict markers remain."
+            )
+        else:
+            section += "\n\nThe merge had no conflicts, so check only what was changed after it."
+        parts.append(section)
     parts += [
         f"Validation {'passed' if validation.passed else 'FAILED'}:\n{validation.report}",
+        _CAPABILITIES,
+        _NO_GIT_ISSUES,
         _REVIEW_FORMAT,
     ]
     return "\n\n".join(parts)
@@ -249,6 +319,8 @@ def checker_prompt(
         parts.append(f"Task test {'passed' if test.passed else 'FAILED'}:\n{test.report}")
     if loop:
         parts.append(f"The builder was interrupted because it was looping:\n{loop}")
+    parts.append(_CAPABILITIES)
+    parts.append(_NO_GIT_ISSUES)
     parts.append(_CHECK_FORMAT)
     if not can_take_over:
         parts.append("This profile has no takeover role; do not choose take_over.")
@@ -295,6 +367,36 @@ def repair_task(
         id=f"repair-{attempt:02d}",
         title="Address review feedback",
         instructions=f"Resolve these issues:\n{issues or '- validation failed'}{failures}",
+    )
+
+
+def resolve_conflicts_task(
+    base_branch: str, files: tuple[str, ...], left: tuple[str, ...] = ()
+) -> PlannedTask:
+    listed = "\n".join(f"- {path}" for path in files)
+    instructions = (
+        f"Epochvane is merging the base branch {base_branch} into this branch and has left "
+        f"the merge in progress. These files conflict:\n{listed}\n\n"
+        "Remove the conflict markers (<<<<<<<, =======, >>>>>>>) in those files, keeping the "
+        "intent of both sides. The part above ======= is this branch and the part below is the "
+        f"base branch ({base_branch}).\n\n"
+        "A listed file without markers was deleted or renamed on one side, or is binary: decide "
+        "which version is right and keep or delete the file.\n\n"
+        "Change other files only where the resolution needs it.\n\n"
+        "Run no git command that changes the repository: Epochvane commits the merge with both "
+        "parents afterwards."
+    )
+    if left:
+        left_listed = "\n".join(f"- {path}" for path in left)
+        instructions += (
+            f"\n\nAn earlier attempt left conflict markers in these files:\n{left_listed}"
+        )
+    return PlannedTask(
+        id="update-01",
+        title=f"Resolve the conflicts with {base_branch}",
+        instructions=instructions,
+        files=files,
+        done_when="No conflict markers are left in these files and both sides' intent is kept.",
     )
 
 

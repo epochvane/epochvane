@@ -129,6 +129,12 @@ class ReplanInput(StepInput):
 
 class ReviewInput(StepInput):
     validation: Validation
+    previous: Review | None = None
+    resolved: tuple[str, ...] | None = None
+
+
+class MergeInput(StepInput):
+    files: tuple[str, ...]
 
 
 class PublishInput(StepInput):

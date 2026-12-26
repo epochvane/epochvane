@@ -263,6 +263,10 @@ async def test_chats_route_returns_each_kind(api, runtime):
             "Create a PR.",
         ),
         ({"kind": "change", "reply": "I will make that small change."}, "Fix the typo."),
+        (
+            {"kind": "update", "reply": "Merging main into the branch."},
+            "Resolve the conflicts with main.",
+        ),
         ({"kind": "work", "reply": "Starting a new run for that."}, "Rework everything."),
     ]
     for payload, message in cases:

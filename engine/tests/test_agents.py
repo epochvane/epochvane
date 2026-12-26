@@ -28,6 +28,32 @@ def test_rejects_bad_plans(text):
         parse_plan(text)
 
 
+def test_blocked_plan_reply_has_no_tasks():
+    plan = parse_plan('{"blocked": "needs a merge"}')
+    assert plan.blocked == "needs a merge"
+    assert plan.tasks == ()
+    assert plan.summary == "needs a merge"
+
+
+def test_blocked_plan_reply_ignores_tasks():
+    plan = parse_plan(
+        '{"summary": "s", "blocked": "needs a merge", '
+        '"tasks": [{"title": "A", "instructions": "a"}]}'
+    )
+    assert plan.blocked == "needs a merge"
+    assert plan.tasks == ()
+
+
+def test_normal_plan_has_no_blocked_reason():
+    plan = parse_plan('{"summary": "s", "tasks": [{"title": "A", "instructions": "a"}]}')
+    assert plan.blocked == ""
+
+
+def test_plan_without_summary_is_rejected():
+    with pytest.raises(ReplyFormatError):
+        parse_plan('{"tasks": [{"title": "A", "instructions": "a"}]}')
+
+
 def test_parses_check_wrapped_in_prose():
     check = parse_check(
         'Here is the check:\n```json\n{"decision": "fix", "summary": "s", "issues": ["fix x"]}\n```'
@@ -59,6 +85,18 @@ def test_parses_review():
     review = parse_review('{"approved": false, "summary": "s", "issues": ["fix x"]}')
     assert not review.approved
     assert review.issues == ("fix x",)
+
+
+def test_parse_review_reads_repeats_and_defaults_to_empty():
+    review = parse_review(
+        '{"approved": false, "summary": "s", "issues": ["fix x"], "repeats": ["fix x"]}'
+    )
+    assert review.repeats == ("fix x",)
+    assert parse_review('{"approved": false, "summary": "s", "issues": ["fix x"]}').repeats == ()
+    from epochvane.agents import Review
+
+    assert Review(approved=False, summary="s", issues=("fix x",)).commit == ""
+    assert Review(approved=False, summary="s", issues=("fix x",)).repeats == ()
 
 
 def test_repair_task_includes_issues_and_failed_validation():
@@ -224,6 +262,8 @@ def test_route_prompt_carries_context_and_stays_bounded(config_dir):
         snapshot, "what did you change in git.py?", "Changed git.py", "Fix git.py", ("git.py",)
     )
     assert prompt.startswith("You are the architect in a chat about finished work.")
+    assert "base branch: main" in prompt
+    assert "update:" in prompt
     assert "what did you change in git.py?" in prompt
     assert "Changed git.py" in prompt
     assert "git.py" in prompt
@@ -248,6 +288,7 @@ def test_parse_route_accepts_prose_and_reads_pull_request():
     )
     assert (route.kind, route.pull_request) == ("publish", True)
     assert parse_route('{"kind": "answer", "reply": "It changed git.py."}').pull_request is False
+    assert parse_route('{"kind": "update", "reply": "Merging main."}').kind == "update"
 
 
 @pytest.mark.parametrize(
@@ -278,6 +319,58 @@ def _snapshot(config_dir):
         spec={"projectRef": "platform-ops", "objective": "Write a report"},
     )
     return RunResolver(YamlConfigurationProvider(config_dir).load()).resolve(run)
+
+
+def test_reviewer_prompt_shows_previous_issues_and_diff_since(config_dir):
+    from epochvane.agents import Review, Validation, reviewer_prompt
+
+    snapshot = _snapshot(config_dir)
+    prompt = reviewer_prompt(
+        snapshot,
+        "",
+        Validation(passed=True, report="ok"),
+        previous=Review(approved=False, summary="s", issues=("fix x",)),
+    )
+    assert "Issues from the previous review" in prompt
+    assert "- fix x" in prompt
+    assert "(no changes)" in prompt
+    assert "repeats" in prompt
+    assert "still open" in prompt
+    assert "not a repeat" in prompt
+    with_since = reviewer_prompt(
+        snapshot,
+        "",
+        Validation(passed=True, report="ok"),
+        previous=Review(approved=False, summary="s", issues=("fix x",)),
+        since=_section("a.go", 2),
+    )
+    assert "Diff since the previous review" in with_since
+    assert "diff --git a/a.go" in with_since
+    assert "Issues from the previous review" not in reviewer_prompt(
+        snapshot, "", Validation(passed=True, report="ok")
+    )
+    assert "Issues from the previous review" not in reviewer_prompt(
+        snapshot,
+        "",
+        Validation(passed=True, report="ok"),
+        previous=Review(approved=False, summary="s"),
+    )
+
+
+def test_reviewer_prompt_lists_files_left_out_of_diff_since(config_dir):
+    from epochvane.agents import Review, Validation, reviewer_prompt
+
+    snapshot = _snapshot(config_dir)
+    since = "".join(_section(f"f{i}.js", 400) for i in range(40))
+    prompt = reviewer_prompt(
+        snapshot,
+        "",
+        Validation(passed=True, report="ok"),
+        previous=Review(approved=False, summary="s", issues=("fix x",)),
+        since=since,
+    )
+    assert "read them in the working directory" in prompt
+    assert "- f39.js (+400 -0)" in prompt
 
 
 def test_checker_prompt_carries_brief_diff_test_and_loop_but_not_objective(config_dir):
@@ -381,3 +474,72 @@ def test_replanner_prompt_lists_finished_replaced_and_the_reason(config_dir):
     assert "the approach is wrong" in prompt
     assert "- use b instead" in prompt
     assert "- none" in replanner_prompt(_snapshot(config_dir), (), remaining, check)
+
+
+def test_resolve_conflicts_task_names_each_file_and_leftovers_only_when_given():
+    from epochvane.agents import resolve_conflicts_task
+
+    task = resolve_conflicts_task("main", ("a.py", "b.py"), left=("a.py",))
+    assert task.id == "update-01"
+    assert task.title == "Resolve the conflicts with main"
+    assert task.files == ("a.py", "b.py")
+    assert (
+        task.done_when
+        == "No conflict markers are left in these files and both sides' intent is kept."
+    )
+    assert "- a.py" in task.instructions and "- b.py" in task.instructions
+    assert "<<<<<<<" in task.instructions
+    assert "=======" in task.instructions
+    assert ">>>>>>>" in task.instructions
+    assert "An earlier attempt left conflict markers" in task.instructions
+    assert "both parents" in task.instructions
+
+    plain = resolve_conflicts_task("main", ("a.py",))
+    assert "- a.py" in plain.instructions
+    assert "An earlier attempt left conflict markers" not in plain.instructions
+    assert "<<<<<<<" in plain.instructions
+
+
+def test_reviewer_prompt_for_update_checks_only_resolved_content(config_dir):
+    from epochvane.agents import Validation, reviewer_prompt
+
+    snapshot = _snapshot(config_dir)
+    prompt = reviewer_prompt(snapshot, "", Validation(passed=True, report="ok"), resolved=("a.py",))
+    assert "both parents" in prompt
+    assert "- a.py" in prompt
+    assert "resolved content" in prompt
+    assert "no conflict markers" in prompt.lower()
+
+    clean = reviewer_prompt(snapshot, "", Validation(passed=True, report="ok"), resolved=())
+    assert "both parents" in clean
+    assert "no conflicts" in clean
+
+    assert "both parents" not in reviewer_prompt(snapshot, "", Validation(passed=True, report="ok"))
+
+
+def test_prompts_state_who_does_git_work(config_dir):
+    from epochvane.agents import (
+        PlannedTask,
+        TaskCheck,
+        checker_prompt,
+        planner_prompt,
+        replanner_prompt,
+        reviewer_prompt,
+    )
+
+    snapshot = _snapshot(config_dir)
+    planner = planner_prompt(snapshot)
+    assert '"blocked"' in planner
+    assert "opens pull requests" in planner
+    reviewer = reviewer_prompt(snapshot, "", Validation(passed=True, report="ok"))
+    assert "opens pull requests" in reviewer.lower()
+    assert "never ask the builder for a git operation" in reviewer.lower()
+    check = TaskCheck(decision="revise", summary="wrong", issues=("use b",))
+    replanner = replanner_prompt(snapshot, (), (), check)
+    assert '"blocked"' in replanner
+    assert "opens pull requests" in replanner
+    checker = checker_prompt(
+        snapshot, PlannedTask(id="task-01", title="T", instructions="I"), "", None
+    )
+    assert "opens pull requests" in checker.lower()
+    assert "never ask the builder for a git operation" in checker.lower()

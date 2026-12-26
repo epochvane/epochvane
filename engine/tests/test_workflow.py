@@ -34,6 +34,7 @@ from epochvane.orchestration import (
     publish_run,
     start_run,
 )
+from epochvane.orchestration.stopping import STOP_REPLY
 from epochvane.resolution import RunResolver, RunSnapshot
 from epochvane.resources import AgentRun
 from epochvane.runtimes import (
@@ -130,6 +131,16 @@ class SkepticalRuntime(ScriptedRuntime):
                 text=json.dumps({"approved": False, "summary": "no", "issues": ["x"]})
             )
         return await super().run(request, sandbox, shell)
+
+
+async def rejecting_review(request):
+    return AgentReply(text=json.dumps({"approved": False, "summary": "no", "issues": ["x"]}))
+
+
+async def repeating_review(request):
+    return AgentReply(
+        text=json.dumps({"approved": False, "summary": "no", "issues": ["x"], "repeats": ["x"]})
+    )
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
@@ -276,6 +287,46 @@ async def test_rejected_plan_stops_run(env, make_worker, snapshot_for):
     assert status.results == ()
 
 
+async def test_a_blocked_plan_asks_the_operator_before_starting_tasks(
+    env, make_worker, snapshot_for
+):
+    async def blocked(request):
+        return AgentReply(text=json.dumps({"summary": "s", "blocked": "needs a merge"}))
+
+    runtime = Scripted("planner", blocked)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot_for(approvals=UNATTENDED), worker.task_queue)
+        pending = await answer(handle, "blocked-1", approved=False)
+        assert pending.pending_decision is not None
+        assert "needs a merge" in pending.pending_decision.summary
+        assert pending.results == ()
+        status = await result(handle)
+
+    assert status.phase == Phase.REJECTED
+    assert status.results == ()
+
+
+async def test_guidance_at_a_blocked_plan_gate_replans_with_the_guidance(
+    env, make_worker, snapshot_for
+):
+    async def blocked(request):
+        return AgentReply(text=json.dumps({"summary": "s", "blocked": "needs a merge"}))
+
+    runtime = Scripted("planner", blocked)
+    snapshot = snapshot_for(approvals={"push": "Denied"})
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await wait_for(handle, "blocked-1")
+        await handle.signal(AgentRunWorkflow.guide, Guidance(text="Plan it as two steps"))
+        await answer(handle, "plan-1")
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert len(runtime.requests) == 2
+    assert "Plan it as two steps" not in runtime.requests[0].prompt
+    assert "Plan it as two steps" in runtime.requests[1].prompt
+
+
 async def test_review_rejection_triggers_repair(env, make_worker, snapshot_for):
     snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
     async with make_worker(SkepticalRuntime(rejections=1)) as worker:
@@ -284,6 +335,7 @@ async def test_review_rejection_triggers_repair(env, make_worker, snapshot_for):
     assert status.phase == Phase.COMPLETED
     assert status.repair_round == 1
     assert [r.task_id for r in status.results] == ["task-01", "repair-01"]
+    assert status.completed_tasks == status.total_tasks == 1
     assert status.publication is None
 
 
@@ -413,6 +465,128 @@ async def test_a_takeover_role_finishes_when_repairs_run_out(
     assert takeover.data["issues"] == ["x"]
     checkpoints = {e.step: e.role for e in events if e.kind == "checkpoint"}
     assert checkpoints.get("takeover") == "takeover"
+
+
+async def test_a_repeated_review_opens_a_decision_after_one_repair(env, make_worker, snapshot_for):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
+    runtime = Scripted("reviewer", rejecting_review, repeating_review)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        pending = await answer(handle, "repeated-1")
+        assert pending.pending_decision is not None
+        assert "- x" in pending.pending_decision.summary
+        assert "more repair rounds" not in pending.pending_decision.summary
+        assert [r.task_id for r in pending.results] == ["task-01", "repair-01"]
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert status.review.approved
+    assert [r.task_id for r in status.results] == ["task-01", "repair-01"]
+
+
+async def test_rejecting_a_repeated_review_stops_the_run(env, make_worker, snapshot_for):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
+    runtime = Scripted("reviewer", rejecting_review, repeating_review)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await answer(handle, "repeated-1", approved=False)
+        status = await result(handle)
+
+    assert status.phase == Phase.STOPPED
+    assert not status.review.approved
+
+
+async def test_guidance_on_a_repeated_review_steers_and_completes(env, make_worker, snapshot_for):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
+    runtime = Scripted("reviewer", rejecting_review, repeating_review)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await wait_for(handle, "repeated-1")
+        await handle.signal(AgentRunWorkflow.guide, Guidance(text="Use the helper in util.py"))
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert [r.task_id for r in status.results] == ["task-01", "repair-01", "steer-01"]
+
+
+async def test_guidance_at_a_repeated_review_then_accepting_the_next_repeats(
+    env, make_worker, snapshot_for, origin
+):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired"})
+    runtime = Scripted("reviewer", rejecting_review, repeating_review, repeating_review)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await wait_for(handle, "repeated-1")
+        await handle.signal(AgentRunWorkflow.guide, Guidance(text="Use the helper in util.py"))
+        await answer(handle, "repeated-2")
+        await answer(handle, "publish-1")
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert [r.task_id for r in status.results] == ["task-01", "repair-01", "steer-01"]
+    assert status.publication.pushed
+
+
+async def test_guidance_at_a_repeated_review_then_accepting_the_next_repeats_on_request(
+    env, make_worker, snapshot_for, origin
+):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "OnRequest"})
+    runtime = Scripted("reviewer", rejecting_review, repeating_review, repeating_review)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await wait_for(handle, "repeated-1")
+        await handle.signal(AgentRunWorkflow.guide, Guidance(text="Use the helper in util.py"))
+        await answer(handle, "repeated-2")
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert [r.task_id for r in status.results] == ["task-01", "repair-01", "steer-01"]
+    assert status.publication is None
+
+
+async def test_guidance_at_the_repairs_gate_is_not_reapplied_at_publish(
+    env, make_worker, snapshot_for, origin
+):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired"}, limits={"max_repair_rounds": 0})
+    async with make_worker(SkepticalRuntime(rejections=1)) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await wait_for(handle, "repairs-1")
+        await handle.signal(AgentRunWorkflow.guide, Guidance(text="Use the helper in util.py"))
+        await answer(handle, "publish-1")
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert [r.task_id for r in status.results] == ["task-01", "steer-01"]
+    assert status.publication.pushed
+
+
+async def test_a_repeated_review_skips_a_takeover_role(env, make_worker, snapshot_for):
+    approvals = {"plan": "NotRequired", "push": "Denied"}
+    base = snapshot_for(approvals=approvals)
+    roles = {**base.roles, "takeover": base.roles["implementer"]}
+    snapshot = base.model_copy(update={"roles": roles})
+    runtime = Scripted("reviewer", rejecting_review, repeating_review)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await answer(handle, "repeated-1")
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert [r.task_id for r in status.results] == ["task-01", "repair-01"]
+    assert "takeover" not in [r.task_id for r in status.results]
+
+
+async def test_repairs_gate_says_approving_runs_more_rounds(env, make_worker, snapshot_for):
+    approvals = {"plan": "NotRequired", "push": "Denied"}
+    snapshot = snapshot_for(approvals=approvals, limits={"max_repair_rounds": 0})
+    async with make_worker(SkepticalRuntime(rejections=5)) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        pending = await answer(handle, "repairs-1", approved=False)
+        status = await handle.result()
+
+    assert pending.pending_decision is not None
+    assert "Approving runs up to 1 more repair rounds" in pending.pending_decision.summary
+    assert status.phase == Phase.FAILED
 
 
 async def test_start_is_idempotent(env, make_worker, snapshot_for):
@@ -598,6 +772,33 @@ async def test_stop_ends_a_running_step(env, make_worker, snapshot_for):
     assert status.results == ()
 
 
+async def test_stop_message_ends_a_running_step(env, make_worker, snapshot_for, event_store):
+    runtime = StallingRuntime("planner")
+    snapshot = snapshot_for()
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await asyncio.wait_for(runtime.stalled.wait(), 10)
+        await handle.signal(AgentRunWorkflow.guide, Guidance(text="stop", interrupt=True))
+        status = await handle.result()
+
+    assert status.phase == Phase.STOPPED
+    events = event_store.read(snapshot.uid)
+    replies = [e for e in events if e.kind == "chat.reply"]
+    assert len(replies) == 1
+    assert replies[0].message == STOP_REPLY
+    assert events.index(replies[0]) < next(
+        i for i, e in enumerate(events) if e.kind == "phase" and e.message == "Stopped"
+    )
+
+
+async def test_stop_message_at_a_gate(env, make_worker, snapshot_for):
+    async with make_worker() as worker:
+        handle = await start_run(env.client, snapshot_for(), worker.task_queue)
+        await wait_for(handle, "plan-1")
+        await handle.signal(AgentRunWorkflow.guide, Guidance(text="cancel this"))
+        assert (await handle.result()).phase == Phase.STOPPED
+
+
 async def test_stop_at_a_gate(env, make_worker, snapshot_for):
     async with make_worker() as worker:
         handle = await start_run(env.client, snapshot_for(), worker.task_queue)
@@ -621,6 +822,7 @@ async def test_guidance_at_the_publish_gate_applies_feedback_before_publishing(
     assert status.phase == Phase.COMPLETED
     assert [r.task_id for r in status.results] == ["task-01", "feedback-01"]
     assert "Add a changelog entry" in runtime.prompts["implementer"][-1]
+    assert status.completed_tasks <= status.total_tasks
     assert status.publication.pushed
 
 
@@ -1681,3 +1883,182 @@ async def test_publish_run_refuses_a_finished_run_whose_workspace_is_gone(
             await publish_run(
                 env.client, snapshot.namespace, snapshot.uid, False, worker.task_queue
             )
+
+
+def _git(cwd, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def _advance_main(tmp_path, origin, name: str, filename: str, content: str) -> str:
+    clone = tmp_path / name
+    _git(tmp_path, "clone", "--quiet", str(origin), str(clone))
+    (clone / filename).write_text(content)
+    _git(clone, "add", filename)
+    _git(
+        clone,
+        "-c",
+        "user.name=main",
+        "-c",
+        "user.email=main@localhost",
+        "commit",
+        "--quiet",
+        "-m",
+        "main work",
+    )
+    _git(clone, "push", "--quiet", "origin", "main")
+    return _git(origin, "rev-parse", "main")
+
+
+async def _published_parent(env, make_worker, snapshot_for):
+    parent = snapshot_for(approvals={"plan": "NotRequired"})
+    async with make_worker(WritingRuntime("parent work")) as worker:
+        handle = await start_run(env.client, parent, worker.task_queue)
+        await answer(handle, "publish-1")
+        status = await result(handle)
+    assert status.phase == Phase.COMPLETED
+    return parent, status
+
+
+def _update_child(snapshot_for, parent_uid, approvals=None, limits=None):
+    snapshot = snapshot_for(approvals=approvals or {"plan": "NotRequired"}, limits=limits or {})
+    return snapshot.model_copy(
+        update={
+            "run": snapshot.run.model_copy(
+                update={"continues": parent_uid, "update_from_base": True}
+            )
+        }
+    )
+
+
+class ResolvingRuntime(ScriptedRuntime):
+    def __init__(self) -> None:
+        self.prompts: dict[str, list[str]] = {}
+
+    async def run(self, request, sandbox, shell):
+        self.prompts.setdefault(request.role, []).append(request.prompt)
+        if request.role == "implementer" and "conflict" in request.prompt.lower():
+            result = await shell(
+                ["sh", "-c", "printf 'parent work\\nmain work\\n' > NOTES.md", "sh"]
+            )
+            if not result.ok:
+                raise RuntimeFailure(result.stderr)
+            return AgentReply(text="resolved NOTES.md")
+        return await super().run(request, sandbox, shell)
+
+
+async def test_update_from_base_resolves_conflicts_with_a_two_parent_merge(
+    env, make_worker, snapshot_for, origin, tmp_path
+):
+    parent, _ = await _published_parent(env, make_worker, snapshot_for)
+    branch = parent.branch
+    pushed_head = _git(origin, "rev-parse", branch)
+    main_head = _advance_main(tmp_path, origin, "main-clone", "NOTES.md", "main work\n")
+
+    runtime = ResolvingRuntime()
+    child = _update_child(snapshot_for, parent.uid)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, child, worker.task_queue)
+        await answer(handle, "publish-1")
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    head = _git(origin, "rev-parse", branch)
+    assert _git(origin, "rev-parse", f"{head}^1") == pushed_head
+    assert _git(origin, "rev-parse", f"{head}^2") == main_head
+    notes = _git(origin, "show", f"{branch}:NOTES.md")
+    assert set(notes.splitlines()) == {"parent work", "main work"}
+    assert "<<<<<<<" not in notes and ">>>>>>>" not in notes
+    subprocess.run(
+        ["git", "-C", str(origin), "merge-base", "--is-ancestor", "main", branch],
+        check=True,
+        capture_output=True,
+    )
+    assert status.completed_tasks == status.total_tasks == 1
+    assert "both parents" in runtime.prompts["reviewer"][-1]
+
+
+async def test_update_from_base_clean_merge_needs_no_agent_step(
+    env, make_worker, snapshot_for, origin, tmp_path
+):
+    parent, _ = await _published_parent(env, make_worker, snapshot_for)
+    main_head = _advance_main(tmp_path, origin, "main-clone", "other.txt", "from main\n")
+
+    runtime = RecordingRuntime()
+    child = _update_child(snapshot_for, parent.uid)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, child, worker.task_queue)
+        await answer(handle, "publish-1")
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert runtime.prompts == {}
+    assert status.results == ()
+    head = _git(origin, "rev-parse", parent.branch)
+    assert _git(origin, "rev-parse", f"{head}^1")
+    assert _git(origin, "rev-parse", f"{head}^2") == main_head
+    assert status.workspace is not None
+    assert status.workspace.base == main_head
+
+
+async def test_update_from_base_clean_merge_on_request_does_not_push_until_requested(
+    env, make_worker, snapshot_for, origin, tmp_path
+):
+    parent, _ = await _published_parent(env, make_worker, snapshot_for)
+    _advance_main(tmp_path, origin, "main-clone", "other.txt", "from main\n")
+
+    child = _update_child(
+        snapshot_for, parent.uid, approvals={"plan": "NotRequired", "push": "OnRequest"}
+    )
+    async with make_worker() as worker:
+        status = await result(await start_run(env.client, child, worker.task_queue))
+        assert status.phase == Phase.COMPLETED
+        assert status.publication is None
+        publication = await publish_run(
+            env.client, child.namespace, child.uid, False, worker.task_queue
+        )
+
+    assert publication.pushed
+    head = _git(origin, "rev-parse", parent.branch)
+    assert _git(origin, "rev-parse", f"{head}^2")
+
+
+async def test_update_from_base_leftover_markers_open_the_conflicts_gate(
+    env, make_worker, snapshot_for, origin, tmp_path
+):
+    parent, _ = await _published_parent(env, make_worker, snapshot_for)
+    _advance_main(tmp_path, origin, "main-clone", "NOTES.md", "main work\n")
+
+    child = _update_child(snapshot_for, parent.uid, limits={"max_repair_rounds": 0})
+    async with make_worker() as worker:
+        handle = await start_run(env.client, child, worker.task_queue)
+        pending = await answer(handle, "conflicts-1", approved=False)
+        assert pending.pending_decision is not None
+        assert "NOTES.md" in pending.pending_decision.summary
+        status = await result(handle)
+
+    assert status.phase == Phase.FAILED
+
+
+async def test_a_follow_up_of_a_clean_update_has_the_merged_base(
+    env, make_worker, snapshot_for, origin, tmp_path
+):
+    parent, _ = await _published_parent(env, make_worker, snapshot_for)
+    main_head = _advance_main(tmp_path, origin, "main-clone", "other.txt", "from main\n")
+
+    child = _update_child(snapshot_for, parent.uid)
+    async with make_worker() as worker:
+        handle = await start_run(env.client, child, worker.task_queue)
+        await answer(handle, "publish-1")
+        assert (await result(handle)).phase == Phase.COMPLETED
+
+    grandchild = _update_child(
+        snapshot_for, child.uid, approvals={"plan": "NotRequired", "push": "Denied"}
+    )
+    async with make_worker() as worker:
+        status = await result(await start_run(env.client, grandchild, worker.task_queue))
+
+    assert status.phase == Phase.COMPLETED
+    assert status.workspace is not None
+    assert status.workspace.base == main_head

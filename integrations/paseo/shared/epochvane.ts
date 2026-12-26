@@ -72,7 +72,7 @@ export const runStatus = z.object({
 export type RunStatus = z.infer<typeof runStatus>;
 
 export const routeReply = z.object({
-  kind: z.enum(["answer", "publish", "change", "work"]),
+  kind: z.enum(["answer", "publish", "change", "work", "update"]),
   reply: z.string().min(1),
   pullRequest: z.boolean().default(false),
   error: z.string().nullish(),

@@ -42,6 +42,8 @@ def build_worker(
             activities.finish,
             activities.publish,
             activities.publish_on_request,
+            activities.merge_base,
+            activities.commit_merge,
         ],
         **options,
     )

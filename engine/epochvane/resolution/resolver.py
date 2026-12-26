@@ -46,6 +46,7 @@ class RunResolver:
         except ResourceNotFound as error:
             raise ResolutionError(f"AgentRun {run.metadata.name}: missing {error}") from error
         _check_branch(run.spec, project.spec.repository.default_branch)
+        _check_update(run.spec)
         for role, model_name in (models or {}).items():
             if role not in roles:
                 raise ResolutionError(f"AgentProfile {profile_ref.name} has no {role} role")
@@ -113,6 +114,13 @@ def _check_branch(spec: AgentRunSpec, default_branch: str) -> None:
     if spec.branch == default_branch:
         raise ResolutionError(
             f"{spec.branch} is the project's default branch; a run never publishes to it"
+        )
+
+
+def _check_update(spec: AgentRunSpec) -> None:
+    if spec.update_from_base and spec.continues is None:
+        raise ResolutionError(
+            "updateFromBase needs continues: only the branch of an earlier run can be updated"
         )
 
 

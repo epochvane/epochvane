@@ -20,6 +20,8 @@ class PlannedTask(Model):
 class Plan(Model):
     summary: str
     tasks: tuple[PlannedTask, ...]
+    blocked: str = ""
+    """Why a run cannot do this request; empty for a normal plan."""
 
     def describe(self) -> str:
         return "\n".join([self.summary, *(f"- {task.title}" for task in self.tasks)])
@@ -50,9 +52,14 @@ class Review(Model):
     approved: bool
     summary: str
     issues: tuple[str, ...] = ()
+    repeats: tuple[str, ...] = ()
+    """Issues from the previous review that are still open and that the change since did not
+    affect."""
+    commit: str = ""
+    """The checkpoint this review looked at; set by Epochvane, not by the reviewer."""
 
 
-RouteKind = Literal["answer", "publish", "change", "work"]
+RouteKind = Literal["answer", "publish", "change", "update", "work"]
 
 
 class Route(Model):
