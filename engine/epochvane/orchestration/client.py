@@ -160,9 +160,6 @@ async def _parent_base(
 async def _parent_base_commit(
     client: Client, description: WorkflowExecutionDescription
 ) -> str | None:
-    memo = await description.memo() or {}
-    if (base := memo.get("base")) and isinstance(base, str):
-        return base
     handle = client.get_workflow_handle(description.id)
     try:
         result = await handle.result()
@@ -181,6 +178,9 @@ async def _parent_base_commit(
         )
         if isinstance(base, str) and base:
             return base
+    memo = await description.memo() or {}
+    if (base := memo.get("base")) and isinstance(base, str):
+        return base
     try:
         status = await handle.query(AgentRunWorkflow.status)
     except (RPCError, WorkflowQueryFailedError):
