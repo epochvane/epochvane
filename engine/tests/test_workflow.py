@@ -34,6 +34,7 @@ from epochvane.orchestration import (
     publish_run,
     start_run,
 )
+from epochvane.orchestration.stopping import STOP_REPLY
 from epochvane.resolution import RunResolver, RunSnapshot
 from epochvane.resources import AgentRun
 from epochvane.runtimes import (
@@ -718,6 +719,33 @@ async def test_stop_ends_a_running_step(env, make_worker, snapshot_for):
 
     assert status.phase == Phase.STOPPED
     assert status.results == ()
+
+
+async def test_stop_message_ends_a_running_step(env, make_worker, snapshot_for, event_store):
+    runtime = StallingRuntime("planner")
+    snapshot = snapshot_for()
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await asyncio.wait_for(runtime.stalled.wait(), 10)
+        await handle.signal(AgentRunWorkflow.guide, Guidance(text="stop", interrupt=True))
+        status = await handle.result()
+
+    assert status.phase == Phase.STOPPED
+    events = event_store.read(snapshot.uid)
+    replies = [e for e in events if e.kind == "chat.reply"]
+    assert len(replies) == 1
+    assert replies[0].message == STOP_REPLY
+    assert events.index(replies[0]) < next(
+        i for i, e in enumerate(events) if e.kind == "phase" and e.message == "Stopped"
+    )
+
+
+async def test_stop_message_at_a_gate(env, make_worker, snapshot_for):
+    async with make_worker() as worker:
+        handle = await start_run(env.client, snapshot_for(), worker.task_queue)
+        await wait_for(handle, "plan-1")
+        await handle.signal(AgentRunWorkflow.guide, Guidance(text="cancel this"))
+        assert (await handle.result()).phase == Phase.STOPPED
 
 
 async def test_stop_at_a_gate(env, make_worker, snapshot_for):

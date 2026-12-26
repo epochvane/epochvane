@@ -52,6 +52,7 @@ with workflow.unsafe.imports_passed_through():
         TaskInput,
     )
     from .failures import failure_of
+    from .stopping import STOP_REPLY, is_stop_request
 
 FAILURE_GATES = "failure-gates"
 RUN_BUDGET = "run-budget"
@@ -65,6 +66,7 @@ SKIP_PLANNING = "skip-planning"
 CHECK_EACH_TASK = "check-each-task"
 BLOCKED_PLANS = "blocked-plans"
 REPEATED_REVIEWS = "repeated-reviews"
+STOP_MESSAGES = "stop-messages"
 
 _RETRY = RetryPolicy(maximum_attempts=3)
 _AGENT_RETRY = RetryPolicy(
@@ -145,6 +147,12 @@ class AgentRunWorkflow:
 
     @workflow.signal
     async def guide(self, guidance: Guidance) -> None:
+        if is_stop_request(guidance.text) and workflow.patched(STOP_MESSAGES):
+            data = {"clientMessageId": guidance.client_message_id, "interrupt": guidance.interrupt}
+            await self._emit("guidance", guidance.text, data=data)
+            await self._emit("chat.reply", STOP_REPLY, step="stop")
+            self._stopped = True
+            return
         self._guidance.append(guidance)
         self._interrupted |= guidance.interrupt
         data = {"clientMessageId": guidance.client_message_id, "interrupt": guidance.interrupt}
