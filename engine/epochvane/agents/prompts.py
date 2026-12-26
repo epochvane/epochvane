@@ -2,6 +2,22 @@ from epochvane.resolution import RunSnapshot
 
 from .contract import Plan, PlannedTask, TaskCheck, Validation
 
+_CAPABILITIES = """Epochvane itself commits, merges, pushes and opens pull requests, on the worker,
+outside these steps. The builder only edits files and runs commands in the sandbox, where the
+git directory is read-only, so it cannot commit, merge, rebase, push or open a pull request.
+Bringing the branch up to date with the base branch, including its conflicts, is done by
+Epochvane when the user asks for it in the chat after a run has finished."""
+
+_BLOCKED = """Never plan a task that needs a git operation, and do not plan around something a run
+cannot do. If the request needs it, respond with only
+{"summary": "<one sentence>", "blocked": "<what is needed, why a run cannot do it, and what the
+operator can do instead>"}. Committing, pushing or opening a pull request for the finished work
+is not a reason to block, because Epochvane does that after the review."""
+
+_NO_GIT_ISSUES = """Never ask the builder for a git operation (commit, merge, rebase, push, pull
+request) and never list a missing git operation as an issue; judge only the content of the
+files."""
+
 _PLAN_FORMAT = """Respond with only a JSON object:
 {"summary": "<one paragraph>", "tasks": [{"title": "<short>", "instructions": "<detailed>",
   "files": ["<path the change goes in>"], "doneWhen": "<what must be true at the end>",
@@ -67,6 +83,8 @@ def planner_prompt(snapshot: RunSnapshot, guidance: tuple[str, ...] = ()) -> str
         [
             "You are the planner. Inspect the repository but do not modify it.",
             _context(snapshot, guidance),
+            _CAPABILITIES,
+            _BLOCKED,
             _PLAN_FORMAT,
         ]
     )
@@ -97,6 +115,8 @@ def replanner_prompt(
             f"{remaining_lines}",
             why,
             "Return only the tasks still to do; the summary describes the whole change.",
+            _CAPABILITIES,
+            _BLOCKED,
             _PLAN_FORMAT,
         ]
     )
@@ -207,6 +227,8 @@ def reviewer_prompt(
         )
     parts += [
         f"Validation {'passed' if validation.passed else 'FAILED'}:\n{validation.report}",
+        _CAPABILITIES,
+        _NO_GIT_ISSUES,
         _REVIEW_FORMAT,
     ]
     return "\n\n".join(parts)
@@ -249,6 +271,8 @@ def checker_prompt(
         parts.append(f"Task test {'passed' if test.passed else 'FAILED'}:\n{test.report}")
     if loop:
         parts.append(f"The builder was interrupted because it was looping:\n{loop}")
+    parts.append(_CAPABILITIES)
+    parts.append(_NO_GIT_ISSUES)
     parts.append(_CHECK_FORMAT)
     if not can_take_over:
         parts.append("This profile has no takeover role; do not choose take_over.")

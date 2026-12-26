@@ -407,3 +407,31 @@ def test_replanner_prompt_lists_finished_replaced_and_the_reason(config_dir):
     assert "the approach is wrong" in prompt
     assert "- use b instead" in prompt
     assert "- none" in replanner_prompt(_snapshot(config_dir), (), remaining, check)
+
+
+def test_prompts_state_who_does_git_work(config_dir):
+    from epochvane.agents import (
+        PlannedTask,
+        TaskCheck,
+        checker_prompt,
+        planner_prompt,
+        replanner_prompt,
+        reviewer_prompt,
+    )
+
+    snapshot = _snapshot(config_dir)
+    planner = planner_prompt(snapshot)
+    assert '"blocked"' in planner
+    assert "opens pull requests" in planner
+    reviewer = reviewer_prompt(snapshot, "", Validation(passed=True, report="ok"))
+    assert "opens pull requests" in reviewer.lower()
+    assert "never ask the builder for a git operation" in reviewer.lower()
+    check = TaskCheck(decision="revise", summary="wrong", issues=("use b",))
+    replanner = replanner_prompt(snapshot, (), (), check)
+    assert '"blocked"' in replanner
+    assert "opens pull requests" in replanner
+    checker = checker_prompt(
+        snapshot, PlannedTask(id="task-01", title="T", instructions="I"), "", None
+    )
+    assert "opens pull requests" in checker.lower()
+    assert "never ask the builder for a git operation" in checker.lower()
