@@ -60,6 +60,8 @@ from epochvane.runtimes import (
 )
 from epochvane.sandboxes import Sandbox, SandboxProvider, SandboxRequest
 from epochvane.scm import (
+    BaseMerge,
+    Checkpoint,
     ContinuationWorkspaceError,
     Git,
     GitError,
@@ -76,6 +78,7 @@ from .contract import (
     CheckInput,
     Closing,
     FinishInput,
+    MergeInput,
     Publication,
     PublishInput,
     ReplanInput,
@@ -295,12 +298,53 @@ class RunActivities:
             return
         if checkpoint is None:
             return
+        await self._emit_checkpoint(step, checkpoint, step_name, role)
+
+    async def _emit_checkpoint(
+        self, step: StepInput, checkpoint: Checkpoint, step_name: str, role: str = IMPLEMENTER
+    ) -> None:
         added = sum(f.added or 0 for f in checkpoint.files)
         removed = sum(f.removed or 0 for f in checkpoint.files)
         count = len(checkpoint.files)
         message = f"{count} file{'s' * (count != 1)} changed (+{added} -{removed})"
         data = checkpoint.model_dump(mode="json", by_alias=True)
         await self._emit(step, "checkpoint", message, role, step_name, data)
+
+    @activity.defn(name="merge_base")
+    async def merge_base(self, step: StepInput) -> BaseMerge:
+        snapshot, workspace = step.snapshot, step.workspace
+        base_branch = snapshot.project.repository.default_branch
+        try:
+            if not await self._git.merging(workspace):
+                if snapshot.publishes_checkpoints:
+                    await self._git.advance_to_checkpoint(workspace)
+                title = f"epochvane: {snapshot.run_name} work before merging {base_branch}"
+                await self._git.commit(workspace, title)
+            merge = await self._git.merge_base(workspace, base_branch)
+            await self._record_merge(step, merge)
+        except GitError as error:
+            raise ApplicationError(Redactor().text(str(error))) from None
+        return merge
+
+    @activity.defn(name="commit_merge")
+    async def commit_merge(self, merge_input: MergeInput) -> BaseMerge:
+        snapshot, workspace = merge_input.snapshot, merge_input.workspace
+        base_branch = snapshot.project.repository.default_branch
+        try:
+            merge = await self._git.commit_merge(workspace, base_branch, merge_input.files)
+            await self._record_merge(merge_input, merge)
+        except GitError as error:
+            raise ApplicationError(Redactor().text(str(error))) from None
+        return merge
+
+    async def _record_merge(self, step: StepInput, merge: BaseMerge) -> None:
+        if merge.status != "merged":
+            return
+        checkpoint = await self._git.checkpoint_merge(
+            step.workspace.model_copy(update={"base": merge.base})
+        )
+        if checkpoint is not None:
+            await self._emit_checkpoint(step, checkpoint, "update")
 
     async def _run_command(
         self, step: StepInput, shell: Shell, command: str, step_name: str
@@ -405,6 +449,7 @@ class RunActivities:
             review_input.guidance,
             previous=previous,
             since=since,
+            resolved=review_input.resolved,
         )
         review = await self._agent(review_input, REVIEWER, "review", prompt, parse_review)
         repeats = review.repeats if previous and previous.issues and not review.approved else ()
