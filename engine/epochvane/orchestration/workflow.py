@@ -63,6 +63,7 @@ CONTINUATION_FAILURES = "continuation-failures"
 ON_REQUEST = "publish-on-request"
 SKIP_PLANNING = "skip-planning"
 CHECK_EACH_TASK = "check-each-task"
+BLOCKED_PLANS = "blocked-plans"
 
 _RETRY = RetryPolicy(maximum_attempts=3)
 _AGENT_RETRY = RetryPolicy(
@@ -251,7 +252,9 @@ class AgentRunWorkflow:
             if self.status().plan_revision:
                 await self._enter(Phase.PLANNING)
             heard = len(self._guidance)
-            plan = await self._agent("plan", step, Plan)
+            plan = await self._plan_or_ask("plan", step)
+            if plan is None:
+                return None
             heard = max(heard, self._guided)
             revision = self.status().plan_revision + 1
             self._update(plan_revision=revision, total_tasks=len(plan.tasks))
@@ -264,6 +267,24 @@ class AgentRunWorkflow:
             verdict = await self._gate("plan", approval, plan.describe(), heard)
             if verdict is not Verdict.REVISED:
                 return plan if verdict is Verdict.APPROVED else None
+
+    async def _plan_or_ask(self, name: str, arg: StepInput) -> Plan | None:
+        while True:
+            heard = len(self._guidance)
+            plan = await self._agent(name, arg, Plan)
+            if not plan.blocked or not workflow.patched(BLOCKED_PLANS):
+                return plan
+            summary = (
+                f"A run cannot do this request: {plan.blocked}\n\n"
+                "Send a message to plan again with your guidance, approve to plan again as it is "
+                "(for example after doing the missing step yourself), or reject to end the run."
+            )
+            verdict = await self._gate("blocked", "Required", summary, max(heard, self._guided))
+            if verdict is Verdict.REJECTED:
+                return None
+            self._guided = len(self._guidance)
+            if verdict is Verdict.REVISED:
+                await self._enter(Phase.PLANNING)
 
     async def _review_until_approved(self, step: StepInput, max_repairs: int) -> Review:
         for attempt in range(max_repairs + 1):
@@ -363,7 +384,9 @@ class AgentRunWorkflow:
                 check=check,
                 first=self._planned + 1,
             )
-            rest = await self._agent("replan", replan_input, Plan)
+            rest = await self._plan_or_ask("replan", replan_input)
+            if rest is None:
+                return None
             heard = max(heard, self._guided)
             self._planned += len(rest.tasks)
             plan = Plan(summary=rest.summary, tasks=(*finished, *rest.tasks))

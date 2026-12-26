@@ -276,6 +276,46 @@ async def test_rejected_plan_stops_run(env, make_worker, snapshot_for):
     assert status.results == ()
 
 
+async def test_a_blocked_plan_asks_the_operator_before_starting_tasks(
+    env, make_worker, snapshot_for
+):
+    async def blocked(request):
+        return AgentReply(text=json.dumps({"summary": "s", "blocked": "needs a merge"}))
+
+    runtime = Scripted("planner", blocked)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot_for(approvals=UNATTENDED), worker.task_queue)
+        pending = await answer(handle, "blocked-1", approved=False)
+        assert pending.pending_decision is not None
+        assert "needs a merge" in pending.pending_decision.summary
+        assert pending.results == ()
+        status = await result(handle)
+
+    assert status.phase == Phase.REJECTED
+    assert status.results == ()
+
+
+async def test_guidance_at_a_blocked_plan_gate_replans_with_the_guidance(
+    env, make_worker, snapshot_for
+):
+    async def blocked(request):
+        return AgentReply(text=json.dumps({"summary": "s", "blocked": "needs a merge"}))
+
+    runtime = Scripted("planner", blocked)
+    snapshot = snapshot_for(approvals={"push": "Denied"})
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await wait_for(handle, "blocked-1")
+        await handle.signal(AgentRunWorkflow.guide, Guidance(text="Plan it as two steps"))
+        await answer(handle, "plan-1")
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert len(runtime.requests) == 2
+    assert "Plan it as two steps" not in runtime.requests[0].prompt
+    assert "Plan it as two steps" in runtime.requests[1].prompt
+
+
 async def test_review_rejection_triggers_repair(env, make_worker, snapshot_for):
     snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
     async with make_worker(SkepticalRuntime(rejections=1)) as worker:
