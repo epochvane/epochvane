@@ -473,6 +473,47 @@ def test_replanner_prompt_lists_finished_replaced_and_the_reason(config_dir):
     assert "- none" in replanner_prompt(_snapshot(config_dir), (), remaining, check)
 
 
+def test_resolve_conflicts_task_names_each_file_and_leftovers_only_when_given():
+    from epochvane.agents import resolve_conflicts_task
+
+    task = resolve_conflicts_task("main", ("a.py", "b.py"), left=("a.py",))
+    assert task.id == "update-01"
+    assert task.title == "Resolve the conflicts with main"
+    assert task.files == ("a.py", "b.py")
+    assert (
+        task.done_when
+        == "No conflict markers are left in these files and both sides' intent is kept."
+    )
+    assert "- a.py" in task.instructions and "- b.py" in task.instructions
+    assert "<<<<<<<" in task.instructions
+    assert "=======" in task.instructions
+    assert ">>>>>>>" in task.instructions
+    assert "An earlier attempt left conflict markers" in task.instructions
+    assert "both parents" in task.instructions
+
+    plain = resolve_conflicts_task("main", ("a.py",))
+    assert "- a.py" in plain.instructions
+    assert "An earlier attempt left conflict markers" not in plain.instructions
+    assert "<<<<<<<" in plain.instructions
+
+
+def test_reviewer_prompt_for_update_checks_only_resolved_content(config_dir):
+    from epochvane.agents import Validation, reviewer_prompt
+
+    snapshot = _snapshot(config_dir)
+    prompt = reviewer_prompt(snapshot, "", Validation(passed=True, report="ok"), resolved=("a.py",))
+    assert "both parents" in prompt
+    assert "- a.py" in prompt
+    assert "resolved content" in prompt
+    assert "no conflict markers" in prompt.lower()
+
+    clean = reviewer_prompt(snapshot, "", Validation(passed=True, report="ok"), resolved=())
+    assert "both parents" in clean
+    assert "no conflicts" in clean
+
+    assert "both parents" not in reviewer_prompt(snapshot, "", Validation(passed=True, report="ok"))
+
+
 def test_prompts_state_who_does_git_work(config_dir):
     from epochvane.agents import (
         PlannedTask,

@@ -215,6 +215,7 @@ def reviewer_prompt(
     budget: int = DIFF_BUDGET,
     previous: Review | None = None,
     since: str = "",
+    resolved: tuple[str, ...] | None = None,
 ) -> str:
     shown, omitted = fit_diff(diff, budget)
     parts = [
@@ -247,6 +248,22 @@ def reviewer_prompt(
                 f"also changed; read them in the working directory and review them as carefully "
                 f"as the diff above:\n{listing}"
             )
+    if resolved is not None:
+        base = snapshot.project.repository.default_branch
+        section = (
+            f"Epochvane has already merged the base branch {base} into this branch and records "
+            "that merge itself, with both parents, so do not check for it or ask for it."
+        )
+        if resolved:
+            listing = "\n".join(f"- {path}" for path in resolved)
+            section += (
+                "\n\nCheck only the resolved content of these files:\n"
+                f"{listing}\n"
+                "that both sides' intent is kept and no conflict markers remain."
+            )
+        else:
+            section += "\n\nThe merge had no conflicts, so check only what was changed after it."
+        parts.append(section)
     parts += [
         f"Validation {'passed' if validation.passed else 'FAILED'}:\n{validation.report}",
         _CAPABILITIES,
@@ -341,6 +358,36 @@ def repair_task(
         id=f"repair-{attempt:02d}",
         title="Address review feedback",
         instructions=f"Resolve these issues:\n{issues or '- validation failed'}{failures}",
+    )
+
+
+def resolve_conflicts_task(
+    base_branch: str, files: tuple[str, ...], left: tuple[str, ...] = ()
+) -> PlannedTask:
+    listed = "\n".join(f"- {path}" for path in files)
+    instructions = (
+        f"Epochvane is merging the base branch {base_branch} into this branch and has left "
+        f"the merge in progress. These files conflict:\n{listed}\n\n"
+        "Remove the conflict markers (<<<<<<<, =======, >>>>>>>) in those files, keeping the "
+        "intent of both sides. The part above ======= is this branch and the part below is the "
+        f"base branch ({base_branch}).\n\n"
+        "A listed file without markers was deleted or renamed on one side, or is binary: decide "
+        "which version is right and keep or delete the file.\n\n"
+        "Change other files only where the resolution needs it.\n\n"
+        "Run no git command that changes the repository: Epochvane commits the merge with both "
+        "parents afterwards."
+    )
+    if left:
+        left_listed = "\n".join(f"- {path}" for path in left)
+        instructions += (
+            f"\n\nAn earlier attempt left conflict markers in these files:\n{left_listed}"
+        )
+    return PlannedTask(
+        id="update-01",
+        title=f"Resolve the conflicts with {base_branch}",
+        instructions=instructions,
+        files=files,
+        done_when="No conflict markers are left in these files and both sides' intent is kept.",
     )
 
 
