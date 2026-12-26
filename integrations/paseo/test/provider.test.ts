@@ -605,6 +605,30 @@ test("a used-up budget asks to continue or abandon", () => {
   );
 });
 
+test("a task check decision asks to go on or end the run", () => {
+  const request = permissionRequest({
+    id: "check-1",
+    summary: "s",
+    kind: "approval",
+    models: [],
+  });
+  assert.equal(request.id, "check-1");
+  assert.equal(request.name, "check");
+  assert.equal(request.kind, "other");
+  assert.equal(request.title, "This task needs your decision. Go on?");
+  assert.equal(
+    request.description,
+    "Go on with the task as it is, or end the run. Reply in the chat to have the task fixed instead.",
+  );
+  assert.deepEqual(
+    request.actions?.map((action) => [action.id, action.label, action.behavior, action.variant]),
+    [
+      ["approve", "Go on", "allow", "primary"],
+      ["reject", "End run", "deny", "danger"],
+    ],
+  );
+});
+
 async function opened(model?: string, options: Record<string, string> = {}) {
   const api = new FakeApi();
   const events: ProviderEvent[] = [];
@@ -1125,7 +1149,7 @@ test("a second message during routing is steered into the run the first one star
   assert.equal(api.posts.filter((post) => post.path === "/runs").length, 2);
   assert.deepEqual(api.posts.at(-1), {
     path: "/runs/epochvane/run-2/messages",
-    body: { text: "Be brief", interrupt: false, clientMessageId: "m3" },
+    body: { text: "Be brief", interrupt: true, clientMessageId: "m3" },
   });
   await connection.close();
 });
@@ -1275,7 +1299,7 @@ test("an interrupt during routing followed by a new message handles both", async
   assert.equal(api.posts.filter((post) => post.path === "/runs").length, 2);
   assert.deepEqual(api.posts.at(-1), {
     path: "/runs/epochvane/run-2/messages",
-    body: { text: "and also add docs", interrupt: false, clientMessageId: "m3" },
+    body: { text: "and also add docs", interrupt: true, clientMessageId: "m3" },
   });
   assert.equal(assistantText(timelineItems(events), "reply-m2"), "Planning the larger change.");
   assert.deepEqual(
@@ -2079,7 +2103,7 @@ test("a refused continuing run reports the engine's message and records no run",
   await refuse(new ApiError("unknown run", 422));
 });
 
-test("a message during an active run still guides it and creates no run", async () => {
+test("a message during an active run steers it and creates no run", async () => {
   const { api, send, connection } = await started();
   await send({
     type: "session.prompt",
@@ -2094,7 +2118,7 @@ test("a message during an active run still guides it and creates no run", async 
   assert.equal(created.length, 1);
   assert.deepEqual(api.posts.at(-1), {
     path: `${PATH}/messages`,
-    body: { text: "Be brief", interrupt: false, clientMessageId: "m2" },
+    body: { text: "Be brief", interrupt: true, clientMessageId: "m2" },
   });
   await connection.close();
 });
@@ -2453,5 +2477,49 @@ test("a publication that was not pushed neither fetches nor merges", async () =>
   await settle();
   assert.equal(fetchIndex(), -1);
   assert.equal(mergeIndex(), -1);
+  await connection.close();
+});
+
+test("a message while the run works steers the step even when Paseo thinks the chat is idle", async () => {
+  // after a plugin reload Paseo can show a working run's chat as idle, so a message arrives as a
+  // plain prompt with no interrupt first; it must still reach the step in progress
+  const { api, send, connection } = await started();
+  api.push("phase", "Implementing");
+  await settle();
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "Wrap up this task" }] },
+    },
+  });
+  assert.deepEqual(api.posts.at(-1), {
+    path: `${PATH}/messages`,
+    body: { text: "Wrap up this task", interrupt: true, clientMessageId: "m2" },
+  });
+  assert.equal(api.posts.filter((post) => post.path === "/runs").length, 1);
+  await connection.close();
+});
+
+test("a message at a decision is feedback for it, not an interrupt", async () => {
+  const { api, send, connection } = await started();
+  api.push("phase", "AwaitingDecision");
+  api.push("decision.requested", "Publish?", "publish-1");
+  await settle();
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "Add a changelog entry" }] },
+    },
+  });
+  assert.deepEqual(api.posts.at(-1), {
+    path: `${PATH}/messages`,
+    body: { text: "Add a changelog entry", interrupt: false, clientMessageId: "m2" },
+  });
   await connection.close();
 });

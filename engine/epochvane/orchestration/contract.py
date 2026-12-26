@@ -1,7 +1,7 @@
 from enum import StrEnum
 from typing import Literal
 
-from epochvane.agents import PlannedTask, Review, TaskResult, Validation
+from epochvane.agents import PlannedTask, Review, TaskCheck, TaskResult, Validation
 from epochvane.resolution import RunSnapshot
 from epochvane.resources.base import Model
 from epochvane.resources.project import Repository
@@ -108,6 +108,23 @@ class StepInput(Model):
 
 class TaskInput(StepInput):
     task: PlannedTask
+    attempt: int = 0
+    watch: bool = False
+
+
+class CheckInput(StepInput):
+    task: PlannedTask
+    base: str
+    attempt: int = 0
+    test: Validation | None = None
+    loop: str = ""
+
+
+class ReplanInput(StepInput):
+    finished: tuple[PlannedTask, ...] = ()
+    remaining: tuple[PlannedTask, ...]
+    check: TaskCheck
+    first: int
 
 
 class ReviewInput(StepInput):

@@ -14,6 +14,7 @@ from .contract import (
     watched,
 )
 from .opencode import OpenCodeRuntime
+from .progress import Looping, ProgressWatchdog, unless_looping
 from .scripted import ScriptedRuntime
 from .state import scrub_state
 
@@ -26,12 +27,15 @@ __all__ = [
     "ClaudeCodeRuntime",
     "FailureKind",
     "Liveness",
+    "Looping",
     "OpenCodeRuntime",
+    "ProgressWatchdog",
     "RuntimeAdapter",
     "RuntimeFailure",
     "ScriptedRuntime",
     "Shell",
     "TrafficProbe",
     "scrub_state",
+    "unless_looping",
     "watched",
 ]

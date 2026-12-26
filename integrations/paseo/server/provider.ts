@@ -448,7 +448,10 @@ class Connection {
     }
 
     const active = session.active;
-    if (active && (await this.guide(session, active.run, text, prompt))) {
+    // While the run works, a message steers the step in progress (it resumes the same session
+    // with the message), as a coding agent would. At a decision it is feedback for that decision.
+    const steer = prompt.delivery === "steer" || !active?.permission;
+    if (active && (await this.guide(session, active.run, text, prompt, steer))) {
       return reply({ type: "steer", turnId: active.turnId });
     }
     const parked = this.unpark(session);
@@ -1519,6 +1522,21 @@ export function permissionRequest(
           behavior: "deny",
           variant: "danger",
         },
+      ],
+    };
+  }
+  if (pending.id.startsWith("check")) {
+    return {
+      id: pending.id,
+      name: "check",
+      kind: "other",
+      title: "This task needs your decision. Go on?",
+      description:
+        "Go on with the task as it is, or end the run. Reply in the chat to have the task fixed instead.",
+      detail,
+      actions: [
+        { id: "approve", label: "Go on", behavior: "allow", variant: "primary" },
+        { id: "reject", label: "End run", behavior: "deny", variant: "danger" },
       ],
     };
   }

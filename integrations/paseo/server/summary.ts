@@ -73,6 +73,7 @@ export class RunSummary {
         this.files = filePaths(event.data);
         break;
       case "validation":
+        if (event.step?.startsWith("task-")) break;
         if (!this.validating) this.checks = { passed: 0, failed: 0 };
         this.validating = true;
         if (/→ exit 0$/.test(event.message)) this.checks!.passed += 1;
@@ -177,6 +178,8 @@ export class RunSummary {
     if (kind === "failure") this.attention = { value: `${event.step}: step failed`, tone: "danger" };
     else if (kind === "budget") this.attention = { value: "run budget used up", tone: "warning" };
     else if (event.step?.startsWith("publish")) this.publish = AWAITING;
+    else if (event.step?.startsWith("check"))
+      this.attention = { value: "a task needs your decision", tone: "warning" };
     else this.plan = AWAITING;
   }
 

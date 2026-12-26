@@ -1,5 +1,7 @@
 from typing import Literal
 
+from pydantic import Field
+
 from .base import Duration, Model, RefField, Resource
 
 Approval = Literal["Required", "NotRequired", "Denied"]
@@ -21,6 +23,10 @@ class ProfileLimits(Model):
     max_repair_rounds: int = 3
     max_run_duration: Duration | None = None
     max_cloud_cost_usd: float | None = None
+    check_each_task: bool = False
+    max_plan_revisions: int = Field(default=3, ge=0)
+    max_repeated_test_runs: int = Field(default=6, ge=2)
+    max_scratch_files: int = Field(default=10, ge=1)
 
 
 class Approvals(Model):

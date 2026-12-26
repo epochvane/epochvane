@@ -73,16 +73,19 @@ class Checkpoint(Model):
 
 
 class Git:
+    async def last_checkpoint(self, workspace: Workspace) -> str:
+        try:
+            return (await self._run(workspace, "rev-parse", "--verify", CHECKPOINT_REF)).strip()
+        except GitError:
+            return workspace.base
+
     async def checkpoint(self, workspace: Workspace, message: str) -> Checkpoint | None:
         """Record the work so far as a commit on a private ref, each one building on the last,
         so a client can follow a run's changes. The branch, HEAD and what publish commits are
         untouched. Returns None when nothing changed since the previous checkpoint."""
         await self._stage(workspace)
         tree = (await self._run(workspace, "write-tree")).strip()
-        try:
-            parent = (await self._run(workspace, "rev-parse", "--verify", CHECKPOINT_REF)).strip()
-        except GitError:
-            parent = workspace.base
+        parent = await self.last_checkpoint(workspace)
         if tree == (await self._run(workspace, "rev-parse", f"{parent}^{{tree}}")).strip():
             return None
         args = ("-p", parent, "-m", message, tree)
@@ -234,9 +237,9 @@ class Git:
             return False
         return True
 
-    async def diff(self, workspace: Workspace) -> str:
+    async def diff(self, workspace: Workspace, since: str | None = None) -> str:
         await self._stage(workspace)
-        return await self._run(workspace, "diff", "--cached", workspace.base)
+        return await self._run(workspace, "diff", "--cached", since or workspace.base)
 
     async def changes(self, workspace: Workspace) -> tuple[FileChange, ...]:
         await self._stage(workspace)

@@ -212,6 +212,51 @@ spec:
 a `budget-N` gate (`pendingDecision.kind = "budget"`): approve to continue for another
 `maxRunDuration`, or reject to end the run in `Failed`.
 
+## Checking each task
+
+Checking each task is off by default. A profile opts in with `spec.limits.checkEachTask: true`.
+It suits profiles with a strong reviewer model.
+
+After each task, Epochvane runs the task's `test` in the validation sandbox. The reviewer role
+sees only the task, that task's diff and the test output. A task without a test is checked on its
+diff alone. The reviewer returns one decision:
+
+| Decision | Effect |
+| --- | --- |
+| `accept` | Go on to the next task. |
+| `fix` | The listed issues go back to the implementer for this task, up to `maxRepairRounds` per task. |
+| `revise` | The unfinished tasks, including this one, are planned again. Finished tasks are kept, up to `maxPlanRevisions` per run. |
+| `take over` | The `takeover` role finishes the task, if the profile has one. |
+| `ask` | Open a `check-N` decision: approve to go on with the task as it is, send guidance to have it fixed, reject to end the run. |
+
+An accept with a failing test counts as `fix`. When the fix rounds run out, the task is taken
+over, or you are asked.
+
+A progress watchdog interrupts a builder that loops without failing. It trips after
+`maxRepeatedTestRuns` test runs (default 6) with the same failures and no newly passing test, or
+after `maxScratchFiles` scratch files written outside the repository (default 10) without
+progress. The step is interrupted and checked early, with the repeated commands and unchanged
+failures as evidence. It counts tool events, never time, so a slow builder that makes progress is
+not interrupted. It only sees what the runtime reports, and Claude Code builders have no shell, so
+for them only file writes count.
+
+The final review still runs, in a new reviewer session. The architect never answers approvals: a
+revised plan waits for you when `approvals.plan` is `Required`, and publishing is unchanged.
+
+Each check is a `task.check` event on the task, with `data.state` one of `looping`, `accepted`,
+`fixing`, `revised`, `taken_over` or `asked`.
+
+```yaml
+kind: AgentProfile
+spec:
+  limits:
+    checkEachTask: true
+    maxRepairRounds: 2
+    maxPlanRevisions: 3
+    maxRepeatedTestRuns: 6
+    maxScratchFiles: 10
+```
+
 ## Resources
 
 | Kind | Purpose |
@@ -509,7 +554,7 @@ do not, and (in mode b) the internet does.
   `*_SECRET` and `*_PASSWORD` environment variables, are masked before an event is stored, so they
   never reach the API or the Paseo Bridge.
 - **Upgrading the worker.** Workflow changes are guarded with Temporal patches (`failure-gates`,
-  `run-budget`, `continues`, `publish-on-request`, `skip-planning`), and histories recorded before
+  `run-budget`, `continues`, `publish-on-request`, `skip-planning`, `check-each-task`), and histories recorded before
   them are replayed in the test suite, so
   runs started on older code keep replaying after an upgrade and pick up failure gates for any later
   failure. Runs

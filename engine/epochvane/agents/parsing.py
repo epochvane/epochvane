@@ -2,7 +2,7 @@ from pydantic import BaseModel, ValidationError
 
 from epochvane.resources.base import Model
 
-from .contract import Plan, PlannedTask, Review, Route
+from .contract import Plan, PlannedTask, Review, Route, TaskCheck
 
 
 class ReplyFormatError(ValueError):
@@ -32,7 +32,7 @@ def parse_json[T: BaseModel](text: str, model: type[T]) -> T:
         raise ReplyFormatError(str(error)) from error
 
 
-def parse_plan(text: str) -> Plan:
+def parse_plan(text: str, first: int = 1) -> Plan:
     reply = parse_json(text, _PlanReply)
     if not reply.tasks:
         raise ReplyFormatError("plan has no tasks")
@@ -45,9 +45,13 @@ def parse_plan(text: str) -> Plan:
             done_when=task.done_when,
             test=task.test,
         )
-        for index, task in enumerate(reply.tasks, start=1)
+        for index, task in enumerate(reply.tasks, start=first)
     )
     return Plan(summary=reply.summary, tasks=tasks)
+
+
+def parse_check(text: str) -> TaskCheck:
+    return parse_json(text, TaskCheck)
 
 
 def parse_review(text: str) -> Review:
