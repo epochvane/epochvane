@@ -70,6 +70,7 @@ BLOCKED_PLANS = "blocked-plans"
 REPEATED_REVIEWS = "repeated-reviews"
 STOP_MESSAGES = "stop-messages"
 UPDATE_FROM_BASE = "update-from-base"
+CONSUMED_GUIDANCE = "consumed-guidance"
 
 _RETRY = RetryPolicy(maximum_attempts=3)
 _AGENT_RETRY = RetryPolicy(
@@ -283,6 +284,8 @@ class AgentRunWorkflow:
                     review = await self._take_over_or_ask(step, review)
             if not review.approved:
                 return await self._enter(Phase.FAILED)
+            if workflow.patched(CONSUMED_GUIDANCE):
+                heard = max(heard, self._guided)
             if snapshot.approvals.push == "Denied":
                 return await self._enter(Phase.COMPLETED)
             if snapshot.approvals.push == "OnRequest" and workflow.patched(ON_REQUEST):
@@ -427,6 +430,8 @@ class AgentRunWorkflow:
             await self._enter(Phase.IMPLEMENTING)
             if verdict is Verdict.REVISED:
                 notes = tuple(g.text for g in self._guidance[heard:])
+                if workflow.patched(CONSUMED_GUIDANCE):
+                    self._guided = len(self._guidance)
                 task = feedback_task(self._steers(), notes, "steer")
             else:
                 self._repairs += 1
@@ -472,6 +477,8 @@ class AgentRunWorkflow:
             raise _Stopped
         await self._enter(Phase.IMPLEMENTING)
         notes = tuple(g.text for g in self._guidance[heard:])
+        if workflow.patched(CONSUMED_GUIDANCE):
+            self._guided = len(self._guidance)
         await self._implement(step, feedback_task(self._steers(), notes, "steer"))
         return await self._review_until_approved(step, step.snapshot.limits.max_repair_rounds)
 

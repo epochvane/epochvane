@@ -180,6 +180,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   repair rounds.
 
 ### Fixed
+- Guidance already used at a `repeated-N` or `repairs-N` decision is not applied again as feedback
+  at the publish decision (or for `push: OnRequest`) after the next repeated review is accepted;
+  guidance sent later still is. Guarded by a new workflow patch, `consumed-guidance`.
+- A chat message that only looks like a stop request after dropping digits or non-ASCII letters
+  (such as "cancel #12") no longer stops the run.
 - `completedTasks` counts tasks, not repair rounds, so it never exceeds `totalTasks`.
 - Epochvane Bridge: decision prompts for repairs, repeated reviews, blocked plans and
   unresolved conflicts were shown with the "Proposed plan" heading; they now name the decision.

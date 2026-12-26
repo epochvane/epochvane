@@ -577,7 +577,7 @@ do not, and (in mode b) the internet does.
   never reach the API or the Paseo Bridge.
 - **Upgrading the worker.** Workflow changes are guarded with Temporal patches (`failure-gates`,
   `run-budget`, `continues`, `publish-on-request`, `skip-planning`, `check-each-task`,
-  `update-from-base`, `blocked-plans`, `repeated-reviews`, `stop-messages`), and histories recorded
+  `update-from-base`, `blocked-plans`, `repeated-reviews`, `stop-messages`, `consumed-guidance`), and histories recorded
   before them are replayed in the test suite, so
   runs started on older code keep replaying after an upgrade and pick up failure gates for any later
   failure. Upgrade the worker before the API server and the Bridge. Runs

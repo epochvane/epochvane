@@ -32,6 +32,10 @@ def test_stop_requests(text):
         "don't stop",
         "add a stop button",
         "please stop using tabs",
+        "cancel #12",
+        "cancel 12",
+        "stop 停止",
+        "please stop, then deploy to production",
     ],
 )
 def test_not_stop_requests(text):

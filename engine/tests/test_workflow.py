@@ -509,6 +509,57 @@ async def test_guidance_on_a_repeated_review_steers_and_completes(env, make_work
     assert [r.task_id for r in status.results] == ["task-01", "repair-01", "steer-01"]
 
 
+async def test_guidance_at_a_repeated_review_then_accepting_the_next_repeats(
+    env, make_worker, snapshot_for, origin
+):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired"})
+    runtime = Scripted("reviewer", rejecting_review, repeating_review, repeating_review)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await wait_for(handle, "repeated-1")
+        await handle.signal(AgentRunWorkflow.guide, Guidance(text="Use the helper in util.py"))
+        await answer(handle, "repeated-2")
+        await answer(handle, "publish-1")
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert [r.task_id for r in status.results] == ["task-01", "repair-01", "steer-01"]
+    assert status.publication.pushed
+
+
+async def test_guidance_at_a_repeated_review_then_accepting_the_next_repeats_on_request(
+    env, make_worker, snapshot_for, origin
+):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "OnRequest"})
+    runtime = Scripted("reviewer", rejecting_review, repeating_review, repeating_review)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await wait_for(handle, "repeated-1")
+        await handle.signal(AgentRunWorkflow.guide, Guidance(text="Use the helper in util.py"))
+        await answer(handle, "repeated-2")
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert [r.task_id for r in status.results] == ["task-01", "repair-01", "steer-01"]
+    assert status.publication is None
+
+
+async def test_guidance_at_the_repairs_gate_is_not_reapplied_at_publish(
+    env, make_worker, snapshot_for, origin
+):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired"}, limits={"max_repair_rounds": 0})
+    async with make_worker(SkepticalRuntime(rejections=1)) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await wait_for(handle, "repairs-1")
+        await handle.signal(AgentRunWorkflow.guide, Guidance(text="Use the helper in util.py"))
+        await answer(handle, "publish-1")
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert [r.task_id for r in status.results] == ["task-01", "steer-01"]
+    assert status.publication.pushed
+
+
 async def test_a_repeated_review_skips_a_takeover_role(env, make_worker, snapshot_for):
     approvals = {"plan": "NotRequired", "push": "Denied"}
     base = snapshot_for(approvals=approvals)

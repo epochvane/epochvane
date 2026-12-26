@@ -1,4 +1,5 @@
 import re
+import unicodedata
 
 STOP_REPLY = "Stopping the run, as you asked."
 
@@ -10,5 +11,9 @@ _PATTERN = re.compile(
 
 
 def is_stop_request(text: str) -> bool:
-    normalized = " ".join(re.sub(r"[^a-z]", " ", text.lower()).split())
+    stripped = "".join(
+        " " if ch.isspace() or unicodedata.category(ch).startswith("P") else ch
+        for ch in text.lower()
+    )
+    normalized = " ".join(stripped.split())
     return _PATTERN.fullmatch(normalized) is not None
