@@ -987,6 +987,33 @@ test("a small change after a finished run continues it without planning", async 
   await connection.close();
 });
 
+test("an update after a finished run continues it with updateFromBase", async () => {
+  const { api, send, connection } = await started();
+  api.push("phase", "Completed");
+  await settle();
+  api.routes = [{ kind: "update", reply: "Merging main into the branch." }];
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "Resolve the conflicts with main" }] },
+    },
+  });
+  const created = api.posts.filter((post) => post.path === "/runs");
+  assert.equal(created.length, 2);
+  assert.deepEqual(created[1].body, {
+    project: "demo",
+    objective: "Resolve the conflicts with main\n\nContext: this follows an earlier request in the same conversation:\nWrite a report",
+    namespace: "epochvane",
+    continues: "run-1",
+    updateFromBase: true,
+    clientMessageId: "m2",
+  });
+  await connection.close();
+});
+
 test("larger work after a finished run continues it with a plan, reply first", async () => {
   const { api, events, send, connection } = await started();
   api.push("phase", "Completed");

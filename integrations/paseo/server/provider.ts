@@ -641,6 +641,8 @@ class Connection {
         parent.uid,
         route.kind === "change",
         clientMessageId,
+        undefined,
+        route.kind === "update",
       );
     } catch (error) {
       await this.awaitRoutingGrace(session, routing);
@@ -718,6 +720,7 @@ class Connection {
     skipPlanning = false,
     clientMessageId?: string,
     branch?: string,
+    updateFromBase = false,
   ): Promise<RunRef> {
     const body = {
       project,
@@ -727,6 +730,7 @@ class Connection {
       ...(Object.keys(models).length ? { models: { ...models } } : {}),
       ...(continues ? { continues } : {}),
       ...(skipPlanning ? { skipPlanning: true } : {}),
+      ...(updateFromBase ? { updateFromBase: true } : {}),
       ...(clientMessageId ? { clientMessageId } : {}),
       ...(branch ? { branch } : {}),
     };
