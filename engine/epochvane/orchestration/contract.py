@@ -2,6 +2,7 @@ from enum import StrEnum
 from typing import Literal
 
 from epochvane.agents import PlannedTask, Review, TaskCheck, TaskResult, Validation
+from epochvane.attachments import Attachment
 from epochvane.resolution import RunSnapshot
 from epochvane.resources.base import Model
 from epochvane.resources.project import Repository
@@ -34,6 +35,7 @@ class Guidance(Model):
     text: str
     interrupt: bool = False
     client_message_id: str | None = None
+    attachments: tuple[Attachment, ...] = ()
 
 
 class StopRequest(Model):
@@ -104,6 +106,7 @@ class StepInput(Model):
     guidance: tuple[str, ...] = ()
     resume: str | None = None
     steered: bool = False
+    attachments: tuple[Attachment, ...] = ()
 
 
 class TaskInput(StepInput):

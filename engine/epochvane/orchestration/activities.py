@@ -18,6 +18,7 @@ from epochvane.agents import (
     TaskCheck,
     TaskResult,
     Validation,
+    attachments_note,
     checker_prompt,
     continuation_prompt,
     implementer_prompt,
@@ -32,6 +33,7 @@ from epochvane.agents import (
     route_prompt,
     steered_prompt,
 )
+from epochvane.attachments import AttachmentStore, event_data, with_image_names
 from epochvane.config.secrets import EnvSecretResolver, SecretResolver
 from epochvane.events import EventKind, EventSink, Redactor, RunEvent
 from epochvane.models import GatewayError, ModelGateway, Traffic
@@ -147,7 +149,9 @@ class RunActivities:
         heartbeat_every: timedelta = timedelta(seconds=10),
         quiet_notice: timedelta = QUIET_NOTICE,
         secrets: SecretResolver | None = None,
+        attachments: AttachmentStore | None = None,
     ) -> None:
+        self._attachments = attachments
         self._secrets = secrets or EnvSecretResolver()
         self._heartbeat_every = heartbeat_every
         self._quiet_notice = quiet_notice
@@ -187,11 +191,14 @@ class RunActivities:
         )
         repository = snapshot.project.repository
         try:
-            return await self._git.continue_from(
+            workspace = await self._git.continue_from(
                 repository.url, repository.default_branch, parent, self._workspaces / snapshot.uid
             )
         except (LegacyWorkspaceError, ContinuationWorkspaceError) as error:
             raise ApplicationError(str(error), non_retryable=True) from error
+        if self._attachments is not None:
+            self._attachments.inherit(parent_uid, snapshot.uid)
+        return workspace
 
     @activity.defn(name="check_branch")
     async def check_branch(self, check: BranchCheck) -> BranchVerdict:
@@ -221,7 +228,11 @@ class RunActivities:
     @_recoverable(PLANNER)
     async def route(self, request: RouteInput) -> Route:
         prompt = route_prompt(
-            request.snapshot, request.message, request.summary, request.plan, request.files
+            request.snapshot,
+            with_image_names(request.message, request.attachments),
+            request.summary,
+            request.plan,
+            request.files,
         )
         route = await self._agent(
             request,
@@ -241,7 +252,9 @@ class RunActivities:
         await self._emit(request, "chat.reply", ROUTE_FALLBACK, PLANNER, "route")
 
     async def _store_route_message(self, request: RouteInput) -> None:
-        data = {"clientMessageId": request.client_message_id}
+        data: dict[str, Any] = {"clientMessageId": request.client_message_id}
+        if request.attachments:
+            data["attachments"] = event_data(request.attachments)
         await self._emit(request, "chat.message", request.message, step_name="route", data=data)
 
     @activity.defn(name="implement")
@@ -593,10 +606,16 @@ class RunActivities:
         async with (
             _Pulse(self._heartbeat_every, session, previous) as pulse,
             self._model_access(step, role) as (endpoint, token, traffic),
-            self._sandbox(step, role_name, step_name, token, state_key=state_key) as (
-                sandbox,
-                shell,
-            ),
+            self._sandbox(
+                step,
+                role_name,
+                step_name,
+                token,
+                state_key=state_key,
+                attachments=self._attachments.directory(step.snapshot.uid)
+                if self._attachments is not None
+                else None,
+            ) as (sandbox, shell),
         ):
             mask = Redactor().with_secrets(token) if token else Redactor()
             liveness = Liveness(traffic)
@@ -614,7 +633,9 @@ class RunActivities:
                 on_activity = relay
             request = AgentRequest(
                 role=role_name,
-                prompt=_attempt_prompt(prompt, previous, session, step),
+                prompt=self._with_attachments_note(
+                    _attempt_prompt(prompt, previous, session, step), step, role_name, role, sandbox
+                ),
                 read_only=role_name not in (IMPLEMENTER, TAKEOVER),
                 model=role.model,
                 provider=role.provider,
@@ -787,6 +808,23 @@ class RunActivities:
             )
         )
 
+    def _with_attachments_note(
+        self, prompt: str, step: StepInput, role_name: str, role: ResolvedRole, sandbox: Sandbox
+    ) -> str:
+        if self._attachments is None or sandbox.attachments is None:
+            return prompt
+        files = tuple(path.name for path in self._attachments.paths(step.snapshot.uid))
+        requested = tuple(
+            attachment.file for attachment in (*step.snapshot.attachments, *step.attachments)
+        )
+        if role_name in (IMPLEMENTER, TAKEOVER) and not role.model.vision:
+            steered = {attachment.file for attachment in step.attachments}
+            files = tuple(file for file in files if file in steered)
+        note = attachments_note(
+            role_name, sandbox.attachments, files, frozenset(requested), role.model.vision
+        )
+        return f"{prompt}\n\n{note}" if note else prompt
+
     @asynccontextmanager
     async def _sandbox(
         self,
@@ -796,6 +834,7 @@ class RunActivities:
         secret: str | None = None,
         *,
         state_key: str | None = None,
+        attachments: Path | None = None,
     ) -> AsyncIterator[tuple[Sandbox, Shell]]:
         role = step.snapshot.roles[role_name]
         state = (
@@ -810,6 +849,7 @@ class RunActivities:
             workspace=step.workspace.path,
             read_only_paths=(step.workspace.git_dir,),
             state_path=str(state) if state else None,
+            attachments_path=str(attachments) if attachments else None,
         )
         sandbox = await self._sandboxes.claim(request)
         try:
