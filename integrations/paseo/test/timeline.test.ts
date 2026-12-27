@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { RunEvent } from "../shared/epochvane";
-import { timelineItem } from "../server/timeline";
+import { FOLLOW_UP, timelineItem, withImageNote } from "../server/timeline";
 
 function event(
   kind: string,
@@ -82,6 +82,105 @@ test("guidance still shows as a user message keyed by its client message id", ()
   assert.deepEqual(
     timelineItem(event("guidance", "Be brief", { data: { clientMessageId: "m2" } })),
     { type: "user_message", id: "guidance-m2", text: "Be brief" },
+  );
+});
+
+function attachments(count: number): Record<string, unknown> {
+  const names = ["image-1.png", "image-2.jpg", "image-3.webp", "image-4.gif"];
+  return {
+    attachments: Array.from({ length: count }, (_, index) => ({
+      name: names[index],
+      mimeType: ["image/png", "image/jpeg", "image/webp", "image/gif"][index],
+      size: 100 + index,
+    })),
+  };
+}
+
+test("withImageNote leaves text alone for no images and notes the count otherwise", () => {
+  assert.equal(withImageNote("Fix it", 0), "Fix it");
+  assert.equal(withImageNote("Fix it", 1), "Fix it\n\n_1 image attached_");
+  assert.equal(withImageNote("Fix it", 2), "Fix it\n\n_2 images attached_");
+});
+
+test("a request shows how many images were attached", () => {
+  assert.deepEqual(timelineItem(event("request", "Improve this page", { data: attachments(1) })), {
+    type: "user_message",
+    id: "request-r",
+    text: "Improve this page\n\n_1 image attached_",
+  });
+  assert.deepEqual(timelineItem(event("request", "Improve this page", { data: attachments(2) })), {
+    type: "user_message",
+    id: "request-r",
+    text: "Improve this page\n\n_2 images attached_",
+  });
+  assert.deepEqual(timelineItem(event("request", "Improve this page")), {
+    type: "user_message",
+    id: "request-r",
+    text: "Improve this page",
+  });
+});
+
+test("a request with a follow-up notes images after the split", () => {
+  assert.deepEqual(
+    timelineItem(
+      event("request", `Improve this page${FOLLOW_UP}the earlier request`, {
+        data: attachments(1),
+      }),
+    ),
+    {
+      type: "user_message",
+      id: "request-r",
+      text: "Improve this page\n\n_1 image attached_",
+    },
+  );
+});
+
+test("guidance shows how many images were attached", () => {
+  assert.deepEqual(
+    timelineItem(event("guidance", "Use this layout", { data: attachments(1) })),
+    { type: "user_message", id: "guidance-r-1", text: "Use this layout\n\n_1 image attached_" },
+  );
+  assert.deepEqual(
+    timelineItem(event("guidance", "Use this layout", { data: attachments(2) })),
+    { type: "user_message", id: "guidance-r-1", text: "Use this layout\n\n_2 images attached_" },
+  );
+  assert.deepEqual(timelineItem(event("guidance", "Use this layout")), {
+    type: "user_message",
+    id: "guidance-r-1",
+    text: "Use this layout",
+  });
+});
+
+test("a chat message shows how many images were attached", () => {
+  assert.deepEqual(
+    timelineItem(
+      event("chat.message", "Match this design", {
+        step: "route",
+        data: { ...attachments(1), clientMessageId: "m2" },
+      }),
+    ),
+    { type: "user_message", id: "guidance-m2", text: "Match this design\n\n_1 image attached_" },
+  );
+  assert.deepEqual(
+    timelineItem(
+      event("chat.message", "Match this design", {
+        step: "route",
+        data: { ...attachments(2), clientMessageId: "m2" },
+      }),
+    ),
+    { type: "user_message", id: "guidance-m2", text: "Match this design\n\n_2 images attached_" },
+  );
+  assert.deepEqual(timelineItem(event("chat.message", "Match this design", { step: "route" })), {
+    type: "user_message",
+    id: "guidance-r-1",
+    text: "Match this design",
+  });
+});
+
+test("attachments that are not an array do not add a note", () => {
+  assert.deepEqual(
+    timelineItem(event("guidance", "Be brief", { data: { attachments: "image-1.png" } })),
+    { type: "user_message", id: "guidance-r-1", text: "Be brief" },
   );
 });
 
