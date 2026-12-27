@@ -1,6 +1,7 @@
 import hashlib
 from datetime import timedelta
 
+from epochvane.attachments import Attachment
 from epochvane.resources.base import Model
 from epochvane.resources.models import AgentModelSpec, ModelProviderSpec
 from epochvane.resources.profile import Approvals, ProfileLimits
@@ -63,6 +64,7 @@ class Continuation(Model):
     branch: str
     base: str
     keeps_checkpoints: bool = False
+    has_images: bool = False
 
 
 class RunSnapshot(Model):
@@ -77,6 +79,7 @@ class RunSnapshot(Model):
     limits: ProfileLimits
     roles: dict[str, ResolvedRole]
     continuation: Continuation | None = None
+    attachments: tuple[Attachment, ...] = ()
 
     @property
     def digest(self) -> str:

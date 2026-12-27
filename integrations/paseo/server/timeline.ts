@@ -13,6 +13,15 @@ const PHASE_NOTES: Record<string, string> = {
 
 export const FOLLOW_UP = "\n\nContext: this follows an earlier request in the same conversation:\n";
 
+export function withImageNote(text: string, count: number): string {
+  if (count <= 0) return text;
+  return `${text}\n\n_${count} ${count === 1 ? "image" : "images"} attached_`;
+}
+
+function attachmentCount(event: RunEvent): number {
+  return Array.isArray(event.data.attachments) ? event.data.attachments.length : 0;
+}
+
 export function timelineItem(event: RunEvent): ProviderTimelineItem | null {
   if (event.step === "route" && event.kind.startsWith("agent.")) return null;
   const id = `${event.run}-${event.seq}`;
@@ -21,13 +30,17 @@ export function timelineItem(event: RunEvent): ProviderTimelineItem | null {
       return {
         type: "user_message",
         id: requestId(event.run),
-        text: event.message.split(FOLLOW_UP)[0],
+        text: withImageNote(event.message.split(FOLLOW_UP)[0], attachmentCount(event)),
       };
     case "guidance":
     case "chat.message": {
       const clientMessageId = event.data.clientMessageId;
       const key = typeof clientMessageId === "string" ? clientMessageId : id;
-      return { type: "user_message", id: guidanceId(key), text: event.message };
+      return {
+        type: "user_message",
+        id: guidanceId(key),
+        text: withImageNote(event.message, attachmentCount(event)),
+      };
     }
     case "closing":
     case "chat.reply":

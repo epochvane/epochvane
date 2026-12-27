@@ -79,6 +79,7 @@ class ClaudeCodeRuntime:
             tools,
             "--disallowedTools",
             DENIED,
+            *(["--add-dir", sandbox.attachments] if sandbox.attachments else []),
             "--setting-sources",
             "user",
             "--strict-mcp-config",

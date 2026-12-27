@@ -15,6 +15,7 @@ from temporalio.client import (
 from temporalio.service import RPCError
 
 from epochvane.agents import Route
+from epochvane.attachments import Attachment, AttachmentError, AttachmentStore, AttachmentUpload
 from epochvane.config import ConfigurationProvider, ResourceNotFound
 from epochvane.events import JsonlEventStore, RunEvent
 from epochvane.orchestration import (
@@ -67,6 +68,7 @@ class RunRequest(Model):
     update_from_base: bool = False
     client_message_id: str | None = None
     namespace: str = "epochvane"
+    attachments: tuple[AttachmentUpload, ...] = ()
 
 
 class RunSummary(Model):
@@ -97,6 +99,7 @@ class RouteRequest(Model):
     plan: str = ""
     files: tuple[str, ...] = ()
     client_message_id: str | None = None
+    attachments: tuple[AttachmentUpload, ...] = ()
 
 
 class RouteReply(Route):
@@ -107,6 +110,7 @@ class MessageRequest(Model):
     text: str = Field(min_length=1)
     interrupt: bool = False
     client_message_id: str | None = None
+    attachments: tuple[AttachmentUpload, ...] = ()
 
 
 class ProjectSummary(Model):
@@ -135,8 +139,23 @@ def create_app(
     config: ConfigurationProvider,
     events: JsonlEventStore,
     task_queue: str | None = None,
+    attachments: AttachmentStore | None = None,
 ) -> FastAPI:
     app = FastAPI(title="Epochvane")
+
+    async def _store(run: str, uploads: tuple[AttachmentUpload, ...]) -> tuple[Attachment, ...]:
+        if not uploads:
+            return ()
+        if attachments is None:
+            raise HTTPException(422, "This server is not set up to store images.")
+        try:
+            return await asyncio.to_thread(attachments.save, run, uploads)
+        except AttachmentError as error:
+            raise HTTPException(422, str(error)) from error
+
+    def _discard(run: str) -> None:
+        if attachments is not None:
+            attachments.discard(run)
 
     @app.get("/projects")
     async def projects() -> list[ProjectSummary]:
@@ -198,16 +217,23 @@ def create_app(
             snapshot = RunResolver(config.load()).resolve(run, request.models)
         except ResolutionError as error:
             raise HTTPException(422, str(error)) from error
+        stored = await _store(uid, request.attachments)
+        if stored:
+            snapshot = snapshot.model_copy(update={"attachments": stored})
         kwargs = {"task_queue": task_queue} if task_queue else {}
         try:
             await start_run(client, snapshot, **kwargs)
         except ParentStillRunning as error:
+            _discard(uid)
             raise HTTPException(409, str(error)) from error
         except ContinuationError as error:
+            _discard(uid)
             raise HTTPException(422, str(error)) from error
         except BranchRefused as error:
+            _discard(uid)
             raise HTTPException(422, str(error)) from error
         except BranchCheckFailed as error:
+            _discard(uid)
             raise HTTPException(502, str(error)) from error
         except RPCError as error:
             raise HTTPException(503, f"the workflow service is unavailable: {error}") from error
@@ -222,11 +248,9 @@ def create_app(
 
     @app.get("/runs")
     async def runs(limit: int = 25) -> list[RunSummary]:
-        summaries = []
         query = "WorkflowType='AgentRunWorkflow'"
-        async for execution in client.list_workflows(query, limit=limit):
-            summaries.append(await _summary(execution))
-        return summaries
+        executions = [execution async for execution in client.list_workflows(query, limit=limit)]
+        return list(await asyncio.gather(*(_summary(execution) for execution in executions)))
 
     @app.get("/runs/{namespace}/{uid}")
     async def run(namespace: str, uid: str) -> RunStatus:
@@ -247,6 +271,7 @@ def create_app(
 
     @app.post("/chats/route")
     async def route(body: RouteRequest) -> RouteReply:
+        stored = await _store(body.run, body.attachments)
         kwargs = {"task_queue": task_queue} if task_queue else {}
         try:
             route = await route_message(
@@ -258,6 +283,7 @@ def create_app(
                 plan=body.plan,
                 files=body.files,
                 client_message_id=body.client_message_id,
+                attachments=stored,
                 **kwargs,
             )
         except (RoutingFailed, WorkspaceGone) as error:
@@ -284,9 +310,13 @@ def create_app(
 
     @app.post("/runs/{namespace}/{uid}/messages", status_code=202)
     async def message(namespace: str, uid: str, body: MessageRequest) -> None:
+        stored = await _store(uid, body.attachments)
         handle = client.get_workflow_handle(_workflow_id(namespace, uid))
         guidance = Guidance(
-            text=body.text, interrupt=body.interrupt, client_message_id=body.client_message_id
+            text=body.text,
+            interrupt=body.interrupt,
+            client_message_id=body.client_message_id,
+            attachments=stored,
         )
         await _signal(handle.signal(AgentRunWorkflow.guide, guidance))
 
@@ -302,10 +332,10 @@ def create_app(
         source = events.follow(uid, after) if follow else _iterate(events.read(uid, after))
         return StreamingResponse(_sse(source), media_type="text/event-stream")
 
-    async def _status(workflow_id: str, timeout: float | None = None) -> RunStatus | None:
+    async def _status(workflow_id: str, timeout: float = 5) -> RunStatus | None:
         try:
             query = client.get_workflow_handle(workflow_id).query(AgentRunWorkflow.status)
-            return await asyncio.wait_for(query, timeout) if timeout else await query
+            return await asyncio.wait_for(query, timeout)
         except (RPCError, WorkflowQueryFailedError, TimeoutError):
             return None
 
@@ -328,7 +358,7 @@ def create_app(
         _, namespace, uid = execution.id.split("/", 2)
         memo = await execution.memo()
         status = (
-            await _status(execution.id)
+            await _status(execution.id, timeout=2)
             if execution.status
             in (WorkflowExecutionStatus.RUNNING, WorkflowExecutionStatus.CONTINUED_AS_NEW)
             else await _finished_status(execution)

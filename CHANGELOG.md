@@ -7,6 +7,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 ### Added
+- Image attachments: a run request, a follow-up or a steering message can carry images
+  (`attachments` on `POST /runs`, `POST /chats/route` and `POST /runs/{ns}/{uid}/messages`,
+  and `--attach <file>` on `epochvane run` and `epochvane guide`). Accepted types are PNG,
+  JPEG, WebP and GIF, at most 8 per request and 10 MB each after decoding; others are
+  refused with `422` and a sentence. Images are stored in `<events>/attachments/<run uid>/`,
+  outside the repository, never committed or published, and a continuing run gets a copy of
+  its parent's images. Role sandboxes mount them read-only at `/attachments` (validation
+  sandboxes do not). The planner, the per-task check, the reviewer and the chat router are
+  told the paths, and the planner writes what each task needs from an image into the task's
+  instructions. `AgentModel` accepts `spec.vision` (default `false`); a builder sees the
+  paths only when its model has vision, or when steering carried the image, and a request
+  with images, and a continuing run whose parent had images, is always planned when the
+  builder's model has no vision, even with `skipPlanning` and no new image. Events record
+  each image's name, type and size, never its data. Guarded by new workflow patches,
+  `attachments` and `inherited-images`, so runs without images replay unchanged.
+- Epochvane Bridge: `prompt.image` is declared, and image parts on a first message, a
+  follow-up or a steering message are sent as attachments. The chat shows `1 image attached`;
+  when an image is refused, the message is not sent, its text stays in the chat with the
+  reason, and a run in progress goes on.
 - Per-task checks, off by default: a profile opts in with `spec.limits.checkEachTask: true`, and
   after each task the task's `test` runs in the validation sandbox and the reviewer role checks
   the task on its diff and test output alone. The reviewer returns one of five decisions:

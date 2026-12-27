@@ -26,8 +26,16 @@ with workflow.unsafe.imports_passed_through():
         resolve_conflicts_task,
         takeover_task,
     )
+    from epochvane.attachments import event_data, with_image_names
     from epochvane.events import EventKind, RunEvent
-    from epochvane.resolution import IMPLEMENTER, PLANNER, REVIEWER, TAKEOVER, RunSnapshot
+    from epochvane.resolution import (
+        IMPLEMENTER,
+        PLANNER,
+        REVIEWER,
+        TAKEOVER,
+        ResolvedRole,
+        RunSnapshot,
+    )
     from epochvane.resources.profile import Approval
     from epochvane.runtimes import FailureKind
     from epochvane.scm import BaseMerge, Workspace
@@ -71,6 +79,8 @@ REPEATED_REVIEWS = "repeated-reviews"
 STOP_MESSAGES = "stop-messages"
 UPDATE_FROM_BASE = "update-from-base"
 CONSUMED_GUIDANCE = "consumed-guidance"
+ATTACHMENTS = "attachments"
+INHERITED_IMAGES = "inherited-images"
 
 _RETRY = RetryPolicy(maximum_attempts=3)
 _AGENT_RETRY = RetryPolicy(
@@ -136,6 +146,8 @@ class AgentRunWorkflow:
             if snapshot.run.client_message_id
             else None
         )
+        if snapshot.attachments and workflow.patched(ATTACHMENTS):
+            data = {**(data or {}), "attachments": event_data(snapshot.attachments)}
         await self._emit("request", snapshot.run.objective, data=data)
         try:
             status = await self._execute(snapshot)
@@ -158,9 +170,22 @@ class AgentRunWorkflow:
             await self._emit("chat.reply", STOP_REPLY, step="stop")
             self._stopped = True
             return
-        self._guidance.append(guidance)
+        has_images = bool(guidance.attachments) and workflow.patched(ATTACHMENTS)
+        if has_images:
+            self._guidance.append(
+                guidance.model_copy(
+                    update={"text": with_image_names(guidance.text, guidance.attachments)}
+                )
+            )
+        else:
+            self._guidance.append(guidance)
         self._interrupted |= guidance.interrupt
-        data = {"clientMessageId": guidance.client_message_id, "interrupt": guidance.interrupt}
+        data: dict[str, Any] = {
+            "clientMessageId": guidance.client_message_id,
+            "interrupt": guidance.interrupt,
+        }
+        if has_images:
+            data["attachments"] = event_data(guidance.attachments)
         await self._emit("guidance", guidance.text, data=data)
 
     @workflow.signal
@@ -338,10 +363,38 @@ class AgentRunWorkflow:
         await self._emit("closing", closing.message, data={"files": files})
         return await self._enter(Phase.COMPLETED)
 
+    def _needs_planning_for_images(self, snapshot: RunSnapshot) -> bool:
+        inherited = (
+            snapshot.continuation is not None
+            and snapshot.continuation.has_images
+            and workflow.patched(INHERITED_IMAGES)
+        )
+        if not snapshot.attachments and not inherited:
+            return False
+        if not workflow.patched(ATTACHMENTS):
+            return False
+        if IMPLEMENTER not in snapshot.roles:
+            return True
+        return not all(
+            self._role_sees_images(snapshot.roles[name])
+            for name in (IMPLEMENTER, TAKEOVER)
+            if name in snapshot.roles
+        )
+
+    def _role_sees_images(self, role: ResolvedRole) -> bool:
+        if role.fallback is not None and role.fallback not in role.permitted_models:
+            return False
+        candidates = [role, *(role.using(name) for name in role.permitted_models)]
+        return all(candidate.model.vision for candidate in candidates)
+
     async def _agree_plan(self, step: StepInput) -> Plan | None:
         snapshot = step.snapshot
         direct = snapshot.run.skip_planning and snapshot.approvals.plan == "NotRequired"
-        if direct and workflow.patched(SKIP_PLANNING):
+        if (
+            direct
+            and not self._needs_planning_for_images(snapshot)
+            and workflow.patched(SKIP_PLANNING)
+        ):
             plan = direct_plan(snapshot.run.objective)
             self._update(plan_revision=1, total_tasks=len(plan.tasks))
             return plan
@@ -733,7 +786,12 @@ class AgentRunWorkflow:
             guidance = tuple(g.text for g in self._guidance)
             if steered:
                 self._guided = len(guidance)
-            guided = arg.model_copy(update={"guidance": guidance, "steered": steered})
+            attachments = tuple(
+                attachment for item in self._guidance for attachment in item.attachments
+            )
+            guided = arg.model_copy(
+                update={"guidance": guidance, "steered": steered, "attachments": attachments}
+            )
             handle = workflow.start_activity(
                 name,
                 guided,

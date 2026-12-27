@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import shutil
 import uuid
 from datetime import UTC, datetime
@@ -13,6 +14,7 @@ from temporalio.testing import WorkflowEnvironment
 
 from epochvane.api import create_app
 from epochvane.api.app import _sse
+from epochvane.attachments import AttachmentStore
 from epochvane.config import EnvSecretResolver, YamlConfigurationProvider
 from epochvane.events import JsonlEventStore, RunEvent
 from epochvane.models import ModelProxy
@@ -37,14 +39,22 @@ async def env():
 async def api(env, config_dir, tmp_path):
     queue = f"test-{uuid.uuid4()}"
     events = JsonlEventStore(tmp_path / "events")
+    store = AttachmentStore(tmp_path / "attachments")
     activities = RunActivities(
         runtimes={"scripted": ScriptedRuntime()},
         sandboxes=LocalSandboxProvider(),
         workspaces=tmp_path / "workspaces",
         events=events,
         gateway=ModelProxy(EnvSecretResolver({}), "http://proxy"),
+        attachments=store,
     )
-    app = create_app(env.client, YamlConfigurationProvider(config_dir), events, task_queue=queue)
+    app = create_app(
+        env.client,
+        YamlConfigurationProvider(config_dir),
+        events,
+        task_queue=queue,
+        attachments=store,
+    )
     async with build_worker(env.client, activities, task_queue=queue):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://api") as client:
@@ -58,6 +68,14 @@ async def pending_decision(api, path: str) -> str:
             return status["pendingDecision"]["id"]
         await asyncio.sleep(0.1)
     raise AssertionError("no pending decision")
+
+
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"pixels"
+PNG_DATA = base64.b64encode(PNG_BYTES).decode()
+
+
+def _png(name: str = "screenshot.png", mime_type: str = "image/png", data: str = PNG_DATA) -> dict:
+    return {"name": name, "mimeType": mime_type, "data": data}
 
 
 async def test_lists_projects_with_repositories(api):
@@ -350,3 +368,123 @@ async def test_branch_with_continues_is_refused(api):
         },
     )
     assert response.status_code == 422
+
+
+async def test_starting_with_an_image_stores_it_and_reports_it_without_its_data(api, tmp_path):
+    created = await api.post(
+        "/runs",
+        json={"project": "platform-ops", "objective": "Do it", "attachments": [_png()]},
+    )
+    assert created.status_code == 201, created.text
+    run = created.json()
+    path = f"/runs/{run['namespace']}/{run['uid']}"
+    assert await pending_decision(api, path) == "plan-1"
+
+    files = list((tmp_path / "attachments" / run["uid"]).iterdir())
+    assert len(files) == 1
+    assert files[0].read_bytes() == PNG_BYTES
+
+    replay = (await api.get(f"{path}/events", params={"follow": False})).text
+    assert "event: request\n" in replay
+    assert '"name":"screenshot.png"' in replay
+    assert '"mimeType":"image/png"' in replay
+    assert f'"size":{len(PNG_BYTES)}' in replay
+    assert PNG_DATA not in replay
+    assert (await api.post(f"{path}/stop")).status_code == 202
+    await wait_for_phase(api, path, "Stopped")
+
+
+async def test_starting_with_a_bad_image_is_refused_without_a_new_run(api):
+    before = {r["uid"] for r in (await api.get("/runs")).json()}
+    oversized = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"x" * (10 * 1024 * 1024 + 1 - 8)).decode()
+    cases = [
+        ([_png(mime_type="image/svg+xml")], "image/svg+xml"),
+        ([_png() for _ in range(9)], "at most 8 images"),
+        ([_png(name="huge.png", data=oversized)], "at most 10 MB"),
+    ]
+    for attachments, phrase in cases:
+        response = await api.post(
+            "/runs",
+            json={"project": "platform-ops", "objective": "Do it", "attachments": attachments},
+        )
+        assert response.status_code == 422, response.text
+        detail = response.json()["detail"]
+        assert isinstance(detail, str)
+        assert phrase in detail
+        assert {r["uid"] for r in (await api.get("/runs")).json()} == before
+
+
+async def test_a_message_with_an_image_is_accepted_and_a_bad_one_goes_on(api):
+    run = (await api.post("/runs", json={"project": "platform-ops", "objective": "Do it"})).json()
+    path = f"/runs/{run['namespace']}/{run['uid']}"
+    assert await pending_decision(api, path) == "plan-1"
+
+    bad = await api.post(
+        f"{path}/messages",
+        json={"text": "Use this", "attachments": [_png(mime_type="image/svg+xml")]},
+    )
+    assert bad.status_code == 422
+    assert isinstance(bad.json()["detail"], str)
+    assert "only PNG, JPEG, WebP and GIF" in bad.json()["detail"]
+    assert await pending_decision(api, path) == "plan-1"
+
+    good = await api.post(
+        f"{path}/messages",
+        json={"text": "Use this", "attachments": [_png()]},
+    )
+    assert good.status_code == 202, good.text
+    assert await pending_decision(api, path) == "plan-2"
+    assert (await api.post(f"{path}/stop")).status_code == 202
+    await wait_for_phase(api, path, "Stopped")
+
+    replay = (await api.get(f"{path}/events", params={"follow": False})).text
+    assert "event: guidance\n" in replay
+    assert '"name":"screenshot.png"' in replay
+    assert '"mimeType":"image/png"' in replay
+    assert f'"size":{len(PNG_BYTES)}' in replay
+    assert PNG_DATA not in replay
+
+
+async def test_a_continuing_run_keeps_the_parent_image(api, tmp_path):
+    parent = (
+        await api.post(
+            "/runs",
+            json={"project": "platform-ops", "objective": "Do it", "attachments": [_png()]},
+        )
+    ).json()
+    path = f"/runs/{parent['namespace']}/{parent['uid']}"
+    assert await pending_decision(api, path) == "plan-1"
+    assert (await api.post(f"{path}/stop")).status_code == 202
+    await wait_for_phase(api, path, "Stopped")
+
+    created = await api.post(
+        "/runs",
+        json={"project": "platform-ops", "objective": "Do more", "continues": parent["uid"]},
+    )
+    assert created.status_code == 201, created.text
+    child = created.json()
+    child_path = f"/runs/{child['namespace']}/{child['uid']}"
+    assert await pending_decision(api, child_path) == "plan-1"
+
+    parent_files = sorted(p.name for p in (tmp_path / "attachments" / parent["uid"]).iterdir())
+    child_files = sorted(p.name for p in (tmp_path / "attachments" / child["uid"]).iterdir())
+    assert child_files == parent_files
+    assert (tmp_path / "attachments" / child["uid"] / child_files[0]).read_bytes() == PNG_BYTES
+    assert (await api.post(f"{child_path}/stop")).status_code == 202
+    await wait_for_phase(api, child_path, "Stopped")
+
+
+async def test_a_refused_start_with_an_image_leaves_no_directory(api, tmp_path):
+    response = await api.post(
+        "/runs",
+        json={
+            "project": "platform-ops",
+            "objective": "Do it",
+            "continues": "absent",
+            "attachments": [_png()],
+        },
+    )
+    assert response.status_code == 422
+    assert "no run with that id exists" in response.text
+    root = tmp_path / "attachments"
+    assert not root.exists() or not list(root.iterdir())

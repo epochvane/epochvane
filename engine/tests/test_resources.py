@@ -21,6 +21,16 @@ def test_parses_kind_by_discriminator():
     assert resource.key == ("AgentModel", "default", "coder")
 
 
+def test_model_vision_defaults_to_false_and_can_be_set():
+    base = {
+        "kind": "AgentModel",
+        "metadata": {"name": "coder"},
+        "spec": {"providerRef": "gateway", "model": "coder"},
+    }
+    assert parse_resource(base).spec.vision is False
+    assert parse_resource({**base, "spec": {**base["spec"], "vision": True}}).spec.vision is True
+
+
 def test_parses_durations():
     profile = parse_resource(
         {

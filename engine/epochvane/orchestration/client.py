@@ -3,6 +3,7 @@ from datetime import timedelta
 
 from temporalio.client import (
     Client,
+    WorkflowExecution,
     WorkflowExecutionDescription,
     WorkflowExecutionStatus,
     WorkflowFailureError,
@@ -16,7 +17,7 @@ from temporalio.service import RPCError, RPCStatusCode
 from epochvane.resolution import Continuation, RunSnapshot
 
 from .branches import BranchCheckWorkflow
-from .contract import BranchCheck
+from .contract import BranchCheck, Guidance, RouteInput
 from .workflow import AgentRunWorkflow
 
 TASK_QUEUE = "epochvane-engine"
@@ -141,6 +142,9 @@ async def _with_parent(client: Client, snapshot: RunSnapshot) -> RunSnapshot:
                 branch=branch,
                 base=base,
                 keeps_checkpoints=memo.get("keepsCheckpoints") is True,
+                has_images=await _parent_has_images(
+                    client, description, snapshot, parent_uid, existing
+                ),
             )
         }
     )
@@ -155,6 +159,81 @@ async def _parent_base(
         f"cannot continue {parent_uid}: the run's base commit is unknown; start a fresh run "
         "from its published branch instead"
     )
+
+
+async def _parent_has_images(
+    client: Client,
+    description: WorkflowExecutionDescription,
+    snapshot: RunSnapshot,
+    parent_uid: str,
+    existing: Continuation | None,
+) -> bool:
+    if existing is not None and existing.has_images:
+        return True
+    try:
+        if await _run_history_has_images(client, description):
+            return True
+        return await _routed_history_has_images(client, snapshot.namespace, parent_uid)
+    except Exception:
+        return True
+
+
+async def _run_history_has_images(
+    client: Client, description: WorkflowExecutionDescription
+) -> bool:
+    async for event in client.get_workflow_handle(description.id).fetch_history_events(
+        page_size=1000
+    ):
+        kind = event.WhichOneof("attributes")
+        if kind == "workflow_execution_started_event_attributes":
+            decoded = await client.data_converter.decode(
+                event.workflow_execution_started_event_attributes.input.payloads,
+                [RunSnapshot],
+            )
+            if decoded and (
+                decoded[0].attachments
+                or (decoded[0].continuation is not None and decoded[0].continuation.has_images)
+            ):
+                return True
+        elif kind == "workflow_execution_signaled_event_attributes":
+            signaled = event.workflow_execution_signaled_event_attributes
+            if signaled.signal_name != "guide":
+                continue
+            decoded = await client.data_converter.decode(signaled.input.payloads, [Guidance])
+            if decoded and decoded[0].attachments:
+                return True
+    return False
+
+
+async def _routed_history_has_images(client: Client, namespace: str, parent_uid: str) -> bool:
+    prefix = f"epochvane-route/{namespace}/{parent_uid}/"
+    try:
+        return await _scan_route_executions(
+            client, f"WorkflowId STARTS_WITH '{prefix}' AND WorkflowType='RouteWorkflow'", prefix
+        )
+    except Exception:
+        return await _scan_route_executions(client, "WorkflowType='RouteWorkflow'", prefix)
+
+
+async def _scan_route_executions(client: Client, query: str, prefix: str) -> bool:
+    async for execution in client.list_workflows(query):
+        if not execution.id.startswith(prefix):
+            continue
+        if await _route_history_has_images(client, execution):
+            return True
+    return False
+
+
+async def _route_history_has_images(client: Client, execution: WorkflowExecution) -> bool:
+    handle = client.get_workflow_handle(execution.id, run_id=execution.run_id)
+    async for event in handle.fetch_history_events(page_size=1):
+        if event.WhichOneof("attributes") != "workflow_execution_started_event_attributes":
+            return False
+        decoded = await client.data_converter.decode(
+            event.workflow_execution_started_event_attributes.input.payloads, [RouteInput]
+        )
+        return bool(decoded and decoded[0].attachments)
+    return False
 
 
 async def _parent_base_commit(

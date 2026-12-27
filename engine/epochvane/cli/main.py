@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import mimetypes
 import os
 import uuid
 from collections import Counter
@@ -11,6 +13,7 @@ import uvicorn
 from pydantic import ValidationError
 
 from epochvane.api import create_app
+from epochvane.attachments import Attachment, AttachmentError, AttachmentStore, AttachmentUpload
 from epochvane.config import EnvSecretResolver, YamlConfigurationProvider
 from epochvane.events import JsonlEventStore, Redactor
 from epochvane.models import ModelProxy
@@ -51,6 +54,15 @@ BranchOption = Annotated[
 AddressOption = Annotated[str, typer.Option(envvar="TEMPORAL_ADDRESS")]
 NamespaceOption = Annotated[str, typer.Option(envvar="TEMPORAL_NAMESPACE")]
 EventsOption = Annotated[Path, typer.Option(envvar="EPOCHVANE_EVENTS")]
+AttachOption = Annotated[
+    list[Path] | None,
+    typer.Option(
+        "--attach",
+        exists=True,
+        dir_okay=False,
+        help="Attach a PNG, JPEG, WebP or GIF image (repeatable)",
+    ),
+]
 DEFAULT_EVENTS = Path(".epochvane/events")
 
 
@@ -83,13 +95,19 @@ def run(
     branch: BranchOption = None,
     address: AddressOption = "localhost:7233",
     namespace: NamespaceOption = "default",
+    attach: AttachOption = None,
+    events: EventsOption = DEFAULT_EVENTS,
 ) -> None:
     snapshot = _snapshot(run_file, config, model, branch)
+    stored = _attach(events, snapshot.uid, attach)
+    if stored:
+        snapshot = snapshot.model_copy(update={"attachments": stored})
 
     async def start() -> None:
         try:
             handle = await start_run(await connect(address, namespace), snapshot)
         except (ContinuationError, BranchError) as error:
+            _attachments(events).discard(snapshot.uid)
             raise typer.BadParameter(str(error)) from error
         typer.echo(handle.id)
 
@@ -139,11 +157,15 @@ def guide(
     interrupt: Annotated[bool, typer.Option(help="Restart the running step now")] = False,
     address: AddressOption = "localhost:7233",
     namespace: NamespaceOption = "default",
+    attach: AttachOption = None,
+    events: EventsOption = DEFAULT_EVENTS,
 ) -> None:
+    stored = _attach(events, workflow_id.rsplit("/", 1)[-1], attach)
+
     async def signal() -> None:
         client = await connect(address, namespace)
         await client.get_workflow_handle(workflow_id).signal(
-            AgentRunWorkflow.guide, Guidance(text=text, interrupt=interrupt)
+            AgentRunWorkflow.guide, Guidance(text=text, interrupt=interrupt, attachments=stored)
         )
 
     asyncio.run(signal())
@@ -211,6 +233,7 @@ def worker(
         workspaces=workspaces.resolve(),
         events=JsonlEventStore(events.resolve(), redactor=environment_redactor()),
         gateway=proxy,
+        attachments=_attachments(events),
     )
 
     async def serve() -> None:
@@ -236,6 +259,7 @@ def serve(
             await connect(address, namespace),
             YamlConfigurationProvider(*config),
             JsonlEventStore(events.resolve()),
+            attachments=_attachments(events),
         )
         await uvicorn.Server(uvicorn.Config(api, host=host, port=port)).serve()
 
@@ -264,6 +288,28 @@ def logs(
             show(event)
 
     asyncio.run(tail())
+
+
+def _attachments(events: Path) -> AttachmentStore:
+    return AttachmentStore(events.resolve() / "attachments")
+
+
+def _attach(events: Path, run: str, files: list[Path] | None) -> tuple[Attachment, ...]:
+    if not files:
+        return ()
+    mimetypes.add_type("image/webp", ".webp")
+    uploads = [
+        AttachmentUpload(
+            name=path.name,
+            mime_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+            data=base64.b64encode(path.read_bytes()).decode(),
+        )
+        for path in files
+    ]
+    try:
+        return _attachments(events).save(run, uploads)
+    except AttachmentError as error:
+        raise typer.BadParameter(str(error), param_hint="--attach") from error
 
 
 def _listen_address(value: str) -> tuple[str, int]:

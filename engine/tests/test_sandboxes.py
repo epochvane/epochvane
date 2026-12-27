@@ -70,6 +70,36 @@ def test_docker_mounts_agent_state_writable_and_apart_from_the_workspace(tmp_pat
     assert args[args.index(mount) - 1] == "--volume"
 
 
+def test_docker_mounts_attachments_read_only(tmp_path):
+    attachments = tmp_path / "attachments"
+    with_attachments = request(tmp_path).model_copy(update={"attachments_path": str(attachments)})
+    args = DockerSandboxProvider(IMAGE).run_args("epochvane-x", with_attachments)
+    mount = f"{attachments}:/attachments:ro"
+    assert args[args.index(mount) - 1] == "--volume"
+
+
+def test_docker_run_args_omit_attachments_when_unset(tmp_path):
+    args = DockerSandboxProvider(IMAGE).run_args("epochvane-x", request(tmp_path))
+    assert not any("/attachments" in arg for arg in args)
+
+
+async def test_local_sandboxes_expose_the_attachments_path(tmp_path):
+    attachments = tmp_path / "attachments"
+    with_attachments = request(tmp_path).model_copy(update={"attachments_path": str(attachments)})
+    sandbox = await LocalSandboxProvider().claim(with_attachments)
+    assert sandbox.attachments == str(attachments)
+
+
+async def test_docker_claim_exposes_attachments_path(tmp_path):
+    docker, _log = _recording_docker(tmp_path)
+    attachments = tmp_path / "attachments"
+    with_attachments = request(tmp_path).model_copy(update={"attachments_path": str(attachments)})
+    sandbox = await DockerSandboxProvider(IMAGE, docker=docker).claim(with_attachments)
+    assert sandbox.attachments == "/attachments"
+    without = await DockerSandboxProvider(IMAGE, docker=docker).claim(request(tmp_path))
+    assert without.attachments is None
+
+
 async def test_claim_requires_existing_workspace(tmp_path):
     with pytest.raises(FileNotFoundError):
         await LocalSandboxProvider().claim(request(tmp_path / "absent"))

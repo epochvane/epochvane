@@ -273,12 +273,42 @@ rounds, a `conflicts-N` decision asks what to do next. Publishing follows the pr
 there is no plan to approve. A published branch is never rebased or force-pushed, and an unfinished
 merge is never published.
 
+## Attaching images
+
+A request, a follow-up or a steering message can carry images, such as a screenshot of a
+page to improve or a design to match. Accepted types are PNG, JPEG, WebP and GIF: at most
+8 per request and 10 MB each after decoding. Others are refused with `422` and a sentence.
+
+Images are stored in `<events>/attachments/<run uid>/`, outside the repository. They are
+never committed or published. The API server, the worker and the CLI must share the same
+event directory (`EPOCHVANE_EVENTS`). A continuing run gets a copy of its parent's images.
+They are not removed automatically; delete the directory with the run's workspace. Events
+record each image's name, type and size, never its data.
+
+Role sandboxes mount the images read-only at `/attachments`; validation sandboxes do not.
+With `--sandbox local`, agents read them at their real path. The planner, the per-task
+check, the reviewer and the chat router are told the files' paths. The planner writes what
+each task needs from an image into that task's instructions, so a builder whose model
+  cannot see images still has the layout, sizes, colours and text. The builder gets the
+  paths only when its `AgentModel` has `spec.vision: true` (default `false`), or when a
+  steering message carried the image. A request with images, and a continuing run whose
+  parent had images, is always planned when the builder's model has no vision, even with
+  `skipPlanning` and no new image. Use a planner model that can see images.
+
+```yaml
+kind: AgentModel
+spec:
+  providerRef: gateway
+  model: <model-that-sees-images>
+  vision: true
+```
+
 ## Resources
 
 | Kind | Purpose |
 | --- | --- |
 | `ModelProvider` | An inference endpoint, such as an OpenAI-compatible gateway |
-| `AgentModel` | A model offered by a provider |
+| `AgentModel` | A model offered by a provider; `spec.vision: true` when it can see images |
 | `AgentRuntime` | An agent harness and the sandbox template it runs in |
 | `AgentProfile` | Roles (planner, implementer, reviewer) bound to runtimes, models and tool policies, plus limits and approvals |
 | `AgentProject` | Repository, context, validation commands and publishing rules |
@@ -346,6 +376,8 @@ provider**. Each run is a normal Paseo chat:
   chat; the plan is a task list that advances. Publish approvals (and plan approvals, on a profile
   that requires them) appear as Paseo permission prompts. On a profile with `push: OnRequest`, a run
   asks nothing and finishes with the work on its branch, ready to push on request.
+- **Attach images.** Send an image with your first message, a follow-up or steering guidance;
+  the chat shows `1 image attached` (see [Attaching images](#attaching-images)).
 - **Steer** at any time. A message while the agent works interrupts the current step, which
   continues its agent session with your guidance; the guidance also applies to every later step. A
   message while a plan or publish decision is pending revises it instead: the plan is redrawn, or
@@ -437,13 +469,13 @@ Set the API URL (and namespace) under the plugin's Connection settings.
 | --- | --- |
 | `GET /projects` | Configured projects with their default profile and `defaultBranch` |
 | `GET /profiles` | Profiles with each role's model and permitted `choices`; `?namespace=` (default `epochvane`) |
-| `POST /runs` | Start a run `{project, objective, name?, profile?, models?, continues?, branch?, skipPlanning?, updateFromBase?}`; `models` maps a role to one of its permitted AgentModels, and `continues` names a finished run from the same project whose branch and work this run builds on. `skipPlanning` starts with one task from the request and no planner step, unless the profile requires plan approval. `updateFromBase` merges the current base into the continued run's branch (see [Updating from the base branch](#updating-from-the-base-branch)); it needs `continues`, else `422`. A parent that is still running is refused with `409`; an unknown parent or one from another project with `422`. `branch` names the branch to publish to instead of a generated one; it is refused with `422` when it is not a valid branch name, is the project's default branch, is combined with `continues`, or already has commits that are not in the default branch, and with `502` when the repository cannot be read for that check. The check runs on the worker, so a worker must be running to start a run with `branch`; upgrade the worker before the API server |
+| `POST /runs` | Start a run `{project, objective, name?, profile?, models?, continues?, branch?, skipPlanning?, updateFromBase?, attachments?}`; `attachments` is `[{name, mimeType, data}]` with base64 `data` (see [Attaching images](#attaching-images)); `models` maps a role to one of its permitted AgentModels, and `continues` names a finished run from the same project whose branch and work this run builds on. `skipPlanning` starts with one task from the request and no planner step, unless the profile requires plan approval. `updateFromBase` merges the current base into the continued run's branch (see [Updating from the base branch](#updating-from-the-base-branch)); it needs `continues`, else `422`. A parent that is still running is refused with `409`; an unknown parent or one from another project with `422`. `branch` names the branch to publish to instead of a generated one; it is refused with `422` when it is not a valid branch name, is the project's default branch, is combined with `continues`, or already has commits that are not in the default branch, and with `502` when the repository cannot be read for that check. The check runs on the worker, so a worker must be running to start a run with `branch`; upgrade the worker before the API server |
 | `GET /runs` | Recent runs with status |
 | `GET /runs/{ns}/{uid}` | Run status |
 | `POST /runs/{ns}/{uid}/publish` | Publish a finished run `{pullRequest}`: push its branch and, when asked, open or reuse its change request. The request is the approval; no decision is asked. `404` for an unknown run; `409` while it is still running, already being published, or its workspace is gone; `422` when the profile denies pushing or change requests; `502` when git fails |
-| `POST /chats/route` | Route a message after a finished run `{namespace?, run, message, summary?, plan?, files?, clientMessageId?}` and return `{kind, reply, pullRequest, error}`, where `kind` is `answer`, `publish`, `change`, `update` or `work`. The planner's runtime and model answer read-only and no run is started. `update` starts a continuing run with `updateFromBase`, merging the current base into the run's branch. If routing fails it returns `work` with `error` set. Like every agent step, routing stores a `usage` event with its token counts when the runtime reports them |
+| `POST /chats/route` | Route a message after a finished run `{namespace?, run, message, summary?, plan?, files?, clientMessageId?, attachments?}` and return `{kind, reply, pullRequest, error}`, where `kind` is `answer`, `publish`, `change`, `update` or `work`. `attachments` is `[{name, mimeType, data}]` with base64 `data`. The planner's runtime and model answer read-only and no run is started. `update` starts a continuing run with `updateFromBase`, merging the current base into the run's branch. If routing fails it returns `work` with `error` set. Like every agent step, routing stores a `usage` event with its token counts when the runtime reports them |
 | `POST /runs/{ns}/{uid}/decisions/{id}` | Answer a decision `{approved, comment?, model?}`; `model` retries a failed step with another permitted model |
-| `POST /runs/{ns}/{uid}/messages` | Send guidance `{text, interrupt?, clientMessageId?}`; revises a pending decision |
+| `POST /runs/{ns}/{uid}/messages` | Send guidance `{text, interrupt?, clientMessageId?, attachments?}`; `attachments` is `[{name, mimeType, data}]` with base64 `data`; revises a pending decision |
 | `POST /runs/{ns}/{uid}/stop` | Stop the run |
 | `GET /runs/{ns}/{uid}/events` | Server-sent events; `?after=N`, `?follow=false` to read and close |
 
@@ -453,10 +485,10 @@ Set the API URL (and namespace) under the plugin's Connection settings.
 | --- | --- |
 | `epochvane validate PATH...` | Load and validate resources |
 | `epochvane resolve RUN -c CONFIG` | Print the resolved run snapshot; `--branch <branch>` publishes to that branch instead of a generated one, as with `spec.branch` in an AgentRun file |
-| `epochvane run RUN -c CONFIG` | Start a run and print its workflow id; `--model role=AgentModel` (repeatable) picks a permitted model per role, and `--branch <branch>` publishes to that branch instead of a generated one. An AgentRun file may name the run it continues with `spec.continues: <run uid>`, publish to a branch with `spec.branch`, skip planning with `spec.skipPlanning: true`, and update from the base with `spec.updateFromBase: true` (needs `spec.continues`); refusals are reported as errors |
+| `epochvane run RUN -c CONFIG` | Start a run and print its workflow id; `--model role=AgentModel` (repeatable) picks a permitted model per role, `--branch <branch>` publishes to that branch instead of a generated one, and `--attach <file>` (repeatable) attaches an image. An AgentRun file may name the run it continues with `spec.continues: <run uid>`, publish to a branch with `spec.branch`, skip planning with `spec.skipPlanning: true`, and update from the base with `spec.updateFromBase: true` (needs `spec.continues`); refusals are reported as errors |
 | `epochvane status ID` | Show run phase, progress and pending decision |
 | `epochvane decide ID DECISION --approve/--reject [--model M]` | Answer a pending decision; `--model` retries a failed step with another permitted model |
-| `epochvane guide ID TEXT [--interrupt]` | Steer a run; `--interrupt` makes the running step continue its session with the guidance now |
+| `epochvane guide ID TEXT [--interrupt] [--attach <file>]` | Steer a run; `--interrupt` makes the running step continue its session with the guidance now, and `--attach <file>` (repeatable) attaches an image |
 | `epochvane stop ID` | Stop a run |
 | `epochvane worker [--sandbox local\|docker]` | Run the engine worker |
 | `epochvane serve -c CONFIG` | Run the HTTP API |
@@ -476,7 +508,7 @@ Commands that talk to Temporal (`run`, `status`, `decide`, `guide`, `stop`, `wor
 | `--sandbox-cpus` | `EPOCHVANE_SANDBOX_CPUS` | `2` | CPU limit per sandbox |
 | `--sandbox-memory` | `EPOCHVANE_SANDBOX_MEMORY` | `4g` | Memory limit per sandbox |
 | `--workspaces` | | `.epochvane/workspaces` | Where run workspaces are cloned |
-| `--events` | `EPOCHVANE_EVENTS` | `.epochvane/events` | Run event store |
+| `--events` | `EPOCHVANE_EVENTS` | `.epochvane/events` | Run event store; attached images are kept there too, under `attachments/` |
 | `--address` | `TEMPORAL_ADDRESS` | `localhost:7233` | Temporal frontend |
 | `--namespace` | `TEMPORAL_NAMESPACE` | `default` | Temporal namespace |
 | `--model-proxy-listen` | `EPOCHVANE_MODEL_PROXY_LISTEN` | `127.0.0.1:8788` | Where the model proxy listens |
@@ -491,6 +523,8 @@ hooks or config. The worker always runs git with an explicit `--git-dir` and `--
 fsmonitor disabled and submodules ignored, so nothing an agent writes into the worktree (a `.git`
 file or directory, a nested repository) is ever executed on the host. Workspaces created by older
 versions, with a `.git` directory inside the worktree, are refused; delete them and start the run again.
+
+Attached images are mounted read-only at `/attachments` in role sandboxes, and not at all in validation sandboxes.
 
 ### Model credentials
 
@@ -577,7 +611,7 @@ do not, and (in mode b) the internet does.
   never reach the API or the Paseo Bridge.
 - **Upgrading the worker.** Workflow changes are guarded with Temporal patches (`failure-gates`,
   `run-budget`, `continues`, `publish-on-request`, `skip-planning`, `check-each-task`,
-  `update-from-base`, `blocked-plans`, `repeated-reviews`, `stop-messages`, `consumed-guidance`), and histories recorded
+  `update-from-base`, `blocked-plans`, `repeated-reviews`, `stop-messages`, `consumed-guidance`, `attachments`, `inherited-images`), and histories recorded
   before them are replayed in the test suite, so
   runs started on older code keep replaying after an upgrade and pick up failure gates for any later
   failure. Upgrade the worker before the API server and the Bridge. Runs

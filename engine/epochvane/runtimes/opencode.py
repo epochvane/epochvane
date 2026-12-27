@@ -47,7 +47,7 @@ class OpenCodeRuntime:
             )
             raise RuntimeFailure(message, FailureKind.RUNTIME_CRASH, retryable=False)
         env = {
-            "OPENCODE_CONFIG_CONTENT": json.dumps(opencode_config(request)),
+            "OPENCODE_CONFIG_CONTENT": json.dumps(opencode_config(request, sandbox.attachments)),
             "XDG_CONFIG_HOME": CONFIG_HOME,
         }
         if sandbox.state:
@@ -107,16 +107,22 @@ def _elapsed(request: AgentRequest) -> float:
     return time.monotonic() - request.liveness.started
 
 
-def opencode_config(request: AgentRequest) -> dict:
+def opencode_config(request: AgentRequest, attachments: str | None = None) -> dict:
     provider, model = request.provider, request.model
     options = {"baseURL": request.endpoint}
     if request.token:
         options["apiKey"] = request.token
     model_options: dict = {"tools": model.capabilities.tool_calling}
+    if model.vision:
+        model_options["attachment"] = True
+        model_options["modalities"] = {"input": ["text", "image"], "output": ["text"]}
     if model.context_window:
         output = model.max_output_tokens or DEFAULT_OUTPUT_TOKENS
         model_options["limit"] = {"context": model.context_window, "output": output}
     mutation = "deny" if request.read_only else "allow"
+    permission: dict = {"edit": mutation, "bash": mutation, "webfetch": "deny"}
+    if attachments:
+        permission["external_directory"] = {f"{attachments}/*": "allow"}
     return {
         "provider": {
             PROVIDER_ID: {
@@ -125,7 +131,7 @@ def opencode_config(request: AgentRequest) -> dict:
                 "models": {model.model: model_options},
             }
         },
-        "permission": {"edit": mutation, "bash": mutation, "webfetch": "deny"},
+        "permission": permission,
     }
 
 

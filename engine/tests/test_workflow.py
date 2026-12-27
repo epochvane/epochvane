@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import shutil
 import subprocess
@@ -15,6 +16,7 @@ from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.testing import WorkflowEnvironment
 
 from epochvane.api import create_app
+from epochvane.attachments import AttachmentStore, AttachmentUpload
 from epochvane.config import EnvSecretResolver, YamlConfigurationProvider
 from epochvane.events import JsonlEventStore
 from epochvane.models import ModelProxy
@@ -32,6 +34,7 @@ from epochvane.orchestration import (
     WorkspaceGone,
     build_worker,
     publish_run,
+    route_message,
     start_run,
 )
 from epochvane.orchestration.stopping import STOP_REPLY
@@ -195,6 +198,7 @@ def make_worker(env, tmp_path, event_store):
             gateway=gateway or ModelProxy(EnvSecretResolver({}), "http://proxy"),
             heartbeat_every=timedelta(milliseconds=50),
             quiet_notice=timedelta(milliseconds=300),
+            attachments=AttachmentStore(tmp_path / "attachments"),
         )
         return build_worker(
             client or env.client,
@@ -2062,3 +2066,361 @@ async def test_a_follow_up_of_a_clean_update_has_the_merged_base(
     assert status.phase == Phase.COMPLETED
     assert status.workspace is not None
     assert status.workspace.base == main_head
+
+
+ATTACHMENT_PNG = b"\x89PNG\r\n\x1a\n" + b"pixels"
+
+
+def _save_attachment(tmp_path, snapshot):
+    return AttachmentStore(tmp_path / "attachments").save(
+        snapshot.uid,
+        [
+            AttachmentUpload(
+                name="page.png",
+                mime_type="image/png",
+                data=base64.b64encode(ATTACHMENT_PNG).decode(),
+            )
+        ],
+    )
+
+
+def _attachment_path(tmp_path, snapshot, saved):
+    return str(AttachmentStore(tmp_path / "attachments").directory(snapshot.uid) / saved[0].file)
+
+
+def _with_role_vision(snapshot, role_name, vision):
+    roles = dict(snapshot.roles)
+    role = roles[role_name]
+    roles[role_name] = role.model_copy(
+        update={
+            "model": role.model.model_copy(update={"vision": vision}),
+            "alternates": tuple(
+                alternate.model_copy(
+                    update={"model": alternate.model.model_copy(update={"vision": vision})}
+                )
+                for alternate in role.alternates
+            ),
+        }
+    )
+    return snapshot.model_copy(update={"roles": roles})
+
+
+def _skip_planning_snapshot(snapshot_for, tmp_path):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
+    snapshot = snapshot.model_copy(
+        update={"run": snapshot.run.model_copy(update={"skip_planning": True})}
+    )
+    return snapshot.model_copy(update={"attachments": _save_attachment(tmp_path, snapshot)})
+
+
+class ImagePlannerRuntime(RecordingRuntime):
+    def __init__(self, path: str) -> None:
+        super().__init__()
+        self.path = path
+        self.read_ok = False
+
+    async def run(self, request, sandbox, shell):
+        if request.role == "planner":
+            self.prompts.setdefault(request.role, []).append(request.prompt)
+            result = await shell(["sh", "-c", 'test -s "$1"', "sh", self.path])
+            self.read_ok = result.ok
+            return AgentReply(
+                text=json.dumps(
+                    {
+                        "summary": "Build the button",
+                        "tasks": [
+                            {
+                                "title": "Build the button",
+                                "instructions": ("A red button, 320 by 48 pixels, labelled Save"),
+                                "test": "true",
+                            }
+                        ],
+                    }
+                )
+            )
+        return await super().run(request, sandbox, shell)
+
+
+async def test_planner_reads_image_and_writes_what_it_shows_into_the_task(
+    env, make_worker, snapshot_for, tmp_path
+):
+    snapshot = snapshot_for(approvals=UNATTENDED)
+    saved = _save_attachment(tmp_path, snapshot)
+    snapshot = snapshot.model_copy(update={"attachments": saved})
+    runtime = ImagePlannerRuntime(_attachment_path(tmp_path, snapshot, saved))
+    async with make_worker(runtime) as worker:
+        status = await result(await start_run(env.client, snapshot, worker.task_queue))
+
+    assert status.phase == Phase.COMPLETED
+    assert runtime.read_ok
+    assert runtime.path in runtime.prompts["planner"][0]
+    assert "A red button, 320 by 48 pixels, labelled Save" in runtime.prompts["implementer"][0]
+    assert runtime.path not in runtime.prompts["implementer"][0]
+
+
+async def test_steering_with_an_image_reaches_the_restarted_step(
+    env, make_worker, snapshot_for, tmp_path
+):
+    runtime = StallingRuntime("implementer")
+    snapshot = snapshot_for(approvals=UNATTENDED)
+    saved = _save_attachment(tmp_path, snapshot)
+    path = _attachment_path(tmp_path, snapshot, saved)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await asyncio.wait_for(runtime.stalled.wait(), 10)
+        await handle.signal(
+            AgentRunWorkflow.guide,
+            Guidance(text="Match this", interrupt=True, attachments=saved),
+        )
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    first, restarted = runtime.prompts["implementer"][:2]
+    assert "Match this" not in first
+    assert "Match this" in restarted
+    assert path in restarted
+
+
+async def test_skip_planning_still_plans_when_a_builder_cannot_see_images(
+    env, make_worker, snapshot_for, tmp_path
+):
+    for vision, planner_runs in ((False, True), (True, False)):
+        runtime = RecordingRuntime()
+        snapshot = _with_role_vision(
+            _skip_planning_snapshot(snapshot_for, tmp_path), "implementer", vision
+        )
+        async with make_worker(runtime) as worker:
+            status = await result(await start_run(env.client, snapshot, worker.task_queue))
+
+        assert status.phase == Phase.COMPLETED
+        assert ("planner" in runtime.prompts) is planner_runs
+
+
+async def test_skip_planning_still_plans_when_a_permitted_model_cannot_see_images(
+    env, make_worker, snapshot_for, tmp_path
+):
+    snapshot = _with_role_vision(
+        _skip_planning_snapshot(snapshot_for, tmp_path), "implementer", True
+    )
+    role = snapshot.roles["implementer"]
+    assert role.alternates
+    roles = dict(snapshot.roles)
+    roles["implementer"] = role.model_copy(
+        update={
+            "alternates": (
+                role.alternates[0].model_copy(
+                    update={"model": role.alternates[0].model.model_copy(update={"vision": False})}
+                ),
+                *role.alternates[1:],
+            )
+        }
+    )
+    snapshot = snapshot.model_copy(update={"roles": roles})
+    runtime = RecordingRuntime()
+    async with make_worker(runtime) as worker:
+        status = await result(await start_run(env.client, snapshot, worker.task_queue))
+
+    assert status.phase == Phase.COMPLETED
+    assert "planner" in runtime.prompts
+
+
+async def test_skip_planning_still_plans_when_the_takeover_role_cannot_see_images(
+    env, make_worker, snapshot_for, tmp_path
+):
+    snapshot = _with_role_vision(
+        _skip_planning_snapshot(snapshot_for, tmp_path), "implementer", True
+    )
+    roles = dict(snapshot.roles)
+    roles["takeover"] = roles["implementer"].model_copy(
+        update={
+            "model": roles["implementer"].model.model_copy(update={"vision": False}),
+            "alternates": tuple(
+                alternate.model_copy(
+                    update={"model": alternate.model.model_copy(update={"vision": False})}
+                )
+                for alternate in roles["implementer"].alternates
+            ),
+        }
+    )
+    snapshot = snapshot.model_copy(update={"roles": roles})
+    runtime = RecordingRuntime()
+    async with make_worker(runtime) as worker:
+        status = await result(await start_run(env.client, snapshot, worker.task_queue))
+
+    assert status.phase == Phase.COMPLETED
+    assert "planner" in runtime.prompts
+
+
+async def test_skip_planning_continuing_run_plans_when_only_the_parent_had_images(
+    env, make_worker, snapshot_for, tmp_path
+):
+    runtime = RecordingRuntime()
+    parent = snapshot_for(approvals=UNATTENDED)
+    saved = _save_attachment(tmp_path, parent)
+    parent = parent.model_copy(update={"attachments": saved})
+    async with make_worker(runtime) as worker:
+        status = await result(await start_run(env.client, parent, worker.task_queue))
+    assert status.phase == Phase.COMPLETED
+
+    child = snapshot_for(approvals=UNATTENDED)
+    for role_name in ("implementer", "takeover"):
+        if role_name in child.roles:
+            child = _with_role_vision(child, role_name, False)
+    child = child.model_copy(
+        update={
+            "run": child.run.model_copy(update={"skip_planning": True, "continues": parent.uid})
+        }
+    )
+    assert child.attachments == ()
+    runtime.prompts.clear()
+    async with make_worker(runtime) as worker:
+        status = await result(await start_run(env.client, child, worker.task_queue))
+
+    assert status.phase == Phase.COMPLETED
+    assert "planner" in runtime.prompts
+    assert _attachment_path(tmp_path, child, saved) in runtime.prompts["planner"][-1]
+
+
+def _blind_skip_planning_child(snapshot_for, parent):
+    child = snapshot_for(approvals=UNATTENDED)
+    for role_name in ("implementer", "takeover"):
+        if role_name in child.roles:
+            child = _with_role_vision(child, role_name, False)
+    return child.model_copy(
+        update={
+            "run": child.run.model_copy(update={"skip_planning": True, "continues": parent.uid})
+        }
+    )
+
+
+class RouteRuntime(RecordingRuntime):
+    async def run(self, request, sandbox, shell):
+        if request.role == "planner" and request.prompt.startswith(
+            "You are the architect in a chat about finished work."
+        ):
+            return AgentReply(text=json.dumps({"kind": "answer", "reply": "It wrote the report."}))
+        return await super().run(request, sandbox, shell)
+
+
+async def test_skip_planning_continuing_run_plans_when_the_parent_was_guided_with_an_image(
+    env, make_worker, snapshot_for, tmp_path
+):
+    runtime = StallingRuntime("implementer")
+    parent = snapshot_for(approvals=UNATTENDED)
+    saved = _save_attachment(tmp_path, parent)
+    async with make_worker(runtime) as worker:
+        handle = await start_run(env.client, parent, worker.task_queue)
+        await asyncio.wait_for(runtime.stalled.wait(), 10)
+        await handle.signal(
+            AgentRunWorkflow.guide,
+            Guidance(text="Match this", interrupt=True, attachments=saved),
+        )
+        assert (await result(handle)).phase == Phase.COMPLETED
+
+    child = _blind_skip_planning_child(snapshot_for, parent)
+    assert child.attachments == ()
+    runtime.prompts.clear()
+    async with make_worker(runtime) as worker:
+        status = await result(await start_run(env.client, child, worker.task_queue))
+
+    assert status.phase == Phase.COMPLETED
+    assert "planner" in runtime.prompts
+    assert _attachment_path(tmp_path, child, saved) in runtime.prompts["planner"][-1]
+
+
+async def test_skip_planning_continuing_run_plans_when_the_parent_was_routed_an_image(
+    env, make_worker, snapshot_for, tmp_path
+):
+    runtime = RouteRuntime()
+    parent = snapshot_for(approvals=UNATTENDED)
+    async with make_worker(runtime) as worker:
+        status = await result(await start_run(env.client, parent, worker.task_queue))
+    assert status.phase == Phase.COMPLETED
+
+    saved = _save_attachment(tmp_path, parent)
+    async with make_worker(runtime) as worker:
+        route = await route_message(
+            env.client,
+            parent.namespace,
+            parent.uid,
+            "What did you do?",
+            attachments=saved,
+            task_queue=worker.task_queue,
+        )
+    assert route.kind == "answer"
+
+    child = _blind_skip_planning_child(snapshot_for, parent)
+    assert child.attachments == ()
+    runtime.prompts.clear()
+    async with make_worker(runtime) as worker:
+        status = await result(await start_run(env.client, child, worker.task_queue))
+
+    assert status.phase == Phase.COMPLETED
+    assert "planner" in runtime.prompts
+    assert _attachment_path(tmp_path, child, saved) in runtime.prompts["planner"][-1]
+
+
+async def test_skip_planning_grandchild_plans_when_the_grandparent_had_images(
+    env, make_worker, snapshot_for, tmp_path
+):
+    runtime = RecordingRuntime()
+    grandparent = snapshot_for(approvals=UNATTENDED)
+    saved = _save_attachment(tmp_path, grandparent)
+    grandparent = grandparent.model_copy(update={"attachments": saved})
+    async with make_worker(runtime) as worker:
+        status = await result(await start_run(env.client, grandparent, worker.task_queue))
+    assert status.phase == Phase.COMPLETED
+
+    child = snapshot_for(approvals=UNATTENDED)
+    child = child.model_copy(
+        update={"run": child.run.model_copy(update={"continues": grandparent.uid})}
+    )
+    async with make_worker(runtime) as worker:
+        status = await result(await start_run(env.client, child, worker.task_queue))
+    assert status.phase == Phase.COMPLETED
+
+    grandchild = _blind_skip_planning_child(snapshot_for, child)
+    assert grandchild.attachments == ()
+    runtime.prompts.clear()
+    async with make_worker(runtime) as worker:
+        status = await result(await start_run(env.client, grandchild, worker.task_queue))
+
+    assert status.phase == Phase.COMPLETED
+    assert "planner" in runtime.prompts
+    assert _attachment_path(tmp_path, grandchild, saved) in runtime.prompts["planner"][-1]
+
+
+async def test_published_run_never_publishes_or_records_an_attachment(
+    env, make_worker, snapshot_for, origin, event_store, tmp_path
+):
+    snapshot = snapshot_for()
+    saved = _save_attachment(tmp_path, snapshot)
+    snapshot = snapshot.model_copy(update={"attachments": saved})
+    async with make_worker() as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await answer(handle, "plan-1")
+        await answer(handle, "publish-1")
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    assert status.publication is not None and status.publication.pushed
+    pushed = branch_files(origin, snapshot.branch)
+    assert saved[0].file not in pushed
+    assert not any(name.startswith("image-") for name in pushed)
+    assert status.workspace is not None
+    assert not list(Path(status.workspace.path).rglob(saved[0].file))
+    history = subprocess.run(
+        ["git", "-C", str(origin), "log", "--all", "-p"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    encoded = base64.b64encode(ATTACHMENT_PNG).decode()
+    assert encoded not in history
+    events = "".join(event.model_dump_json() for event in event_store.read(snapshot.uid))
+    assert encoded not in events
+    [request] = kinds(event_store, snapshot, "request")
+    assert request.data["attachments"] == [
+        {"name": "page.png", "mimeType": "image/png", "size": len(ATTACHMENT_PNG)}
+    ]
+    assert all(set(entry) == {"name", "mimeType", "size"} for entry in request.data["attachments"])

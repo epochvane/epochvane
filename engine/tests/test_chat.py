@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import shutil
 import subprocess
@@ -11,6 +12,7 @@ from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.testing import WorkflowEnvironment
 
 from epochvane.api import create_app
+from epochvane.attachments import AttachmentStore
 from epochvane.config import EnvSecretResolver, YamlConfigurationProvider
 from epochvane.events import JsonlEventStore
 from epochvane.models import ModelProxy
@@ -62,14 +64,22 @@ async def api(env, config_dir, tmp_path, origin, runtime):
         file.write_text(text)
     queue = f"test-{uuid.uuid4()}"
     events = JsonlEventStore(tmp_path / "events")
+    store = AttachmentStore(tmp_path / "attachments")
     activities = RunActivities(
         runtimes={"scripted": runtime},
         sandboxes=LocalSandboxProvider(),
         workspaces=tmp_path / "workspaces",
         events=events,
         gateway=ModelProxy(EnvSecretResolver({}), "http://proxy"),
+        attachments=store,
     )
-    app = create_app(env.client, YamlConfigurationProvider(config_dir), events, task_queue=queue)
+    app = create_app(
+        env.client,
+        YamlConfigurationProvider(config_dir),
+        events,
+        task_queue=queue,
+        attachments=store,
+    )
     async with build_worker(env.client, activities, task_queue=queue):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://api") as client:
@@ -383,3 +393,106 @@ async def test_chats_route_change_follow_through_skips_planning(api, runtime):
         1 for prompt in runtime.prompts if prompt.startswith("You are the planner.")
     )
     assert planner_after == planner_before
+
+
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"pixels"
+PNG_DATA = base64.b64encode(PNG_BYTES).decode()
+
+
+def _png(name: str = "screenshot.png", mime_type: str = "image/png") -> dict:
+    return {"name": name, "mimeType": mime_type, "data": PNG_DATA}
+
+
+def _stored_chat_events(api_response_text: str) -> list[dict]:
+    return [
+        json.loads(line.removeprefix("data: "))
+        for line in api_response_text.splitlines()
+        if line.startswith("data: ")
+    ]
+
+
+async def test_chats_route_with_an_image_gives_the_router_its_path(api, runtime, tmp_path):
+    path = await completed_run(api)
+    runtime.canned = json.dumps({"kind": "answer", "reply": "That screenshot is noted."})
+
+    response = await api.post(
+        "/chats/route",
+        json={
+            "run": _uid(path),
+            "message": "Make it look like this screenshot.",
+            "attachments": [_png()],
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["kind"] == "answer"
+    stored = list((tmp_path / "attachments" / _uid(path)).iterdir())
+    assert len(stored) == 1
+    assert stored[0].read_bytes() == PNG_BYTES
+    assert any(
+        prompt.startswith("You are the architect in a chat about finished work.")
+        and str(stored[0].resolve()) in prompt
+        for prompt in runtime.prompts
+    )
+    streamed = await api.get(f"{path}/events", params={"follow": False})
+    stored_events = _stored_chat_events(streamed.text)
+    messages = [event for event in stored_events if event["kind"] == "chat.message"]
+    assert len(messages) == 1
+    assert messages[0]["message"] == "Make it look like this screenshot."
+    assert messages[0]["data"]["attachments"] == [
+        {"name": "screenshot.png", "mimeType": "image/png", "size": len(PNG_BYTES)}
+    ]
+    assert PNG_DATA not in streamed.text
+
+
+async def test_chats_route_with_an_unsupported_image_is_refused(api, runtime):
+    path = await completed_run(api)
+
+    response = await api.post(
+        "/chats/route",
+        json={
+            "run": _uid(path),
+            "message": "Make it look like this.",
+            "attachments": [_png(mime_type="image/svg+xml")],
+        },
+    )
+
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert isinstance(detail, str)
+    assert "only PNG, JPEG, WebP and GIF" in detail
+
+
+async def test_chats_route_image_reaches_a_continuing_runs_planner(api, runtime, tmp_path):
+    path = await completed_run(api)
+    runtime.canned = json.dumps({"kind": "work", "reply": "Starting a new run for that."})
+
+    response = await api.post(
+        "/chats/route",
+        json={
+            "run": _uid(path),
+            "message": "Rework the page like this screenshot.",
+            "attachments": [_png()],
+        },
+    )
+    assert response.status_code == 200, response.text
+    filename = next((tmp_path / "attachments" / _uid(path)).iterdir()).name
+
+    created = await api.post(
+        "/runs",
+        json={
+            "project": "platform-ops",
+            "objective": "Rework the page like this screenshot.",
+            "continues": _uid(path),
+        },
+    )
+    assert created.status_code == 201, created.text
+    child = created.json()
+    await wait_for_phase(api, f"/runs/{child['namespace']}/{child['uid']}", "Completed")
+
+    child_file = tmp_path / "attachments" / child["uid"] / filename
+    assert child_file.read_bytes() == PNG_BYTES
+    assert any(
+        prompt.startswith("You are the planner.") and str(child_file.resolve()) in prompt
+        for prompt in runtime.prompts
+    )

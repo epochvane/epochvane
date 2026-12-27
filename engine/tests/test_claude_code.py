@@ -142,6 +142,28 @@ async def test_runs_claude_headless_with_the_subscription_token():
     assert "sk-ant" not in repr(request)
 
 
+async def test_add_dir_grants_access_to_the_attachments_directory():
+    calls = []
+    sandbox = Sandbox(
+        name="s", template="t", workspace="/workspace", state="/state", attachments="/attachments"
+    )
+    shell = shell_of(0, lines(finished()), calls=calls)
+    reply = await ClaudeCodeRuntime().run(make_request(), sandbox, shell)
+    argv, _ = calls[0]
+    assert reply.text == "Done."
+    assert argv[argv.index("--add-dir") + 1] == "/attachments"
+    assert argv[argv.index("--add-dir") + 2] == "--setting-sources"
+    assert argv[-1] == "do it"
+
+    calls = []
+    sandbox = Sandbox(name="s", template="t", workspace="/workspace", state="/state")
+    shell = shell_of(0, lines(finished()), calls=calls)
+    await ClaudeCodeRuntime().run(make_request(), sandbox, shell)
+    argv, _ = calls[0]
+    assert "--add-dir" not in argv
+    assert argv[-1] == "do it"
+
+
 async def test_usage_comes_from_the_result_event():
     stream = lines(
         INIT,

@@ -10,6 +10,7 @@ from temporalio.exceptions import ApplicationError, WorkflowAlreadyStartedError
 from temporalio.service import RPCError, RPCStatusCode
 
 from epochvane.agents import Route
+from epochvane.attachments import Attachment
 from epochvane.resolution import RunSnapshot
 from epochvane.scm import Workspace
 
@@ -122,6 +123,7 @@ async def route_message(
     plan: str = "",
     files: tuple[str, ...] = (),
     client_message_id: str | None = None,
+    attachments: tuple[Attachment, ...] = (),
     task_queue: str = TASK_QUEUE,
 ) -> Route:
     snapshot, workspace = await finished_run(client, namespace, uid)
@@ -133,6 +135,7 @@ async def route_message(
         plan=plan,
         files=files,
         client_message_id=client_message_id or str(uuid.uuid4()),
+        attachments=attachments,
     )
     try:
         return await client.execute_workflow(

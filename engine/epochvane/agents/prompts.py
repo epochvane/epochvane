@@ -1,4 +1,4 @@
-from epochvane.resolution import RunSnapshot
+from epochvane.resolution import IMPLEMENTER, PLANNER, REVIEWER, TAKEOVER, RunSnapshot
 
 from .contract import Plan, PlannedTask, Review, TaskCheck, Validation
 
@@ -450,6 +450,43 @@ def steered_prompt(guidance: tuple[str, ...]) -> str:
         "When the task is done, give your final answer in exactly the format requested at the "
         "start of this session."
     )
+
+
+def attachments_note(
+    role: str,
+    directory: str,
+    files: tuple[str, ...],
+    requested: frozenset[str] = frozenset(),
+    sees: bool = False,
+) -> str:
+    if not files:
+        return ""
+    lines = ["The operator attached images. They are outside the repository and read-only:"]
+    for file in files:
+        suffix = " (sent with the current request)" if file in requested else ""
+        lines.append(f"- {directory}/{file}{suffix}")
+    parts = ["\n".join(lines)]
+    if role in (PLANNER, REVIEWER):
+        parts.append(
+            "Look at each image that matters here before you answer, with your file reading tool "
+            "(for example Claude Code's Read tool, which shows images). If you cannot see an "
+            "image, say so plainly instead of guessing what it shows."
+        )
+    if role == PLANNER:
+        parts.append(
+            "If you are writing a plan, the builder may not be able to see images. Write into "
+            "each task's instructions everything that task needs from them: layout, sizes, "
+            "colours and the exact text. Never tell a task only to look at an image."
+        )
+    if role in (IMPLEMENTER, TAKEOVER):
+        parts.append(
+            "Look at the images your task needs with your file reading tool."
+            if sees
+            else "If your model cannot see images, follow the written instructions and guidance "
+            "and do not guess what an image shows."
+        )
+    parts.append("Never copy these images into the repository.")
+    return "\n\n".join(parts)
 
 
 def resumed_prompt(prompt: str, partial: str) -> str:

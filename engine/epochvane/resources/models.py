@@ -50,6 +50,7 @@ class AgentModelSpec(Model):
     provider_ref: RefField
     model: str
     capabilities: ModelCapabilities = ModelCapabilities()
+    vision: bool = False
     context_window: int | None = None
     max_output_tokens: int | None = None
     resource_pool_ref: RefField | None = None
