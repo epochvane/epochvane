@@ -572,7 +572,7 @@ class Connection {
       };
       session.routing = routing;
       reply({ type: "turn", turnId });
-      this.converse(session, routing, parent, project, text, prompt.clientMessageId)
+      this.converse(session, routing, parent, project, text, prompt.clientMessageId, images)
         .catch((error) => {
           if (!routing.canceled)
             this.emit({
@@ -638,6 +638,7 @@ class Connection {
     project: string,
     text: string,
     clientMessageId: string,
+    images: ImageAttachment[],
   ): Promise<void> {
     this.emit({
       type: "session.turn",
@@ -651,7 +652,7 @@ class Connection {
       item: {
         type: "user_message",
         id: guidanceId(clientMessageId),
-        text,
+        text: withImageNote(text, images.length),
         clientMessageId,
       },
     });
@@ -662,6 +663,7 @@ class Connection {
       summaryOf(session, parent.uid).context(),
       text,
       clientMessageId,
+      images,
     );
     await this.awaitRoutingGrace(session, routing);
     if (routing.canceled) return;
@@ -728,6 +730,7 @@ class Connection {
         clientMessageId,
         undefined,
         route.kind === "update",
+        images,
       );
     } catch (error) {
       await this.awaitRoutingGrace(session, routing);
@@ -737,7 +740,7 @@ class Connection {
           sessionId: session.id,
           turnId: routing.turnId,
           state: "failed",
-          error: { message: message(error) },
+          error: { message: images.length ? refusalText(error) : message(error) },
         });
       return;
     }

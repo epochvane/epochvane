@@ -1184,6 +1184,124 @@ test("larger work after a finished run continues it with a plan, reply first", a
   await connection.close();
 });
 
+test("a follow-up with an image posts attachments to the router and to a continuing run", async () => {
+  const { api, events, send, connection } = await started();
+  api.push("phase", "Completed");
+  await settle();
+  api.routes = [{ kind: "work", reply: "Planning the larger change." }];
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: {
+        type: "message",
+        content: [
+          { type: "text", text: "Match this screenshot" },
+          { type: "image", data: PNG, mimeType: "image/png" },
+        ],
+      },
+    },
+  });
+  const routePost = api.posts.find((post) => post.path === "/chats/route");
+  assert.deepEqual(
+    (routePost?.body as { attachments?: unknown }).attachments,
+    [{ name: "image-1.png", mimeType: "image/png", data: PNG }],
+  );
+  const created = api.posts.filter((post) => post.path === "/runs");
+  assert.equal(created.length, 2);
+  assert.deepEqual(created[1].body, {
+    project: "demo",
+    objective:
+      "Match this screenshot\n\nContext: this follows an earlier request in the same conversation:\nWrite a report",
+    namespace: "epochvane",
+    continues: "run-1",
+    clientMessageId: "m2",
+    attachments: [{ name: "image-1.png", mimeType: "image/png", data: PNG }],
+  });
+  const item = timelineItems(events).find((entry) => entry.id === "guidance-m2");
+  assert.equal(
+    item?.type === "user_message" ? item.text : undefined,
+    "Match this screenshot\n\n_1 image attached_",
+  );
+  assert.ok(!JSON.stringify(timelineItems(events)).includes(PNG));
+  await connection.close();
+});
+
+test("a follow-up with an image that gets an answer starts no run", async () => {
+  const { api, events, send, connection } = await started();
+  api.push("phase", "Completed");
+  await settle();
+  api.routes = [{ kind: "answer", reply: "It changed git.py." }];
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: {
+        type: "message",
+        content: [
+          { type: "text", text: "What does this screenshot show?" },
+          { type: "image", data: PNG, mimeType: "image/png" },
+        ],
+      },
+    },
+  });
+  const routePost = api.posts.find((post) => post.path === "/chats/route");
+  assert.deepEqual(
+    (routePost?.body as { attachments?: unknown }).attachments,
+    [{ name: "image-1.png", mimeType: "image/png", data: PNG }],
+  );
+  assert.equal(api.posts.filter((post) => post.path === "/runs").length, 1);
+  const item = timelineItems(events).find((entry) => entry.id === "guidance-m2");
+  assert.equal(
+    item?.type === "user_message" ? item.text : undefined,
+    "What does this screenshot show?\n\n_1 image attached_",
+  );
+  assert.equal(assistantText(timelineItems(events), "reply-m2"), "It changed git.py.");
+  await connection.close();
+});
+
+test("a refused continuing run with an image shows the engine's sentence", async () => {
+  const { api, events, send, connection } = await started();
+  api.push("phase", "Completed");
+  await settle();
+  api.routes = [{ kind: "work", reply: "Planning the larger change." }];
+  api.reject = (path) =>
+    path === "/runs"
+      ? new ApiError('POST /runs: {"detail":"image-1.png is not a PNG, JPEG, WebP or GIF image."}', 422)
+      : undefined;
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: {
+        type: "message",
+        content: [
+          { type: "text", text: "Match this screenshot" },
+          { type: "image", data: PNG, mimeType: "image/png" },
+        ],
+      },
+    },
+  });
+  assert.equal(api.posts.filter((post) => post.path === "/runs").length, 1);
+  const item = timelineItems(events).find((entry) => entry.id === "guidance-m2");
+  assert.equal(
+    item?.type === "user_message" ? item.text : undefined,
+    "Match this screenshot\n\n_1 image attached_",
+  );
+  const failed = turns(events).find(
+    (turn) => turn.turnId === "turn-m2" && turn.state === "failed",
+  );
+  assert.equal(failed?.state === "failed" ? failed.error?.message : undefined,
+    "image-1.png is not a PNG, JPEG, WebP or GIF image.");
+  await connection.close();
+});
+
 test("an interrupt during routing cancels the turn and drops the routed result", async () => {
   const { api, events, send, connection } = await started();
   api.push("phase", "Completed");

@@ -4,6 +4,7 @@ import {
   type RunRef,
   routeReply,
 } from "../shared/epochvane";
+import type { ImageAttachment } from "./images";
 
 export const FALLBACK =
   "I could not work out what kind of request this is, so I am treating it as new work and planning it.";
@@ -14,6 +15,7 @@ export async function routeMessage(
   context: { summary: string; plan: string; files: string[] },
   message: string,
   clientMessageId: string,
+  images: readonly ImageAttachment[] = [],
 ): Promise<RouteReply> {
   try {
     const result = await post("/chats/route", {
@@ -22,6 +24,7 @@ export async function routeMessage(
       message,
       clientMessageId,
       ...context,
+      ...(images.length ? { attachments: images } : {}),
     });
     return routeReply.parse(result);
   } catch (error) {

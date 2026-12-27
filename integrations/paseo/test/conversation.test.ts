@@ -236,6 +236,32 @@ test("routeMessage posts the message and context and returns a valid reply", asy
   });
 });
 
+test("routeMessage sends attachments when given images", async () => {
+  const calls: Array<[string, unknown]> = [];
+  const post = async (path: string, body: unknown) => {
+    calls.push([path, body]);
+    return { kind: "work", reply: "Planning the change." };
+  };
+  const images = [{ name: "image-1.png", mimeType: "image/png", data: "UE5HREJJTi1QQkN" }];
+  const result = await routeMessage(post, RUN, CONTEXT, "Match this screenshot", "m2", images);
+  assert.deepEqual(calls, [
+    [
+      "/chats/route",
+      {
+        namespace: "epochvane",
+        run: "run-1",
+        message: "Match this screenshot",
+        clientMessageId: "m2",
+        summary: "Changed git.py.",
+        plan: "Fix git",
+        files: ["git.py"],
+        attachments: images,
+      },
+    ],
+  ]);
+  assert.equal(result.kind, "work");
+});
+
 test("routeMessage defaults pullRequest to false", async () => {
   const result = await routeMessage(
     async () => ({ kind: "answer", reply: "It changed git.py." }),
