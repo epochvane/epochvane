@@ -17,6 +17,7 @@ from .parsing import (
     parse_route,
 )
 from .prompts import (
+    attachments_note,
     checker_prompt,
     continuation_prompt,
     direct_plan,
@@ -45,6 +46,7 @@ __all__ = [
     "TaskDecision",
     "TaskResult",
     "Validation",
+    "attachments_note",
     "checker_prompt",
     "continuation_prompt",
     "direct_plan",

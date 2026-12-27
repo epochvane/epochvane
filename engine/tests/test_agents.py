@@ -517,6 +517,61 @@ def test_reviewer_prompt_for_update_checks_only_resolved_content(config_dir):
     assert "both parents" not in reviewer_prompt(snapshot, "", Validation(passed=True, report="ok"))
 
 
+def test_attachments_note_is_empty_without_files():
+    from epochvane.agents import attachments_note
+
+    assert attachments_note("planner", "/attachments", ()) == ""
+    assert attachments_note("implementer", "/attachments", (), sees=True) == ""
+
+
+def test_attachments_note_for_planner_marks_requested_and_writes_details_into_tasks():
+    from epochvane.agents import attachments_note
+
+    note = attachments_note(
+        "planner",
+        "/attachments",
+        ("design.png", "screenshot.png"),
+        requested=frozenset({"screenshot.png"}),
+    )
+    assert "- /attachments/design.png" in note
+    assert "- /attachments/screenshot.png (sent with the current request)" in note
+    assert note.index("- /attachments/design.png") < note.index("- /attachments/screenshot.png")
+    assert " (sent with the current request)" not in note.splitlines()[1]
+    for phrase in ("layout", "sizes", "colours", "exact text"):
+        assert phrase in note
+    assert "Write into each task's instructions" in note
+    assert "Never tell a task only to look at an image" in note
+    assert "Never copy these images into the repository." in note
+
+
+def test_attachments_note_for_reviewer_looks_but_has_no_plan_paragraph():
+    from epochvane.agents import attachments_note
+
+    note = attachments_note("reviewer", "/attachments", ("shot.png",))
+    assert "- /attachments/shot.png" in note
+    assert "Look at each image that matters here" in note
+    assert "Claude Code's Read tool, which shows images" in note
+    assert "say so plainly instead of guessing" in note
+    assert "Write into each task's instructions" not in note
+    assert "Never copy these images into the repository." in note
+
+
+def test_attachments_note_for_builder_depends_on_sees():
+    from epochvane.agents import attachments_note
+
+    seeing = attachments_note("implementer", "/attachments", ("shot.png",), sees=True)
+    assert "Look at the images your task needs with your file reading tool." in seeing
+    assert "do not guess what an image shows" not in seeing
+
+    blind = attachments_note("implementer", "/attachments", ("shot.png",))
+    assert "If your model cannot see images, follow the written instructions and guidance" in blind
+    assert "do not guess what an image shows" in blind
+
+    takeover = attachments_note("takeover", "/attachments", ("shot.png",), sees=True)
+    assert "Look at the images your task needs with your file reading tool." in takeover
+    assert "Never copy these images into the repository." in takeover
+
+
 def test_prompts_state_who_does_git_work(config_dir):
     from epochvane.agents import (
         PlannedTask,
