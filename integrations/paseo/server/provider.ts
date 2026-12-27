@@ -433,16 +433,17 @@ class Connection {
     sentence: string,
     parked: ParkedRun | undefined = this.unpark(session),
   ): Promise<void> {
-    this.emit({
-      type: "timeline.item",
-      sessionId: session.id,
-      item: {
-        type: "user_message",
-        id: guidanceId(prompt.clientMessageId),
-        text,
-        clientMessageId: prompt.clientMessageId,
-      },
-    });
+    if (text)
+      this.emit({
+        type: "timeline.item",
+        sessionId: session.id,
+        item: {
+          type: "user_message",
+          id: guidanceId(prompt.clientMessageId),
+          text,
+          clientMessageId: prompt.clientMessageId,
+        },
+      });
     this.emit({
       type: "timeline.item",
       sessionId: session.id,
@@ -492,17 +493,21 @@ class Connection {
       prompt.input.type === "message" ? contentText(prompt.input.content) : "";
     const images =
       prompt.input.type === "message" ? imagesOf(prompt.input.content) : [];
-    if (!text)
-      return reply({
-        type: "failed",
-        error: {
-          message: images.length
-            ? "Say in the message what to do with the attached image"
-            : "Send a message describing the work",
-        },
-      });
     const refused = refusedImages(images);
     if (refused) return this.refuseImages(session, prompt, text, refused);
+    if (!text) {
+      if (!images.length)
+        return reply({
+          type: "failed",
+          error: { message: "Send a message describing the work" },
+        });
+      return this.refuseImages(
+        session,
+        prompt,
+        text,
+        "Say in the message what to do with the attached image",
+      );
+    }
 
     // A message typed while a routing turn was interrupted is the follow-up
     // Paseo interrupts for; unpark that turn so both messages are handled.

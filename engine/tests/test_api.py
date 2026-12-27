@@ -391,6 +391,7 @@ async def test_starting_with_an_image_stores_it_and_reports_it_without_its_data(
     assert f'"size":{len(PNG_BYTES)}' in replay
     assert PNG_DATA not in replay
     assert (await api.post(f"{path}/stop")).status_code == 202
+    await wait_for_phase(api, path, "Stopped")
 
 
 async def test_starting_with_a_bad_image_is_refused_without_a_new_run(api):
@@ -470,6 +471,7 @@ async def test_a_continuing_run_keeps_the_parent_image(api, tmp_path):
     assert child_files == parent_files
     assert (tmp_path / "attachments" / child["uid"] / child_files[0]).read_bytes() == PNG_BYTES
     assert (await api.post(f"{child_path}/stop")).status_code == 202
+    await wait_for_phase(api, child_path, "Stopped")
 
 
 async def test_a_refused_start_with_an_image_leaves_no_directory(api, tmp_path):

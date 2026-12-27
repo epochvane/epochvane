@@ -248,11 +248,9 @@ def create_app(
 
     @app.get("/runs")
     async def runs(limit: int = 25) -> list[RunSummary]:
-        summaries = []
         query = "WorkflowType='AgentRunWorkflow'"
-        async for execution in client.list_workflows(query, limit=limit):
-            summaries.append(await _summary(execution))
-        return summaries
+        executions = [execution async for execution in client.list_workflows(query, limit=limit)]
+        return list(await asyncio.gather(*(_summary(execution) for execution in executions)))
 
     @app.get("/runs/{namespace}/{uid}")
     async def run(namespace: str, uid: str) -> RunStatus:
@@ -334,10 +332,10 @@ def create_app(
         source = events.follow(uid, after) if follow else _iterate(events.read(uid, after))
         return StreamingResponse(_sse(source), media_type="text/event-stream")
 
-    async def _status(workflow_id: str, timeout: float | None = None) -> RunStatus | None:
+    async def _status(workflow_id: str, timeout: float = 5) -> RunStatus | None:
         try:
             query = client.get_workflow_handle(workflow_id).query(AgentRunWorkflow.status)
-            return await asyncio.wait_for(query, timeout) if timeout else await query
+            return await asyncio.wait_for(query, timeout)
         except (RPCError, WorkflowQueryFailedError, TimeoutError):
             return None
 
@@ -360,7 +358,7 @@ def create_app(
         _, namespace, uid = execution.id.split("/", 2)
         memo = await execution.memo()
         status = (
-            await _status(execution.id)
+            await _status(execution.id, timeout=2)
             if execution.status
             in (WorkflowExecutionStatus.RUNNING, WorkflowExecutionStatus.CONTINUED_AS_NEW)
             else await _finished_status(execution)

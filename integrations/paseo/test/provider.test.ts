@@ -2965,3 +2965,40 @@ test("a refused image after an interrupt does not stop the run", async () => {
   );
   await connection.close();
 });
+
+test("an image-only message after an interrupt does not stop the run", async () => {
+  const { api, events, send, connection } = await started();
+  await send({ type: "session.interrupt", requestId: "i1", sessionId: "s1" });
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: {
+        type: "message",
+        content: [{ type: "image", data: PNG, mimeType: "image/png" }],
+      },
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.ok(!api.posts.some((post) => post.path === `${PATH}/stop`));
+  assert.deepEqual(
+    turns(events).map((turn) => turn.state),
+    ["started", "canceled", "started"],
+  );
+  const note = timelineItems(events).find((item) => item.id === "refused-m2");
+  assert.equal(
+    note?.type === "notification" ? note.message : undefined,
+    "Say in the message what to do with the attached image The message was not sent; send it again without that image or with another one.",
+  );
+  const result = events.find(
+    (event) =>
+      event.type === "session.prompt_result" && event.clientMessageId === "m2",
+  );
+  assert.equal(
+    result?.type === "session.prompt_result" && result.result.type === "failed" && result.result.error?.message,
+    "Say in the message what to do with the attached image",
+  );
+  await connection.close();
+});

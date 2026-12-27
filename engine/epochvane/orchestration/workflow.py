@@ -28,7 +28,14 @@ with workflow.unsafe.imports_passed_through():
     )
     from epochvane.attachments import event_data, with_image_names
     from epochvane.events import EventKind, RunEvent
-    from epochvane.resolution import IMPLEMENTER, PLANNER, REVIEWER, TAKEOVER, RunSnapshot
+    from epochvane.resolution import (
+        IMPLEMENTER,
+        PLANNER,
+        REVIEWER,
+        TAKEOVER,
+        ResolvedRole,
+        RunSnapshot,
+    )
     from epochvane.resources.profile import Approval
     from epochvane.runtimes import FailureKind
     from epochvane.scm import BaseMerge, Workspace
@@ -360,7 +367,19 @@ class AgentRunWorkflow:
             return False
         if not workflow.patched(ATTACHMENTS):
             return False
-        return not snapshot.roles[IMPLEMENTER].model.vision
+        if IMPLEMENTER not in snapshot.roles:
+            return True
+        return not all(
+            self._role_sees_images(snapshot.roles[name])
+            for name in (IMPLEMENTER, TAKEOVER)
+            if name in snapshot.roles
+        )
+
+    def _role_sees_images(self, role: ResolvedRole) -> bool:
+        if role.fallback is not None and role.fallback not in role.permitted_models:
+            return False
+        candidates = [role, *(role.using(name) for name in role.permitted_models)]
+        return all(candidate.model.vision for candidate in candidates)
 
     async def _agree_plan(self, step: StepInput) -> Plan | None:
         snapshot = step.snapshot

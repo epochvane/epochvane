@@ -2087,13 +2087,29 @@ def _attachment_path(tmp_path, snapshot, saved):
     return str(AttachmentStore(tmp_path / "attachments").directory(snapshot.uid) / saved[0].file)
 
 
-def _with_implementer_vision(snapshot, vision):
+def _with_role_vision(snapshot, role_name, vision):
     roles = dict(snapshot.roles)
-    role = roles["implementer"]
-    roles["implementer"] = role.model_copy(
-        update={"model": role.model.model_copy(update={"vision": vision})}
+    role = roles[role_name]
+    roles[role_name] = role.model_copy(
+        update={
+            "model": role.model.model_copy(update={"vision": vision}),
+            "alternates": tuple(
+                alternate.model_copy(
+                    update={"model": alternate.model.model_copy(update={"vision": vision})}
+                )
+                for alternate in role.alternates
+            ),
+        }
     )
     return snapshot.model_copy(update={"roles": roles})
+
+
+def _skip_planning_snapshot(snapshot_for, tmp_path):
+    snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
+    snapshot = snapshot.model_copy(
+        update={"run": snapshot.run.model_copy(update={"skip_planning": True})}
+    )
+    return snapshot.model_copy(update={"attachments": _save_attachment(tmp_path, snapshot)})
 
 
 class ImagePlannerRuntime(RecordingRuntime):
@@ -2169,17 +2185,69 @@ async def test_skip_planning_still_plans_when_a_builder_cannot_see_images(
 ):
     for vision, planner_runs in ((False, True), (True, False)):
         runtime = RecordingRuntime()
-        snapshot = snapshot_for(approvals={"plan": "NotRequired", "push": "Denied"})
-        snapshot = snapshot.model_copy(
-            update={"run": snapshot.run.model_copy(update={"skip_planning": True})}
+        snapshot = _with_role_vision(
+            _skip_planning_snapshot(snapshot_for, tmp_path), "implementer", vision
         )
-        snapshot = snapshot.model_copy(update={"attachments": _save_attachment(tmp_path, snapshot)})
-        snapshot = _with_implementer_vision(snapshot, vision)
         async with make_worker(runtime) as worker:
             status = await result(await start_run(env.client, snapshot, worker.task_queue))
 
         assert status.phase == Phase.COMPLETED
         assert ("planner" in runtime.prompts) is planner_runs
+
+
+async def test_skip_planning_still_plans_when_a_permitted_model_cannot_see_images(
+    env, make_worker, snapshot_for, tmp_path
+):
+    snapshot = _with_role_vision(
+        _skip_planning_snapshot(snapshot_for, tmp_path), "implementer", True
+    )
+    role = snapshot.roles["implementer"]
+    assert role.alternates
+    roles = dict(snapshot.roles)
+    roles["implementer"] = role.model_copy(
+        update={
+            "alternates": (
+                role.alternates[0].model_copy(
+                    update={"model": role.alternates[0].model.model_copy(update={"vision": False})}
+                ),
+                *role.alternates[1:],
+            )
+        }
+    )
+    snapshot = snapshot.model_copy(update={"roles": roles})
+    runtime = RecordingRuntime()
+    async with make_worker(runtime) as worker:
+        status = await result(await start_run(env.client, snapshot, worker.task_queue))
+
+    assert status.phase == Phase.COMPLETED
+    assert "planner" in runtime.prompts
+
+
+async def test_skip_planning_still_plans_when_the_takeover_role_cannot_see_images(
+    env, make_worker, snapshot_for, tmp_path
+):
+    snapshot = _with_role_vision(
+        _skip_planning_snapshot(snapshot_for, tmp_path), "implementer", True
+    )
+    roles = dict(snapshot.roles)
+    roles["takeover"] = roles["implementer"].model_copy(
+        update={
+            "model": roles["implementer"].model.model_copy(update={"vision": False}),
+            "alternates": tuple(
+                alternate.model_copy(
+                    update={"model": alternate.model.model_copy(update={"vision": False})}
+                )
+                for alternate in roles["implementer"].alternates
+            ),
+        }
+    )
+    snapshot = snapshot.model_copy(update={"roles": roles})
+    runtime = RecordingRuntime()
+    async with make_worker(runtime) as worker:
+        status = await result(await start_run(env.client, snapshot, worker.task_queue))
+
+    assert status.phase == Phase.COMPLETED
+    assert "planner" in runtime.prompts
 
 
 async def test_published_run_never_publishes_or_records_an_attachment(
