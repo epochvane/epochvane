@@ -99,6 +99,7 @@ class RouteRequest(Model):
     plan: str = ""
     files: tuple[str, ...] = ()
     client_message_id: str | None = None
+    attachments: tuple[AttachmentUpload, ...] = ()
 
 
 class RouteReply(Route):
@@ -272,6 +273,7 @@ def create_app(
 
     @app.post("/chats/route")
     async def route(body: RouteRequest) -> RouteReply:
+        stored = await _store(body.run, body.attachments)
         kwargs = {"task_queue": task_queue} if task_queue else {}
         try:
             route = await route_message(
@@ -283,6 +285,7 @@ def create_app(
                 plan=body.plan,
                 files=body.files,
                 client_message_id=body.client_message_id,
+                attachments=stored,
                 **kwargs,
             )
         except (RoutingFailed, WorkspaceGone) as error:
