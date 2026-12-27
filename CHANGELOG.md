@@ -18,9 +18,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   told the paths, and the planner writes what each task needs from an image into the task's
   instructions. `AgentModel` accepts `spec.vision` (default `false`); a builder sees the
   paths only when its model has vision, or when steering carried the image, and a request
-  with images is always planned when the builder's model has no vision, even with
-  `skipPlanning`. Events record each image's name, type and size, never its data. Guarded by
-  a new workflow patch, `attachments`, so runs without images replay unchanged.
+  with images, and a continuing run whose parent had images, is always planned when the
+  builder's model has no vision, even with `skipPlanning` and no new image. Events record
+  each image's name, type and size, never its data. Guarded by new workflow patches,
+  `attachments` and `inherited-images`, so runs without images replay unchanged.
 - Epochvane Bridge: `prompt.image` is declared, and image parts on a first message, a
   follow-up or a steering message are sent as attachments. The chat shows `1 image attached`;
   when an image is refused, the message is not sent, its text stays in the chat with the

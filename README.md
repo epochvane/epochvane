@@ -289,11 +289,11 @@ Role sandboxes mount the images read-only at `/attachments`; validation sandboxe
 With `--sandbox local`, agents read them at their real path. The planner, the per-task
 check, the reviewer and the chat router are told the files' paths. The planner writes what
 each task needs from an image into that task's instructions, so a builder whose model
-cannot see images still has the layout, sizes, colours and text. The builder gets the
-paths only when its `AgentModel` has `spec.vision: true` (default `false`), or when a
-steering message carried the image. A request with images is always planned when the
-builder's model has no vision, even with `skipPlanning`. Use a planner model that can see
-images.
+  cannot see images still has the layout, sizes, colours and text. The builder gets the
+  paths only when its `AgentModel` has `spec.vision: true` (default `false`), or when a
+  steering message carried the image. A request with images, and a continuing run whose
+  parent had images, is always planned when the builder's model has no vision, even with
+  `skipPlanning` and no new image. Use a planner model that can see images.
 
 ```yaml
 kind: AgentModel
@@ -611,7 +611,7 @@ do not, and (in mode b) the internet does.
   never reach the API or the Paseo Bridge.
 - **Upgrading the worker.** Workflow changes are guarded with Temporal patches (`failure-gates`,
   `run-budget`, `continues`, `publish-on-request`, `skip-planning`, `check-each-task`,
-  `update-from-base`, `blocked-plans`, `repeated-reviews`, `stop-messages`, `consumed-guidance`, `attachments`), and histories recorded
+  `update-from-base`, `blocked-plans`, `repeated-reviews`, `stop-messages`, `consumed-guidance`, `attachments`, `inherited-images`), and histories recorded
   before them are replayed in the test suite, so
   runs started on older code keep replaying after an upgrade and pick up failure gates for any later
   failure. Upgrade the worker before the API server and the Bridge. Runs

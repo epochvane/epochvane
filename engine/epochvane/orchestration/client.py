@@ -170,50 +170,49 @@ async def _parent_has_images(
 ) -> bool:
     if existing is not None and existing.has_images:
         return True
-    if await _run_history_has_images(client, description):
+    try:
+        if await _run_history_has_images(client, description):
+            return True
+        return await _routed_history_has_images(client, snapshot.namespace, parent_uid)
+    except Exception:
         return True
-    return await _routed_history_has_images(client, snapshot.namespace, parent_uid)
 
 
 async def _run_history_has_images(
     client: Client, description: WorkflowExecutionDescription
 ) -> bool:
-    try:
-        async for event in client.get_workflow_handle(description.id).fetch_history_events(
-            page_size=1000
-        ):
-            kind = event.WhichOneof("attributes")
-            if kind == "workflow_execution_started_event_attributes":
-                decoded = await client.data_converter.decode(
-                    event.workflow_execution_started_event_attributes.input.payloads,
-                    [RunSnapshot],
-                )
-                if decoded and (
-                    decoded[0].attachments
-                    or (decoded[0].continuation is not None and decoded[0].continuation.has_images)
-                ):
-                    return True
-            elif kind == "workflow_execution_signaled_event_attributes":
-                signaled = event.workflow_execution_signaled_event_attributes
-                if signaled.signal_name != "guide":
-                    continue
-                decoded = await client.data_converter.decode(signaled.input.payloads, [Guidance])
-                if decoded and decoded[0].attachments:
-                    return True
-    except Exception:
-        return False
+    async for event in client.get_workflow_handle(description.id).fetch_history_events(
+        page_size=1000
+    ):
+        kind = event.WhichOneof("attributes")
+        if kind == "workflow_execution_started_event_attributes":
+            decoded = await client.data_converter.decode(
+                event.workflow_execution_started_event_attributes.input.payloads,
+                [RunSnapshot],
+            )
+            if decoded and (
+                decoded[0].attachments
+                or (decoded[0].continuation is not None and decoded[0].continuation.has_images)
+            ):
+                return True
+        elif kind == "workflow_execution_signaled_event_attributes":
+            signaled = event.workflow_execution_signaled_event_attributes
+            if signaled.signal_name != "guide":
+                continue
+            decoded = await client.data_converter.decode(signaled.input.payloads, [Guidance])
+            if decoded and decoded[0].attachments:
+                return True
     return False
 
 
 async def _routed_history_has_images(client: Client, namespace: str, parent_uid: str) -> bool:
     prefix = f"epochvane-route/{namespace}/{parent_uid}/"
-    for query in (f"WorkflowId LIKE '{prefix}%'", "WorkflowType='RouteWorkflow'"):
-        try:
-            if await _scan_route_executions(client, query, prefix):
-                return True
-        except Exception:
-            continue
-    return False
+    try:
+        return await _scan_route_executions(
+            client, f"WorkflowId STARTS_WITH '{prefix}' AND WorkflowType='RouteWorkflow'", prefix
+        )
+    except Exception:
+        return await _scan_route_executions(client, "WorkflowType='RouteWorkflow'", prefix)
 
 
 async def _scan_route_executions(client: Client, query: str, prefix: str) -> bool:
