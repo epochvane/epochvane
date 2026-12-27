@@ -15,6 +15,7 @@ class LocalSandboxProvider:
             template=request.template,
             workspace=request.workspace,
             state=request.state_path,
+            attachments=request.attachments_path,
         )
 
     async def exec(

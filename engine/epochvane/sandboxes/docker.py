@@ -12,6 +12,7 @@ from .provider import ExecResult, Sandbox, SandboxRequest
 
 WORKSPACE = "/workspace"
 STATE = "/var/lib/epochvane"
+ATTACHMENTS = "/attachments"
 _ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
@@ -44,7 +45,14 @@ class DockerSandboxProvider:
         await self._docker_run("rm", "--force", name)
         await self._docker_run(*self.run_args(name, request), check=True)
         state = STATE if request.state_path else None
-        return Sandbox(name=name, template=request.template, workspace=WORKSPACE, state=state)
+        attachments = ATTACHMENTS if request.attachments_path else None
+        return Sandbox(
+            name=name,
+            template=request.template,
+            workspace=WORKSPACE,
+            state=state,
+            attachments=attachments,
+        )
 
     async def exec(
         self,
@@ -73,6 +81,11 @@ class DockerSandboxProvider:
             arg for path in request.read_only_paths for arg in ("--volume", f"{path}:{path}:ro")
         ]
         state = ["--volume", f"{request.state_path}:{STATE}"] if request.state_path else []
+        attachments = (
+            ["--volume", f"{request.attachments_path}:{ATTACHMENTS}:ro"]
+            if request.attachments_path
+            else []
+        )
         return [
             "run",
             "--detach",
@@ -104,6 +117,7 @@ class DockerSandboxProvider:
             f"{request.workspace}:{WORKSPACE}",
             *read_only,
             *state,
+            *attachments,
             "--workdir",
             WORKSPACE,
             self._image,
