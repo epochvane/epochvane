@@ -2990,7 +2990,7 @@ test("an image-only message after an interrupt does not stop the run", async () 
   const note = timelineItems(events).find((item) => item.id === "refused-m2");
   assert.equal(
     note?.type === "notification" ? note.message : undefined,
-    "Say in the message what to do with the attached image The message was not sent; send it again without that image or with another one.",
+    "Say in the message what to do with the attached image. The message was not sent; send it again with some text.",
   );
   const result = events.find(
     (event) =>

@@ -2250,6 +2250,36 @@ async def test_skip_planning_still_plans_when_the_takeover_role_cannot_see_image
     assert "planner" in runtime.prompts
 
 
+async def test_skip_planning_continuing_run_plans_when_only_the_parent_had_images(
+    env, make_worker, snapshot_for, tmp_path
+):
+    runtime = RecordingRuntime()
+    parent = snapshot_for(approvals=UNATTENDED)
+    saved = _save_attachment(tmp_path, parent)
+    parent = parent.model_copy(update={"attachments": saved})
+    async with make_worker(runtime) as worker:
+        status = await result(await start_run(env.client, parent, worker.task_queue))
+    assert status.phase == Phase.COMPLETED
+
+    child = snapshot_for(approvals=UNATTENDED)
+    for role_name in ("implementer", "takeover"):
+        if role_name in child.roles:
+            child = _with_role_vision(child, role_name, False)
+    child = child.model_copy(
+        update={
+            "run": child.run.model_copy(update={"skip_planning": True, "continues": parent.uid})
+        }
+    )
+    assert child.attachments == ()
+    runtime.prompts.clear()
+    async with make_worker(runtime) as worker:
+        status = await result(await start_run(env.client, child, worker.task_queue))
+
+    assert status.phase == Phase.COMPLETED
+    assert "planner" in runtime.prompts
+    assert _attachment_path(tmp_path, child, saved) in runtime.prompts["planner"][-1]
+
+
 async def test_published_run_never_publishes_or_records_an_attachment(
     env, make_worker, snapshot_for, origin, event_store, tmp_path
 ):

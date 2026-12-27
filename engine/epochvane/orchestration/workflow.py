@@ -80,6 +80,7 @@ STOP_MESSAGES = "stop-messages"
 UPDATE_FROM_BASE = "update-from-base"
 CONSUMED_GUIDANCE = "consumed-guidance"
 ATTACHMENTS = "attachments"
+INHERITED_IMAGES = "inherited-images"
 
 _RETRY = RetryPolicy(maximum_attempts=3)
 _AGENT_RETRY = RetryPolicy(
@@ -363,7 +364,12 @@ class AgentRunWorkflow:
         return await self._enter(Phase.COMPLETED)
 
     def _needs_planning_for_images(self, snapshot: RunSnapshot) -> bool:
-        if not snapshot.attachments:
+        inherited = (
+            snapshot.continuation is not None
+            and snapshot.continuation.has_images
+            and workflow.patched(INHERITED_IMAGES)
+        )
+        if not snapshot.attachments and not inherited:
             return False
         if not workflow.patched(ATTACHMENTS):
             return False

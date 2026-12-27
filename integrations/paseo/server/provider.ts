@@ -431,6 +431,7 @@ class Connection {
     prompt: Extract<ProviderInput, { type: "session.prompt" }>["prompt"],
     text: string,
     sentence: string,
+    advice: string = "send it again without that image or with another one.",
     parked: ParkedRun | undefined = this.unpark(session),
   ): Promise<void> {
     if (text)
@@ -451,7 +452,7 @@ class Connection {
         type: "notification",
         id: `refused-${prompt.clientMessageId}`,
         level: "error",
-        message: `${sentence} The message was not sent; send it again without that image or with another one.`,
+        message: `${sentence}${sentence.endsWith(".") ? "" : "."} The message was not sent; ${advice}`,
       },
     });
     this.emit({
@@ -506,6 +507,7 @@ class Connection {
         prompt,
         text,
         "Say in the message what to do with the attached image",
+        "send it again with some text.",
       );
     }
 
@@ -546,7 +548,7 @@ class Connection {
       }
     } catch (error) {
       if (!(error instanceof ImageRefusal)) throw error;
-      return this.refuseImages(session, prompt, text, error.sentence, parked);
+      return this.refuseImages(session, prompt, text, error.sentence, undefined, parked);
     }
     if (prompt.delivery === "steer" && !waitedRouting) {
       return reply({

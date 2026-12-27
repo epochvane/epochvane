@@ -64,6 +64,7 @@ class Continuation(Model):
     branch: str
     base: str
     keeps_checkpoints: bool = False
+    has_images: bool = False
 
 
 class RunSnapshot(Model):
