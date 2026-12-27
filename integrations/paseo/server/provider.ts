@@ -34,7 +34,18 @@ import {
 import { matchProject, repositoryKey } from "./projects";
 import { RunSummary } from "./summary";
 import { RunTasks } from "./tasks";
-import { FOLLOW_UP, guidanceId, requestId, timelineItem } from "./timeline";
+import {
+  type ImageAttachment,
+  imagesOf,
+  refusedImages,
+} from "./images";
+import {
+  FOLLOW_UP,
+  guidanceId,
+  requestId,
+  timelineItem,
+  withImageNote,
+} from "./timeline";
 import {
   checkpointOf,
   currentBranch,
@@ -47,6 +58,7 @@ import {
 
 const CAPABILITIES = [
   "prompt.message",
+  "prompt.image",
   "prompt.steer",
   "session.configure",
   "session.persistence",
@@ -61,6 +73,12 @@ const MODEL = {
   description: "The profile the Epochvane project names",
   isDefault: true,
 };
+class ImageRefusal extends Error {
+  constructor(readonly sentence: string) {
+    super(sentence);
+  }
+}
+
 type ProviderModel = ProviderConfigState["models"][number];
 const RECONNECT_MS = 2000;
 const STOP_GRACE_MS = 5000;
@@ -408,6 +426,52 @@ class Connection {
     }
   }
 
+  private async refuseImages(
+    session: Session,
+    prompt: Extract<ProviderInput, { type: "session.prompt" }>["prompt"],
+    text: string,
+    sentence: string,
+    parked: ParkedRun | undefined = this.unpark(session),
+  ): Promise<void> {
+    this.emit({
+      type: "timeline.item",
+      sessionId: session.id,
+      item: {
+        type: "user_message",
+        id: guidanceId(prompt.clientMessageId),
+        text,
+        clientMessageId: prompt.clientMessageId,
+      },
+    });
+    this.emit({
+      type: "timeline.item",
+      sessionId: session.id,
+      item: {
+        type: "notification",
+        id: `refused-${prompt.clientMessageId}`,
+        level: "error",
+        message: `${sentence} The message was not sent; send it again without that image or with another one.`,
+      },
+    });
+    this.emit({
+      type: "session.prompt_result",
+      sessionId: session.id,
+      clientMessageId: prompt.clientMessageId,
+      result: { type: "failed", error: { message: sentence } },
+    });
+    if (session.routing?.interrupted && !session.routing.canceled)
+      this.unparkRouting(session.routing);
+    if (parked) {
+      this.startTurn(
+        session,
+        parked.run,
+        `resume-${parked.run.uid}-${prompt.clientMessageId}`,
+        parked.after,
+      );
+      await this.askAgain(session);
+    }
+  }
+
   private async prompt(
     session: Session,
     prompt: Extract<ProviderInput, { type: "session.prompt" }>["prompt"],
@@ -426,11 +490,19 @@ class Connection {
       });
     const text =
       prompt.input.type === "message" ? contentText(prompt.input.content) : "";
+    const images =
+      prompt.input.type === "message" ? imagesOf(prompt.input.content) : [];
     if (!text)
       return reply({
         type: "failed",
-        error: { message: "Send a message describing the work" },
+        error: {
+          message: images.length
+            ? "Say in the message what to do with the attached image"
+            : "Send a message describing the work",
+        },
       });
+    const refused = refusedImages(images);
+    if (refused) return this.refuseImages(session, prompt, text, refused);
 
     // A message typed while a routing turn was interrupted is the follow-up
     // Paseo interrupts for; unpark that turn so both messages are handled.
@@ -451,16 +523,25 @@ class Connection {
     // While the run works, a message steers the step in progress (it resumes the same session
     // with the message), as a coding agent would. At a decision it is feedback for that decision.
     const steer = prompt.delivery === "steer" || !active?.permission;
-    if (active && (await this.guide(session, active.run, text, prompt, steer))) {
-      return reply({ type: "steer", turnId: active.turnId });
-    }
-    const parked = this.unpark(session);
-    if (parked && (await this.guide(session, parked.run, text, prompt, true))) {
-      const turnId = `turn-${parked.run.uid}-${prompt.clientMessageId}`;
-      reply({ type: "turn", turnId });
-      this.startTurn(session, parked.run, turnId, parked.after);
-      await this.askAgain(session);
-      return;
+    let parked: ParkedRun | undefined;
+    try {
+      if (
+        active &&
+        (await this.guide(session, active.run, text, prompt, steer, images))
+      ) {
+        return reply({ type: "steer", turnId: active.turnId });
+      }
+      parked = this.unpark(session);
+      if (parked && (await this.guide(session, parked.run, text, prompt, true, images))) {
+        const turnId = `turn-${parked.run.uid}-${prompt.clientMessageId}`;
+        reply({ type: "turn", turnId });
+        this.startTurn(session, parked.run, turnId, parked.after);
+        await this.askAgain(session);
+        return;
+      }
+    } catch (error) {
+      if (!(error instanceof ImageRefusal)) throw error;
+      return this.refuseImages(session, prompt, text, error.sentence, parked);
     }
     if (prompt.delivery === "steer" && !waitedRouting) {
       return reply({
@@ -520,8 +601,12 @@ class Connection {
         false,
         undefined,
         await this.publishBranch(session, project),
+        false,
+        images,
       );
     } catch (error) {
+      if (images.length && error instanceof ApiError && error.status === 422)
+        return this.refuseImages(session, prompt, text, refusalText(error));
       return reply({ type: "failed", error: { message: refusalText(error) } });
     }
     session.objective = text;
@@ -537,7 +622,7 @@ class Connection {
       item: {
         type: "user_message",
         id: requestId(run.uid),
-        text,
+        text: withImageNote(text, images.length),
         clientMessageId: prompt.clientMessageId,
       },
     });
@@ -721,6 +806,7 @@ class Connection {
     clientMessageId?: string,
     branch?: string,
     updateFromBase = false,
+    images: ImageAttachment[] = [],
   ): Promise<RunRef> {
     const body = {
       project,
@@ -733,6 +819,7 @@ class Connection {
       ...(updateFromBase ? { updateFromBase: true } : {}),
       ...(clientMessageId ? { clientMessageId } : {}),
       ...(branch ? { branch } : {}),
+      ...(images.length ? { attachments: images } : {}),
     };
     if (!continues) return this.deps.api.post<RunRef>("/runs", body);
     return this.whileClosing(() => this.deps.api.post<RunRef>("/runs", body));
@@ -761,15 +848,19 @@ class Connection {
     text: string,
     prompt: Extract<ProviderInput, { type: "session.prompt" }>["prompt"],
     interrupt = prompt.delivery === "steer",
+    images: ImageAttachment[] = [],
   ): Promise<boolean> {
     try {
       await this.deps.api.post(`${runPath(run)}/messages`, {
         text,
         interrupt,
         clientMessageId: prompt.clientMessageId,
+        ...(images.length ? { attachments: images } : {}),
       });
     } catch (error) {
       if (error instanceof ApiError && error.status === 409) return false;
+      if (error instanceof ApiError && error.status === 422 && images.length)
+        throw new ImageRefusal(refusalText(error));
       throw error;
     }
     this.emit({
@@ -778,7 +869,7 @@ class Connection {
       item: {
         type: "user_message",
         id: guidanceId(prompt.clientMessageId),
-        text,
+        text: withImageNote(text, images.length),
         clientMessageId: prompt.clientMessageId,
       },
     });

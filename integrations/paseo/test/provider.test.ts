@@ -2670,3 +2670,180 @@ test("a message at a decision is feedback for it, not an interrupt", async () =>
   });
   await connection.close();
 });
+
+const PNG = "UE5HREJJTi1QQkN";
+
+test("the connection offers prompt.image when asked for it", async () => {
+  const { connection } = await started(50, ["prompt.message", "prompt.image", "prompt.steer"]);
+  assert.ok(connection.capabilities.includes("prompt.image"));
+  await connection.close();
+});
+
+test("a first message with an image posts attachments and shows the count, not the data", async () => {
+  const { api, events, send, connection } = await startedWithPersistence(undefined, { project: "demo" });
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m1",
+      delivery: "auto",
+      input: {
+        type: "message",
+        content: [
+          { type: "text", text: "Match this screenshot" },
+          { type: "image", data: PNG, mimeType: "image/png" },
+        ],
+      },
+    },
+  });
+  assert.deepEqual(runBody(api).attachments, [
+    { name: "image-1.png", mimeType: "image/png", data: PNG },
+  ]);
+  assert.equal(runBody(api).objective, "Match this screenshot");
+  const items = timelineItems(events);
+  const first = items.find((item) => item.id === "request-run-1");
+  assert.equal(
+    first?.type === "user_message" ? first.text : undefined,
+    "Match this screenshot\n\n_1 image attached_",
+  );
+  assert.ok(!JSON.stringify(items).includes(PNG));
+  await connection.close();
+});
+
+test("a steering message posts its image as an attachment", async () => {
+  const { api, events, send, connection } = await started();
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "steer",
+      input: {
+        type: "message",
+        content: [
+          { type: "text", text: "Use this design instead" },
+          { type: "image", data: PNG, mimeType: "image/png" },
+        ],
+      },
+    },
+  });
+  assert.deepEqual(api.posts.at(-1), {
+    path: `${PATH}/messages`,
+    body: {
+      text: "Use this design instead",
+      interrupt: true,
+      clientMessageId: "m2",
+      attachments: [{ name: "image-1.png", mimeType: "image/png", data: PNG }],
+    },
+  });
+  const item = timelineItems(events).find((entry) => entry.id === "guidance-m2");
+  assert.equal(
+    item?.type === "user_message" && item.text,
+    "Use this design instead\n\n_1 image attached_",
+  );
+  await connection.close();
+});
+
+function assertRefused(events: ProviderEvent[], clientMessageId: string, sentence: string) {
+  const items = timelineItems(events);
+  const kept = items.find((item) => item.id === `guidance-${clientMessageId}`);
+  assert.equal(kept?.type === "user_message" ? kept.text : undefined, "Keep this text");
+  const note = items.find((item) => item.id === `refused-${clientMessageId}`);
+  assert.equal(
+    note?.type === "notification" ? note.message : undefined,
+    `${sentence} The message was not sent; send it again without that image or with another one.`,
+  );
+  const result = events.find(
+    (event) =>
+      event.type === "session.prompt_result" && event.clientMessageId === clientMessageId,
+  );
+  assert.equal(
+    result?.type === "session.prompt_result" && result.result.type === "failed" && result.result.error?.message,
+    sentence,
+  );
+}
+
+test("an SVG image posts nothing but keeps the text and says why", async () => {
+  const { api, events, send, connection } = await started();
+  const before = api.posts.length;
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "steer",
+      input: {
+        type: "message",
+        content: [
+          { type: "text", text: "Keep this text" },
+          { type: "image", data: "c3Zn", mimeType: "image/svg+xml" },
+        ],
+      },
+    },
+  });
+  assert.equal(api.posts.length, before);
+  assertRefused(
+    events,
+    "m2",
+    "image-1 is image/svg+xml; only PNG, JPEG, WebP and GIF images can be attached.",
+  );
+  await connection.close();
+});
+
+test("an engine 422 for an image is handled as a refusal", async () => {
+  const { api, events, send, connection } = await startedWithPersistence(undefined, { project: "demo" });
+  api.reject = (path) =>
+    path === "/runs"
+      ? new ApiError('POST /runs: {"detail":"image-1.png is not a PNG, JPEG, WebP or GIF image."}', 422)
+      : undefined;
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m1",
+      delivery: "auto",
+      input: {
+        type: "message",
+        content: [
+          { type: "text", text: "Keep this text" },
+          { type: "image", data: PNG, mimeType: "image/png" },
+        ],
+      },
+    },
+  });
+  assert.deepEqual(api.posts, []);
+  assertRefused(events, "m1", "image-1.png is not a PNG, JPEG, WebP or GIF image.");
+  await connection.close();
+});
+
+test("a refused image after an interrupt does not stop the run", async () => {
+  const { api, events, send, connection } = await started();
+  await send({ type: "session.interrupt", requestId: "i1", sessionId: "s1" });
+  await send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "m2",
+      delivery: "auto",
+      input: {
+        type: "message",
+        content: [
+          { type: "text", text: "Keep this text" },
+          { type: "image", data: "c3Zn", mimeType: "image/svg+xml" },
+        ],
+      },
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.ok(!api.posts.some((post) => post.path === `${PATH}/stop`));
+  assert.deepEqual(
+    turns(events).map((turn) => turn.state),
+    ["started", "canceled", "started"],
+  );
+  assertRefused(
+    events,
+    "m2",
+    "image-1 is image/svg+xml; only PNG, JPEG, WebP and GIF images can be attached.",
+  );
+  await connection.close();
+});
