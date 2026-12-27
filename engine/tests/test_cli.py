@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
@@ -8,6 +9,14 @@ from epochvane.cli.main import app
 from epochvane.sandboxes import DockerLimits
 
 runner = CliRunner()
+
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"pixels"
+
+
+def _write_image(tmp_path, name="page.png", data=PNG_BYTES):
+    path = tmp_path / name
+    path.write_bytes(data)
+    return path
 
 
 def test_validate_counts_kinds(examples_dir):
@@ -294,3 +303,125 @@ def test_run_reports_branch_refusals(offline, examples_dir, monkeypatch):
     result = runner.invoke(app, args)
     assert result.exit_code != 0
     assert "branch x already has commits" in result.output
+
+
+def test_guide_attaches_an_image(offline, tmp_path):
+    image = _write_image(tmp_path)
+    events = tmp_path / "events"
+    result = runner.invoke(
+        app,
+        [
+            "guide",
+            "epochvane/epochvane/u-1",
+            "Match this",
+            "--attach",
+            str(image),
+            "--events",
+            str(events),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    (signal, guidance), _ = offline.calls["signal"]
+    assert signal is main.AgentRunWorkflow.guide
+    assert guidance.text == "Match this"
+    assert len(guidance.attachments) == 1
+    attachment = guidance.attachments[0]
+    assert (attachment.name, attachment.mime_type, attachment.size) == (
+        "page.png",
+        "image/png",
+        len(PNG_BYTES),
+    )
+    stored = list((events / "attachments" / "u-1").iterdir())
+    assert len(stored) == 1
+    assert stored[0].read_bytes() == PNG_BYTES
+
+
+def test_guide_refuses_an_unsupported_attachment(offline, tmp_path):
+    image = _write_image(tmp_path, name="page.svg", data=b"<svg/>")
+    result = runner.invoke(
+        app,
+        [
+            "guide",
+            "epochvane/epochvane/u-1",
+            "Match this",
+            "--attach",
+            str(image),
+            "--events",
+            str(tmp_path / "events"),
+        ],
+    )
+    assert result.exit_code != 0
+    assert "only PNG, JPEG, WebP and GIF images can be attached" in result.output
+    assert "signal" not in offline.calls
+
+
+def test_run_attaches_an_image(offline, examples_dir, tmp_path, monkeypatch):
+    image = _write_image(tmp_path)
+    events = tmp_path / "events"
+    snapshots = []
+
+    async def record_start(client, snapshot):
+        snapshots.append(snapshot)
+        return SimpleNamespace(id="epochvane/epochvane/u-1")
+
+    monkeypatch.setattr(main, "start_run", record_start)
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            str(examples_dir / "slugify-truncate.yaml"),
+            "--config",
+            str(examples_dir / "epochvane.yaml"),
+            "--attach",
+            str(image),
+            "--events",
+            str(events),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == "epochvane/epochvane/u-1"
+    assert len(snapshots) == 1
+    snapshot = snapshots[0]
+    assert len(snapshot.attachments) == 1
+    attachment = snapshot.attachments[0]
+    assert (attachment.name, attachment.mime_type, attachment.size) == (
+        "page.png",
+        "image/png",
+        len(PNG_BYTES),
+    )
+    assert (events / "attachments" / snapshot.uid).is_dir()
+
+
+def test_run_discards_attachments_when_start_is_refused(
+    offline, examples_dir, tmp_path, monkeypatch
+):
+    from epochvane.orchestration import BranchRefused
+
+    image = _write_image(tmp_path)
+    events = tmp_path / "events"
+    uids = []
+
+    async def raise_refused(client, snapshot):
+        uids.append(snapshot.uid)
+        raise BranchRefused("branch x already has commits")
+
+    monkeypatch.setattr(main, "start_run", raise_refused)
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            str(examples_dir / "slugify-truncate.yaml"),
+            "--config",
+            str(examples_dir / "epochvane.yaml"),
+            "--branch",
+            "x",
+            "--attach",
+            str(image),
+            "--events",
+            str(events),
+        ],
+    )
+    assert result.exit_code != 0
+    assert "branch x already has commits" in result.output
+    assert len(uids) == 1
+    assert not (events / "attachments" / uids[0]).exists()
