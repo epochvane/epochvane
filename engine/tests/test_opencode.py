@@ -236,6 +236,30 @@ async def test_a_retry_continues_the_session_with_persisted_state():
     assert reply.session_id == "ses_1"
 
 
+def test_vision_model_enables_image_input():
+    request = make_request()
+    request = replace(request, model=request.model.model_copy(update={"vision": True}))
+    model = opencode_config(request)["provider"]["epochvane"]["models"]["coder"]
+    assert model["attachment"] is True
+    assert model["modalities"] == {"input": ["text", "image"], "output": ["text"]}
+
+
+def test_attachments_directory_is_allowed_outside_the_workspace():
+    config = opencode_config(make_request(), "/attachments")
+    assert config["permission"]["external_directory"] == {"/attachments/*": "allow"}
+    assert config["permission"]["edit"] == "allow"
+    assert config["permission"]["bash"] == "allow"
+    assert config["permission"]["webfetch"] == "deny"
+
+
+def test_no_vision_or_attachments_keys_by_default():
+    config = opencode_config(make_request())
+    model = config["provider"]["epochvane"]["models"]["coder"]
+    assert "attachment" not in model
+    assert "modalities" not in model
+    assert "external_directory" not in config["permission"]
+
+
 def test_output_limit_comes_from_the_model():
     request = make_request()
     model = request.model.model_copy(update={"max_output_tokens": 32000})
