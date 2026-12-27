@@ -15,6 +15,7 @@ from temporalio.client import (
 from temporalio.service import RPCError
 
 from epochvane.agents import Route
+from epochvane.attachments import Attachment, AttachmentError, AttachmentStore, AttachmentUpload
 from epochvane.config import ConfigurationProvider, ResourceNotFound
 from epochvane.events import JsonlEventStore, RunEvent
 from epochvane.orchestration import (
@@ -67,6 +68,7 @@ class RunRequest(Model):
     update_from_base: bool = False
     client_message_id: str | None = None
     namespace: str = "epochvane"
+    attachments: tuple[AttachmentUpload, ...] = ()
 
 
 class RunSummary(Model):
@@ -107,6 +109,7 @@ class MessageRequest(Model):
     text: str = Field(min_length=1)
     interrupt: bool = False
     client_message_id: str | None = None
+    attachments: tuple[AttachmentUpload, ...] = ()
 
 
 class ProjectSummary(Model):
@@ -135,8 +138,23 @@ def create_app(
     config: ConfigurationProvider,
     events: JsonlEventStore,
     task_queue: str | None = None,
+    attachments: AttachmentStore | None = None,
 ) -> FastAPI:
     app = FastAPI(title="Epochvane")
+
+    async def _store(run: str, uploads: tuple[AttachmentUpload, ...]) -> tuple[Attachment, ...]:
+        if not uploads:
+            return ()
+        if attachments is None:
+            raise HTTPException(422, "This server is not set up to store images.")
+        try:
+            return await asyncio.to_thread(attachments.save, run, uploads)
+        except AttachmentError as error:
+            raise HTTPException(422, str(error)) from error
+
+    def _discard(run: str) -> None:
+        if attachments is not None:
+            attachments.discard(run)
 
     @app.get("/projects")
     async def projects() -> list[ProjectSummary]:
@@ -198,16 +216,23 @@ def create_app(
             snapshot = RunResolver(config.load()).resolve(run, request.models)
         except ResolutionError as error:
             raise HTTPException(422, str(error)) from error
+        stored = await _store(uid, request.attachments)
+        if stored:
+            snapshot = snapshot.model_copy(update={"attachments": stored})
         kwargs = {"task_queue": task_queue} if task_queue else {}
         try:
             await start_run(client, snapshot, **kwargs)
         except ParentStillRunning as error:
+            _discard(uid)
             raise HTTPException(409, str(error)) from error
         except ContinuationError as error:
+            _discard(uid)
             raise HTTPException(422, str(error)) from error
         except BranchRefused as error:
+            _discard(uid)
             raise HTTPException(422, str(error)) from error
         except BranchCheckFailed as error:
+            _discard(uid)
             raise HTTPException(502, str(error)) from error
         except RPCError as error:
             raise HTTPException(503, f"the workflow service is unavailable: {error}") from error
@@ -284,9 +309,13 @@ def create_app(
 
     @app.post("/runs/{namespace}/{uid}/messages", status_code=202)
     async def message(namespace: str, uid: str, body: MessageRequest) -> None:
+        stored = await _store(uid, body.attachments)
         handle = client.get_workflow_handle(_workflow_id(namespace, uid))
         guidance = Guidance(
-            text=body.text, interrupt=body.interrupt, client_message_id=body.client_message_id
+            text=body.text,
+            interrupt=body.interrupt,
+            client_message_id=body.client_message_id,
+            attachments=stored,
         )
         await _signal(handle.signal(AgentRunWorkflow.guide, guidance))
 
