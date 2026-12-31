@@ -63,6 +63,19 @@ export const publication = z.object({
 });
 export type Publication = z.infer<typeof publication>;
 
+export const changeRequest = z.object({
+  number: z.number(),
+  url: z.string(),
+  title: z.string(),
+  state: z.enum(["draft", "open", "merged", "closed"]),
+  checks: z.enum(["passing", "failing", "pending", "none", "unknown"]),
+  conflicts: z.boolean().nullish(),
+  review: z.enum(["approved", "changes_requested", "required"]).nullish(),
+  mergedAt: z.string().nullish(),
+  mergeCommit: z.string().nullish(),
+});
+export type ChangeRequest = z.infer<typeof changeRequest>;
+
 export const runStatus = z.object({
   phase: z.string(),
   pendingDecision: pendingDecision.nullable(),

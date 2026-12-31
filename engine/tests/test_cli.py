@@ -425,3 +425,17 @@ def test_run_discards_attachments_when_start_is_refused(
     assert "branch x already has commits" in result.output
     assert len(uids) == 1
     assert not (events / "attachments" / uids[0]).exists()
+
+
+def test_check_access_fails_with_the_fix(tmp_path):
+    config = tmp_path / "project.yaml"
+    config.write_text(
+        "apiVersion: epochvane.io/v1alpha1\nkind: AgentProject\n"
+        "metadata: {name: shop, namespace: epochvane}\n"
+        "spec:\n  repository: {provider: GitHub, url: 'https://github.com/acme/shop.git', "
+        "credentialsRef: shop-repo}\n  defaultProfileRef: any\n"
+    )
+    result = CliRunner().invoke(app, ["check-access", "-c", str(config)])
+    assert result.exit_code == 1
+    assert "SHOP_REPO_TOKEN" in result.output
+    assert CliRunner().invoke(app, ["check-access", "-c", str(config), "-p", "no"]).exit_code == 2

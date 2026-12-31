@@ -45,6 +45,7 @@ from epochvane.resolution import (
     ResolvedRole,
     RunSnapshot,
 )
+from epochvane.resources.project import Repository
 from epochvane.runtimes import (
     AgentActivity,
     AgentRequest,
@@ -63,12 +64,15 @@ from epochvane.runtimes import (
 from epochvane.sandboxes import Sandbox, SandboxProvider, SandboxRequest
 from epochvane.scm import (
     BaseMerge,
+    ChangeRequest,
     Checkpoint,
     ContinuationWorkspaceError,
     Git,
     GitError,
     LegacyWorkspaceError,
     Workspace,
+    access_env,
+    change_request_for,
     find_change_request,
     open_pull_request,
 )
@@ -166,11 +170,14 @@ class RunActivities:
     async def emit(self, event: RunEvent) -> None:
         await self._events.emit(event)
 
+    def _git_for(self, repository: Repository) -> Git:
+        return self._git.with_env(access_env(repository, self._secrets))
+
     @activity.defn(name="prepare_workspace")
     async def prepare_workspace(self, snapshot: RunSnapshot) -> Workspace:
         repository = snapshot.project.repository
         try:
-            return await self._git.clone(
+            return await self._git_for(repository).clone(
                 repository.url,
                 repository.default_branch,
                 snapshot.branch,
@@ -191,7 +198,7 @@ class RunActivities:
         )
         repository = snapshot.project.repository
         try:
-            workspace = await self._git.continue_from(
+            workspace = await self._git_for(repository).continue_from(
                 repository.url, repository.default_branch, parent, self._workspaces / snapshot.uid
             )
         except (LegacyWorkspaceError, ContinuationWorkspaceError) as error:
@@ -205,7 +212,8 @@ class RunActivities:
         repository = check.repository
         base = repository.default_branch
         try:
-            foreign = await self._git.has_foreign_commits(repository.url, base, check.branch)
+            git = self._git_for(repository)
+            foreign = await git.has_foreign_commits(repository.url, base, check.branch)
         except GitError as error:
             raise ApplicationError(Redactor().text(str(error))) from None
         if not foreign:
@@ -217,6 +225,14 @@ class RunActivities:
                 "or use another branch"
             )
         )
+
+    @activity.defn(name="change_request")
+    async def change_request(self, query: BranchCheck) -> ChangeRequest | None:
+        try:
+            env = access_env(query.repository, self._secrets)
+            return await change_request_for(query.repository, query.branch, env)
+        except GitError as error:
+            raise ApplicationError(Redactor().text(str(error))) from None
 
     @activity.defn(name="plan")
     @_recoverable(PLANNER)
@@ -333,7 +349,8 @@ class RunActivities:
                     await self._git.advance_to_checkpoint(workspace)
                 title = f"epochvane: {snapshot.run_name} work before merging {base_branch}"
                 await self._git.commit(workspace, title)
-            merge = await self._git.merge_base(workspace, base_branch)
+            git = self._git_for(snapshot.project.repository)
+            merge = await git.merge_base(workspace, base_branch)
             await self._record_merge(step, merge)
         except GitError as error:
             raise ApplicationError(Redactor().text(str(error))) from None
@@ -497,12 +514,13 @@ class RunActivities:
         commit = await self._commit(step)
         if commit is None:
             return Publication(branch=workspace.branch, commit=commit, pushed=False)
-        await self._git.push(workspace)
+        repository = snapshot.project.repository
+        env = access_env(repository, self._secrets)
+        await self._git.with_env(env).push(workspace)
         if not pull_request:
             return Publication(branch=workspace.branch, commit=commit, pushed=True)
-        repository = snapshot.project.repository
         try:
-            url = await find_change_request(repository, workspace) if reuse else None
+            url = await find_change_request(repository, workspace, env) if reuse else None
         except GitError as error:
             # the push landed; do not open a duplicate change request over an unknown state
             redacted = Redactor().text(str(error))
@@ -520,6 +538,7 @@ class RunActivities:
                     title,
                     snapshot.run.objective,
                     draft=snapshot.run.publication.mode != "MergeRequest",
+                    env=env,
                 )
             except GitError as error:
                 redacted = Redactor().text(str(error))

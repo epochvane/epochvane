@@ -30,7 +30,7 @@ from epochvane.orchestration import (
     start_run,
 )
 from epochvane.resolution import ResolutionError, RunResolver, RunSnapshot
-from epochvane.resources import AgentRun
+from epochvane.resources import AgentProject, AgentRun
 from epochvane.resources.run import AgentRunSpec
 from epochvane.runtimes import ClaudeCodeRuntime, OpenCodeRuntime, ScriptedRuntime
 from epochvane.sandboxes import (
@@ -40,6 +40,7 @@ from epochvane.sandboxes import (
     SandboxProvider,
     docker_network_exists,
 )
+from epochvane.scm import check_access as access_results
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False)
 
@@ -77,6 +78,38 @@ def validate(paths: Annotated[list[Path], typer.Argument(exists=True)]) -> None:
     counts = Counter(resource.kind for resource in store)
     for kind, count in sorted(counts.items()):
         typer.echo(f"{kind}: {count}")
+
+
+@app.command("check-access")
+def check_access(
+    config: ConfigOption,
+    project: Annotated[
+        list[str] | None, typer.Option("--project", "-p", help="Only this project (repeatable)")
+    ] = None,
+) -> None:
+    """Try each project's clone, push, change request and check access. Run it as the worker's
+    user with the worker's environment. Nothing is pushed or opened."""
+    projects = [p for p in YamlConfigurationProvider(*config).load().all(AgentProject)]
+    unknown = set(project or ()) - {p.metadata.name for p in projects}
+    if unknown:
+        raise typer.BadParameter(f"no such project: {', '.join(sorted(unknown))}")
+    chosen = [p for p in projects if not project or p.metadata.name in project]
+    marks = {"ok": "ok     ", "warning": "warning", "failed": "FAILED "}
+
+    async def check() -> bool:
+        passed = True
+        for found in sorted(chosen, key=lambda p: p.metadata.name):
+            repository = found.spec.repository
+            typer.echo(f"{found.metadata.name}  {repository.provider}  {repository.url}")
+            async for result in access_results(repository, EnvSecretResolver()):
+                passed = passed and result.status != "failed"
+                typer.echo(f"  {marks[result.status]}  {result.step:<15} {result.detail}".rstrip())
+                if result.fix:
+                    typer.echo(f"           fix: {result.fix}")
+        return passed
+
+    if not asyncio.run(check()):
+        raise typer.Exit(1)
 
 
 @app.command()

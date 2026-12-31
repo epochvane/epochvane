@@ -488,3 +488,33 @@ async def test_a_refused_start_with_an_image_leaves_no_directory(api, tmp_path):
     assert "no run with that id exists" in response.text
     root = tmp_path / "attachments"
     assert not root.exists() or not list(root.iterdir())
+
+
+async def test_change_request_of_a_run(api, monkeypatch):
+    from epochvane.scm import ChangeRequest, GitError
+
+    asked = []
+
+    async def look_up(repository, branch, env):
+        asked.append(branch)
+        if len(asked) == 2:
+            raise GitError("gh failed: Could not resolve to a Repository")
+        if len(asked) == 3:
+            return None
+        return ChangeRequest(
+            number=7, url="https://x.test/7", title="t", state="merged", checks="passing"
+        )
+
+    monkeypatch.setattr("epochvane.orchestration.activities.change_request_for", look_up)
+    body = {"project": "platform-ops", "objective": "x", "branch": "basket"}
+    created = (await api.post("/runs", json=body)).json()
+    path = f"/runs/epochvane/{created['uid']}/change-request"
+
+    found = await api.get(path)
+    assert (found.status_code, found.json()["state"]) == (200, "merged")
+    assert asked == ["basket"]
+    refused = await api.get(path)
+    assert refused.status_code == 502
+    assert "Could not resolve" in refused.json()["detail"]
+    assert (await api.get(path)).json() is None
+    assert (await api.get("/runs/epochvane/nope/change-request")).status_code == 404

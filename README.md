@@ -358,6 +358,70 @@ Config files support `${VAR}` and `${VAR:-default}`. Secrets referenced by `secr
 read from the environment as `NAME_KEY`. `examples/standalone` runs the same flow offline with a
 scripted runtime.
 
+### Adding a project
+
+A project is a repository that Epochvane can clone, push a branch to and open a pull or merge
+request on.
+
+1. **Create the repository** on GitHub, GitLab or any Git server, with at least one commit on its
+   default branch.
+2. **Give the worker access.** The worker does all Git work, never a sandbox. Choose one:
+
+   | | Clone and push | Pull and merge requests |
+   | --- | --- | --- |
+   | **The machine's logins** (simplest) | the worker user's SSH key, or `gh auth setup-git` for `https` URLs | `gh auth login` or `glab auth login` as the worker's user |
+   | **A token per project** (`credentialsRef`) | that token for `https://` URLs, still the SSH key for SSH URLs | that token |
+
+   Use a token per project when no single login can, or should, reach every repository: a
+   fine-grained GitHub token covers one account or organization only. The token needs:
+
+   | Provider | Permissions |
+   | --- | --- |
+   | GitHub, fine-grained | Contents: read and write (`https` URLs only), Pull requests: read and write. To show check results, Checks, Commit statuses and Actions: read |
+   | GitLab | `api` scope, and `write_repository` for `https` URLs, as a Developer or higher |
+
+3. **Describe it.** `credentialsRef: shop-repo` reads the token from `SHOP_REPO_TOKEN` in the
+   worker's environment; leave it out to use the machine's logins.
+
+   ```yaml
+   apiVersion: epochvane.io/v1alpha1
+   kind: AgentProject
+   metadata: {name: shop, namespace: epochvane}
+   spec:
+     repository:
+       provider: GitHub            # GitHub, GitLab, or Git for push without change requests
+       url: https://github.com/acme/shop.git
+       defaultBranch: main
+       credentialsRef: shop-repo   # optional
+     defaultProfileRef: private-development
+     validation:
+       commands: [make test]
+   ```
+
+4. **Check it** as the worker's user, with the worker's environment. Nothing is pushed or opened:
+
+   ```console
+   $ epochvane check-access -c config/ --project shop
+   shop  GitHub  https://github.com/acme/shop.git
+     ok       credentials     token from SHOP_REPO_TOKEN
+     ok       clone           main
+     ok       push            dry run, nothing pushed
+     ok       pull requests   can read; opening one is not tried here
+     ok       check results
+     warning  machine login   gh failed: GraphQL: Could not resolve to a Repository ...
+              fix: runs and chat status do not need this, but tools using this machine's own login, ...
+   ```
+
+5. **To use it from Paseo**, clone the repository on the machine that runs Paseo and add that folder
+   as a project (`paseo project create <path>`). The clone's `origin` must be the same repository as
+   `url`; `https` and SSH forms match each other. Start chats in a worktree, so the run publishes to
+   that worktree's branch.
+
+   A run's pull or merge request, its checks and its merge appear in the chat with the project's
+   access. Paseo's own pull request panel is separate: it uses the `gh` or `glab` login of the user
+   that runs Paseo. If the panel is empty for a repository, that login cannot see it; the
+   `machine login` line above says so.
+
 ### Paseo
 
 `integrations/paseo` is Epochvane Bridge, a Paseo plugin that adds **Epochvane as an agent
@@ -414,6 +478,10 @@ provider**. Each run is a normal Paseo chat:
   run's work. It never overwrites anything: a worktree with uncommitted changes, or a branch with
   commits the run does not have, is left alone and the chat says why. This needs the Paseo daemon
   to read the worker's workspaces, as when both run on the same host.
+- **See the pull or merge request.** Once a run has pushed, the overview shows the change request as
+  draft, open, merged or closed, with its checks, conflicts and review. The chat says when it is
+  merged, closed, starts to conflict or fails its checks. It is looked up every five minutes, or every
+  minute while checks run, until it is merged or closed.
 - **Publish to the worktree's branch.** When a chat starts a new run in a worktree, the Bridge
   sends that worktree's branch as `branch`, if the checkout's `origin` is the project's repository
   and the branch is not the project's default branch; a follow-up in the same chat keeps
@@ -472,6 +540,7 @@ Set the API URL (and namespace) under the plugin's Connection settings.
 | `POST /runs` | Start a run `{project, objective, name?, profile?, models?, continues?, branch?, skipPlanning?, updateFromBase?, attachments?}`; `attachments` is `[{name, mimeType, data}]` with base64 `data` (see [Attaching images](#attaching-images)); `models` maps a role to one of its permitted AgentModels, and `continues` names a finished run from the same project whose branch and work this run builds on. `skipPlanning` starts with one task from the request and no planner step, unless the profile requires plan approval. `updateFromBase` merges the current base into the continued run's branch (see [Updating from the base branch](#updating-from-the-base-branch)); it needs `continues`, else `422`. A parent that is still running is refused with `409`; an unknown parent or one from another project with `422`. `branch` names the branch to publish to instead of a generated one; it is refused with `422` when it is not a valid branch name, is the project's default branch, is combined with `continues`, or already has commits that are not in the default branch, and with `502` when the repository cannot be read for that check. The check runs on the worker, so a worker must be running to start a run with `branch`; upgrade the worker before the API server |
 | `GET /runs` | Recent runs with status |
 | `GET /runs/{ns}/{uid}` | Run status |
+| `GET /runs/{ns}/{uid}/change-request` | The newest pull or merge request from the run's branch, however it was opened, or `null`: `{number, url, title, state, checks, conflicts, review, mergedAt, mergeCommit}`. `state` is `draft`, `open`, `merged` or `closed`; `checks` is `passing`, `failing`, `pending`, `none`, or `unknown` when the credentials may not read check results. Looked up on the worker with the project's own access. `404` for an unknown run or project; `502` with the reason when the provider refuses |
 | `POST /runs/{ns}/{uid}/publish` | Publish a finished run `{pullRequest}`: push its branch and, when asked, open or reuse its change request. The request is the approval; no decision is asked. `404` for an unknown run; `409` while it is still running, already being published, or its workspace is gone; `422` when the profile denies pushing or change requests; `502` when git fails |
 | `POST /chats/route` | Route a message after a finished run `{namespace?, run, message, summary?, plan?, files?, clientMessageId?, attachments?}` and return `{kind, reply, pullRequest, error}`, where `kind` is `answer`, `publish`, `change`, `update` or `work`. `attachments` is `[{name, mimeType, data}]` with base64 `data`. The planner's runtime and model answer read-only and no run is started. `update` starts a continuing run with `updateFromBase`, merging the current base into the run's branch. If routing fails it returns `work` with `error` set. Like every agent step, routing stores a `usage` event with its token counts when the runtime reports them |
 | `POST /runs/{ns}/{uid}/decisions/{id}` | Answer a decision `{approved, comment?, model?}`; `model` retries a failed step with another permitted model |
@@ -484,6 +553,7 @@ Set the API URL (and namespace) under the plugin's Connection settings.
 | Command | Purpose |
 | --- | --- |
 | `epochvane validate PATH...` | Load and validate resources |
+| `epochvane check-access -c CONFIG` | Try each project's clone, push, change request and check access and print how to fix what fails; `--project NAME` (repeatable) picks projects. Pushes and opens nothing. Exits `1` when something a run needs fails |
 | `epochvane resolve RUN -c CONFIG` | Print the resolved run snapshot; `--branch <branch>` publishes to that branch instead of a generated one, as with `spec.branch` in an AgentRun file |
 | `epochvane run RUN -c CONFIG` | Start a run and print its workflow id; `--model role=AgentModel` (repeatable) picks a permitted model per role, `--branch <branch>` publishes to that branch instead of a generated one, and `--attach <file>` (repeatable) attaches an image. An AgentRun file may name the run it continues with `spec.continues: <run uid>`, publish to a branch with `spec.branch`, skip planning with `spec.skipPlanning: true`, and update from the base with `spec.updateFromBase: true` (needs `spec.continues`); refusals are reported as errors |
 | `epochvane status ID` | Show run phase, progress and pending decision |

@@ -47,6 +47,12 @@ import {
   withImageNote,
 } from "./timeline";
 import {
+  changeRequestNews,
+  type Intervals,
+  type Lookup,
+  watchChangeRequest,
+} from "./change-request";
+import {
   checkpointOf,
   currentBranch,
   followBranch,
@@ -91,6 +97,7 @@ export interface ProviderDeps {
   stopGraceMs?: number;
   continueRetryMs?: number;
   git?: Git;
+  changeRequestEvery?: Intervals;
 }
 
 interface ActiveRun {
@@ -129,6 +136,7 @@ interface Session {
   parked?: ParkedRun;
   syncing?: Promise<void>;
   syncNote?: string;
+  watching?: AbortController;
   summaries: Map<string, RunSummary>;
   tasks: Map<string, RunTasks>;
   usable: Set<string>;
@@ -204,6 +212,7 @@ class Connection {
         for (const session of this.sessions.values()) {
           if (session.routing) this.cancelRouting(session, session.routing);
           session.active?.abort.abort();
+          session.watching?.abort();
         }
         this.sessions.clear();
         this.listeners.clear();
@@ -252,6 +261,7 @@ class Connection {
         const closing = this.sessions.get(input.sessionId);
         if (closing?.routing) this.cancelRouting(closing, closing.routing);
         closing?.active?.abort.abort();
+        closing?.watching?.abort();
         this.sessions.delete(input.sessionId);
         this.emit({ type: "session.closed", sessionId: input.sessionId });
         this.emit({ type: "request.completed", requestId: input.requestId });
@@ -401,6 +411,8 @@ class Connection {
     }
     const latest = session.runs.at(-1);
     if (latest) this.publishMetrics(session, summaryOf(session, latest.uid).metrics());
+    const published = session.runs.filter((run) => summaryOf(session, run.uid).pushed).at(-1);
+    if (published) this.watchChangeRequest(session, published);
     return last && !last.terminal ? last : undefined;
   }
 
@@ -716,6 +728,7 @@ class Connection {
         },
       });
       await this.followPush(session, parent.uid, publication);
+      if (publication?.pushed) this.watchChangeRequest(session, parent);
       if (!routing.canceled)
         this.emit({
           type: "session.turn",
@@ -1241,6 +1254,33 @@ class Connection {
     }
     this.publishMetrics(session, metrics);
     void this.followPush(session, active.run.uid, status?.publication);
+    if (status?.publication?.pushed) this.watchChangeRequest(session, active.run);
+  }
+
+  private watchChangeRequest(session: Session, run: RunRef): void {
+    session.watching?.abort();
+    const watching = new AbortController();
+    session.watching = watching;
+    const onLookup = (lookup: Lookup) => {
+      const summary = summaryOf(session, run.uid);
+      const before = summary.recordLookup(lookup);
+      // while a run works, the overview shows that run
+      if (!session.active) this.publishMetrics(session, summary.metrics());
+      const news = lookup.request && changeRequestNews(before, lookup.request);
+      if (news)
+        this.emit({
+          type: "timeline.item",
+          sessionId: session.id,
+          item: { type: "notification", id: `change-request-${randomUUID()}`, ...news },
+        });
+    };
+    void watchChangeRequest(
+      this.deps.api,
+      run,
+      watching.signal,
+      onLookup,
+      this.deps.changeRequestEvery,
+    );
   }
 
   private publishMetrics(session: Session, metrics: ProviderMetric[]): void {

@@ -1,5 +1,6 @@
 import type { ProviderMetric } from "@getpaseo/plugin/server/provider";
-import type { Publication, RunEvent, RunStatus } from "../shared/epochvane";
+import type { ChangeRequest, Publication, RunEvent, RunStatus } from "../shared/epochvane";
+import { type Lookup, changeRequestMetrics } from "./change-request";
 
 type Tone = ProviderMetric["tone"];
 interface Shown {
@@ -43,6 +44,8 @@ export class RunSummary {
   private reviews = 0;
   private published?: string;
   private publication?: Publication;
+  private request?: ChangeRequest;
+  private requestProblem?: string;
   private planText?: string;
   private closing?: string;
   private reviewText?: string;
@@ -96,6 +99,18 @@ export class RunSummary {
 
   get outcome(): string | undefined {
     return this.phase;
+  }
+
+  get pushed(): boolean {
+    return this.publication?.pushed || this.published?.startsWith("pushed ") || false;
+  }
+
+  /** Keeps the last known state through a failed lookup; returns what was known before. */
+  recordLookup({ request, problem }: Lookup): ChangeRequest | undefined {
+    const before = this.request;
+    this.request = request ?? this.request;
+    this.requestProblem = problem;
+    return before;
   }
 
   recordPublication(publication: Publication): void {
@@ -163,13 +178,18 @@ export class RunSummary {
     }
     add("Publish", this.publish);
     const publication = status?.publication;
-    if (publication) {
+    if (this.request) {
+      if (publication) add("Branch", { value: publication.branch });
+      rows.push(...changeRequestMetrics(this.request));
+    } else if (publication) {
       add("Branch", { value: publication.branch });
       if (publication.url) add("Change request", { value: publication.url });
       else if (publication.error) add("Change request", { value: "not opened", tone: "warning" });
     } else if (this.published) {
       add("Published", { value: this.published });
     }
+    if (this.requestProblem)
+      add("Merge status check", { value: this.requestProblem, tone: "warning" });
     return rows;
   }
 

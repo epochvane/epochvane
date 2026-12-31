@@ -36,8 +36,10 @@ from epochvane.orchestration import (
     RunStillRunning,
     StopRequest,
     WorkspaceGone,
+    change_request_status,
     publish_run,
     route_message,
+    run_branch,
     start_run,
 )
 from epochvane.orchestration.activities import ROUTE_FALLBACK
@@ -51,6 +53,7 @@ from epochvane.resources import (
     RunUid,
 )
 from epochvane.resources.base import Model
+from epochvane.scm import ChangeRequest
 
 
 class RunRequest(Model):
@@ -264,6 +267,22 @@ def create_app(
         kwargs = {"task_queue": task_queue} if task_queue else {}
         try:
             return await publish_run(client, namespace, uid, body.pull_request, **kwargs)
+        except RequestRefused as error:
+            raise _refusal(error) from error
+        except RPCError as error:
+            raise HTTPException(503, f"the workflow service is unavailable: {error}") from error
+
+    @app.get("/runs/{namespace}/{uid}/change-request")
+    async def change_request(namespace: str, uid: str) -> ChangeRequest | None:
+        kwargs = {"task_queue": task_queue} if task_queue else {}
+        try:
+            project, branch = await run_branch(client, namespace, uid)
+            repository = config.load().get(AgentProject, project, namespace).spec.repository
+            if not branch:
+                return None
+            return await change_request_status(client, namespace, uid, repository, branch, **kwargs)
+        except ResourceNotFound as error:
+            raise HTTPException(404, f"project {project!r} is no longer configured") from error
         except RequestRefused as error:
             raise _refusal(error) from error
         except RPCError as error:
