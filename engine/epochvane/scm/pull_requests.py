@@ -1,5 +1,6 @@
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
 
 from epochvane.resources.project import Repository
@@ -65,7 +66,9 @@ def repository_location(url: str) -> tuple[str, str]:
     return match["host"], match["path"].removesuffix("/").removesuffix(".git")
 
 
-async def find_change_request(repository: Repository, workspace: Workspace) -> str | None:
+async def find_change_request(
+    repository: Repository, workspace: Workspace, env: Mapping[str, str] | None = None
+) -> str | None:
     """The open change request this branch already has, or None when there is none."""
     match repository.provider:
         case "GitHub":
@@ -98,7 +101,7 @@ async def find_change_request(repository: Repository, workspace: Workspace) -> s
             ]
         case _:
             return None
-    result = await run_process(command, Path(workspace.path), workspace.git_env)
+    result = await run_process(command, Path(workspace.path), {**(env or {}), **workspace.git_env})
     if not result.ok:
         raise GitError(f"{command[0]} failed: {result.stderr.strip()}")
     urls = _change_request_urls(result.stdout)
@@ -126,12 +129,17 @@ def _change_request_urls(output: str) -> list[str]:
 
 
 async def open_pull_request(
-    repository: Repository, workspace: Workspace, title: str, body: str, draft: bool
+    repository: Repository,
+    workspace: Workspace,
+    title: str,
+    body: str,
+    draft: bool,
+    env: Mapping[str, str] | None = None,
 ) -> str | None:
     command = pull_request_command(repository, workspace, title, body, draft)
     if command is None:
         return None
-    result = await run_process(command, Path(workspace.path), workspace.git_env)
+    result = await run_process(command, Path(workspace.path), {**(env or {}), **workspace.git_env})
     if not result.ok:
         raise GitError(f"{command[0]} failed: {result.stderr.strip()}")
     return result.stdout.strip().splitlines()[-1]

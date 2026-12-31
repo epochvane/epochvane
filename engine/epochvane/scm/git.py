@@ -1,8 +1,10 @@
 import asyncio
 import os
 import tempfile
+from collections.abc import Mapping
+from copy import copy
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
 from epochvane.resources.base import Model
 from epochvane.sandboxes import ExecResult, run_process
@@ -80,6 +82,27 @@ class BaseMerge(Model):
 
 
 class Git:
+    _env: Mapping[str, str] = {}
+
+    def with_env(self, env: Mapping[str, str]) -> Self:
+        if not env:
+            return self
+        bound = copy(self)
+        bound._env = {**self._env, **env}
+        return bound
+
+    async def shallow(self, url: str, branch: str, dest: Path) -> Workspace:
+        workspace = Workspace(path=str(dest / "tree"), branch=branch, base="")
+        clone = ("clone", "--quiet", "--depth", "1", "--no-checkout", "--branch", branch)
+        separate = ("--separate-git-dir", workspace.git_dir)
+        await self._exec(dest, "clone", (*clone, *separate, "--", url, workspace.path))
+        return workspace
+
+    async def can_push(self, workspace: Workspace, branch: str) -> None:
+        await self._run(
+            workspace, "push", "--dry-run", "--no-verify", "origin", f"HEAD:refs/heads/{branch}"
+        )
+
     async def last_checkpoint(self, workspace: Workspace) -> str:
         try:
             return (await self._run(workspace, "rev-parse", "--verify", CHECKPOINT_REF)).strip()
@@ -439,7 +462,7 @@ class Git:
         ).stdout
 
     async def _exec(self, cwd: Path, command: str, args: tuple[str, ...]) -> ExecResult:
-        result = await run_process(("git", *_HARDENING_ARGS, *args), cwd)
+        result = await run_process(("git", *_HARDENING_ARGS, *args), cwd, self._env)
         if not result.ok:
             raise GitError(f"git {command} failed: {result.stderr.strip()}")
         return result

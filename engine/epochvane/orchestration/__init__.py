@@ -1,5 +1,5 @@
 from .activities import RunActivities
-from .branches import BranchCheckWorkflow
+from .branches import BranchCheckWorkflow, ChangeRequestWorkflow
 from .chat import PublishWorkflow, RouteWorkflow
 from .client import (
     TASK_QUEUE,
@@ -24,6 +24,7 @@ from .contract import (
 )
 from .requests import (
     AlreadyPublishing,
+    LookupFailed,
     PublishDenied,
     PublishFailed,
     RequestRefused,
@@ -31,9 +32,11 @@ from .requests import (
     RunNotFound,
     RunStillRunning,
     WorkspaceGone,
+    change_request_status,
     finished_run,
     publish_run,
     route_message,
+    run_branch,
 )
 from .worker import build_worker
 from .workflow import AgentRunWorkflow
@@ -46,10 +49,12 @@ __all__ = [
     "BranchCheckWorkflow",
     "BranchError",
     "BranchRefused",
+    "ChangeRequestWorkflow",
     "ContinuationError",
     "Decision",
     "Failure",
     "Guidance",
+    "LookupFailed",
     "ParentNotFound",
     "ParentStillRunning",
     "PendingDecision",
@@ -68,9 +73,11 @@ __all__ = [
     "StopRequest",
     "WorkspaceGone",
     "build_worker",
+    "change_request_status",
     "connect",
     "finished_run",
     "publish_run",
     "route_message",
+    "run_branch",
     "start_run",
 ]

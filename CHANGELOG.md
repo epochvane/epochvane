@@ -7,6 +7,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 ### Added
+- Repository credentials per project: `spec.repository.credentialsRef` names the secret whose token
+  clones and pushes over `https` and opens and reads pull and merge requests, on GitHub and GitLab.
+  `credentialsRef: shop-repo` is read from `SHOP_REPO_TOKEN` in the worker's environment. The field
+  was accepted before but ignored: a project that sets it now fails with the variable's name until
+  the token is there. Without it, the worker's own logins are used as before.
+- `epochvane check-access`: tries each project's clone, push, change request and check access without
+  changing anything, and prints how to fix what fails. It also says when this machine's own login,
+  which Paseo's pull request panel uses, cannot see a repository its project token can.
+- `GET /runs/{ns}/{uid}/change-request`: the state, checks, conflicts, review and merge of the pull or
+  merge request from a run's branch, also when it was opened by hand. Upgrade the worker before the
+  API server.
+- Epochvane Bridge: the overview shows that status until the change request is merged or closed, and
+  the chat says when it is merged, closed, conflicts or fails its checks.
+- README: "Adding a project", from creating the repository to seeing its pull requests in Paseo.
 - Image attachments: a run request, a follow-up or a steering message can carry images
   (`attachments` on `POST /runs`, `POST /chats/route` and `POST /runs/{ns}/{uid}/messages`,
   and `--attach <file>` on `epochvane run` and `epochvane guide`). Accepted types are PNG,
