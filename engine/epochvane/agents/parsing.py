@@ -18,6 +18,7 @@ class _TaskReply(Model):
 
 
 class _PlanReply(Model):
+    title: str = ""
     summary: str = ""
     tasks: tuple[_TaskReply, ...] = ()
     blocked: str = ""
@@ -56,7 +57,7 @@ def parse_plan(text: str, first: int = 1) -> Plan:
         )
         for index, task in enumerate(reply.tasks, start=first)
     )
-    return Plan(summary=reply.summary, tasks=tasks)
+    return Plan(summary=reply.summary, tasks=tasks, title=reply.title.strip())
 
 
 def parse_check(text: str) -> TaskCheck:

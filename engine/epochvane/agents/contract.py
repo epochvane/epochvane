@@ -22,6 +22,8 @@ class Plan(Model):
     tasks: tuple[PlannedTask, ...]
     blocked: str = ""
     """Why a run cannot do this request; empty for a normal plan."""
+    title: str = ""
+    """The pull request title for the whole change; empty for plans stored before it existed."""
 
     def describe(self) -> str:
         return "\n".join([self.summary, *(f"- {task.title}" for task in self.tasks)])

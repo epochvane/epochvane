@@ -19,9 +19,13 @@ request) and never list a missing git operation as an issue; judge only the cont
 files."""
 
 _PLAN_FORMAT = """Respond with only a JSON object:
-{"summary": "<one paragraph>", "tasks": [{"title": "<short>", "instructions": "<detailed>",
+{"title": "<title of the whole change>", "summary": "<one paragraph>",
+  "tasks": [{"title": "<short>", "instructions": "<detailed>",
   "files": ["<path the change goes in>"], "doneWhen": "<what must be true at the end>",
   "test": "<one command that checks this task>"}]}
+The title and summary become the title and description of the pull request. Write the title in the
+imperative, at most 70 characters, saying what changes, with no run id and no trailing period.
+Write the summary for someone reviewing the change: what changes and why.
 Each task is built by a separate, less capable coding model that sees only its own task, so
 make tasks small and self-contained: one to three files, one behaviour, and a test it can run.
 Prefer several small ordered tasks over one broad one. Put in the instructions what the builder
@@ -164,7 +168,7 @@ def direct_plan(objective: str) -> Plan:
         title=title,
         instructions="Make the change the objective asks for, and nothing beyond it.",
     )
-    return Plan(summary=title, tasks=(task,))
+    return Plan(summary=title, tasks=(task,), title=title)
 
 
 def implementer_prompt(
