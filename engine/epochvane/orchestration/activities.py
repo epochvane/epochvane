@@ -42,6 +42,7 @@ from epochvane.resolution import (
     PLANNER,
     REVIEWER,
     TAKEOVER,
+    ChangeSummary,
     ResolvedRole,
     RunSnapshot,
 )
@@ -93,6 +94,7 @@ from .contract import (
     StepInput,
     TaskInput,
 )
+from .describing import change_body, requested_change
 from .failures import AgentFailure, classify
 
 AGENT_TIMEOUT = timedelta(hours=24)
@@ -127,6 +129,10 @@ def _recoverable[A: StepInput, R](role: str) -> Callable[[_Activity[A, R]], _Act
         return recover
 
     return decorate
+
+
+def _change(step: StepInput) -> ChangeSummary:
+    return step.change or requested_change(step.snapshot.run.objective)
 
 
 def _build_watchdog(task_input: TaskInput) -> ProgressWatchdog | None:
@@ -304,7 +310,7 @@ class RunActivities:
             done = TaskResult(
                 task_id=task.id, summary="interrupted: no progress", loop=loop.evidence
             )
-        await self._checkpoint(task_input, task.id, role)
+        await self._checkpoint(task_input, task.id, task.title, role)
         if done.loop:
             await self._emit(
                 task_input,
@@ -316,11 +322,14 @@ class RunActivities:
             )
         return done
 
-    async def _checkpoint(self, step: StepInput, step_name: str, role: str = IMPLEMENTER) -> None:
+    async def _checkpoint(
+        self, step: StepInput, step_name: str, title: str, role: str = IMPLEMENTER
+    ) -> None:
         # a client can follow the changes from this; failing to record it never fails the task
         try:
             checkpoint = await self._git.checkpoint(
-                step.workspace, f"epochvane: {step.snapshot.run_name} {step_name}"
+                step.workspace,
+                Redactor().text(f"{title}\n\nEpochvane run {step.snapshot.run_name}, {step_name}"),
             )
         except GitError as error:
             activity.logger.warning("checkpoint after %s failed: %s", step_name, error)
@@ -347,7 +356,7 @@ class RunActivities:
             if not await self._git.merging(workspace):
                 if snapshot.publishes_checkpoints:
                     await self._git.advance_to_checkpoint(workspace)
-                title = f"epochvane: {snapshot.run_name} work before merging {base_branch}"
+                title = f"Save work before merging {base_branch}"
                 await self._git.commit(workspace, title)
             git = self._git_for(snapshot.project.repository)
             merge = await git.merge_base(workspace, base_branch)
@@ -496,12 +505,12 @@ class RunActivities:
 
     async def _commit(self, step: StepInput) -> str | None:
         snapshot, workspace = step.snapshot, step.workspace
-        title = f"epochvane: {snapshot.run_name}"
-        message = f"{title}\n\n{snapshot.run.objective.strip()}"
+        change = _change(step)
+        message = Redactor().text(f"{change.latest}\n\n{snapshot.run.objective.strip()}")
         # record the finished work on the private ref too, so a run that continues this one
         # starts from these exact files even when nothing was published
         try:
-            await self._git.checkpoint(workspace, f"epochvane: {snapshot.run_name} publish")
+            await self._git.checkpoint(workspace, message)
         except GitError as error:
             activity.logger.warning("checkpoint before publish failed: %s", error)
         if snapshot.publishes_checkpoints:
@@ -510,7 +519,6 @@ class RunActivities:
 
     async def _publish(self, step: StepInput, *, pull_request: bool, reuse: bool) -> Publication:
         snapshot, workspace = step.snapshot, step.workspace
-        title = f"epochvane: {snapshot.run_name}"
         commit = await self._commit(step)
         if commit is None:
             return Publication(branch=workspace.branch, commit=commit, pushed=False)
@@ -531,12 +539,13 @@ class RunActivities:
             await self._emit(step, "publication", reason)
             return Publication(branch=workspace.branch, commit=commit, pushed=True, error=redacted)
         if url is None:
+            change = _change(step)
             try:
                 url = await open_pull_request(
                     repository,
                     workspace,
-                    title,
-                    snapshot.run.objective,
+                    Redactor().text(change.title),
+                    Redactor().text(change_body(change)),
                     draft=snapshot.run.publication.mode != "MergeRequest",
                     env=env,
                 )

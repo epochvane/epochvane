@@ -12,7 +12,7 @@ from epochvane.models import ModelProxy
 from epochvane.orchestration import RunActivities
 from epochvane.orchestration.activities import ROUTE_FALLBACK, WORKSPACE_GONE
 from epochvane.orchestration.contract import FinishInput, PublishInput, RouteInput
-from epochvane.resolution import Continuation, RunResolver
+from epochvane.resolution import ChangeSummary, Continuation, RunResolver
 from epochvane.resources import AgentRun
 from epochvane.resources.project import Repository
 from epochvane.runtimes import (
@@ -63,7 +63,7 @@ async def test_finish_commits_without_pushing(config_dir, origin, tmp_path):
         text=True,
         check=True,
     )
-    assert log.stdout.strip() == f"epochvane: {snapshot.run_name}"
+    assert log.stdout.strip() == "Write a report"
     remote = subprocess.run(
         ["git", "-C", str(origin), "branch", "--list", workspace.branch],
         capture_output=True,
@@ -272,6 +272,107 @@ async def test_publish_on_request_opens_change_request(config_dir, origin, tmp_p
     stored = [event for event in events.read(snapshot.uid) if event.kind == "publication"]
     assert len(stored) == 1
     assert stored[0].message == "https://example.test/pull/1"
+
+
+async def test_publish_on_request_uses_change_summary(config_dir, origin, tmp_path, monkeypatch):
+    snapshot, activities, _events, workspace = await _prepared(config_dir, origin, tmp_path)
+    opened = []
+
+    async def find(*_args, **_kwargs):
+        return None
+
+    async def open_pull_request(*args, **_kwargs):
+        opened.append(args)
+        return "https://example.test/pull/1"
+
+    monkeypatch.setattr("epochvane.orchestration.activities.find_change_request", find)
+    monkeypatch.setattr("epochvane.orchestration.activities.open_pull_request", open_pull_request)
+
+    publication = await activities.publish_on_request(
+        PublishInput(
+            snapshot=snapshot,
+            workspace=workspace,
+            pull_request=True,
+            change=ChangeSummary(
+                title="Write the report",
+                latest="Write the report",
+                summary="Added a report draft.",
+                changes=("Write the report",),
+                request="Write a report",
+            ),
+        )
+    )
+
+    assert publication.pushed
+    assert publication.url == "https://example.test/pull/1"
+    assert len(opened) == 1
+    assert opened[0][2] == "Write the report"
+    assert "Added a report draft." in opened[0][3]
+    assert "- Write the report" in opened[0][3]
+
+
+async def test_publish_on_request_falls_back_to_objective(
+    config_dir, origin, tmp_path, monkeypatch
+):
+    snapshot, activities, _events, workspace = await _prepared(config_dir, origin, tmp_path)
+    opened = []
+
+    async def find(*_args, **_kwargs):
+        return None
+
+    async def open_pull_request(*args, **_kwargs):
+        opened.append(args)
+        return "https://example.test/pull/1"
+
+    monkeypatch.setattr("epochvane.orchestration.activities.find_change_request", find)
+    monkeypatch.setattr("epochvane.orchestration.activities.open_pull_request", open_pull_request)
+
+    publication = await activities.publish_on_request(
+        PublishInput(snapshot=snapshot, workspace=workspace, pull_request=True)
+    )
+
+    assert publication.pushed
+    assert publication.url == "https://example.test/pull/1"
+    assert len(opened) == 1
+    assert opened[0][2] == "Write a report"
+    assert "epochvane:" not in opened[0][2]
+    assert snapshot.run_name not in opened[0][2].split()
+
+
+async def test_publish_on_request_redacts_change_summary(config_dir, origin, tmp_path, monkeypatch):
+    snapshot, activities, _events, workspace = await _prepared(config_dir, origin, tmp_path)
+    opened = []
+
+    async def find(*_args, **_kwargs):
+        return None
+
+    async def open_pull_request(*args, **_kwargs):
+        opened.append(args)
+        return "https://example.test/pull/1"
+
+    monkeypatch.setattr("epochvane.orchestration.activities.find_change_request", find)
+    monkeypatch.setattr("epochvane.orchestration.activities.open_pull_request", open_pull_request)
+
+    publication = await activities.publish_on_request(
+        PublishInput(
+            snapshot=snapshot,
+            workspace=workspace,
+            pull_request=True,
+            change=ChangeSummary(
+                title="Write the report",
+                latest="Write the report",
+                summary="Used ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 to fetch data.",
+                changes=("Write the report",),
+                request="Write a report",
+            ),
+        )
+    )
+
+    assert publication.pushed
+    assert publication.url == "https://example.test/pull/1"
+    assert len(opened) == 1
+    assert "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" not in opened[0][3]
+    assert "[redacted]" in opened[0][3]
 
 
 async def test_publish_on_request_reuses_change_request(config_dir, origin, tmp_path, monkeypatch):
