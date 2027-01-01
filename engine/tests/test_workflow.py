@@ -1290,7 +1290,9 @@ async def test_continuing_a_run_builds_on_the_parent_work(
     child_snapshot = snapshot_for(approvals=UNATTENDED)
     child_snapshot = child_snapshot.model_copy(
         update={
-            "run": child_snapshot.run.model_copy(update={"continues": parent.uid}),
+            "run": child_snapshot.run.model_copy(
+                update={"continues": parent.uid, "objective": "Add a footer"}
+            ),
         }
     )
     async with make_worker(runtime) as worker:
@@ -1303,6 +1305,10 @@ async def test_continuing_a_run_builds_on_the_parent_work(
     assert status.workspace is not None
     assert status.workspace.branch == parent.branch
     assert status.workspace.base == parent_status_base
+    assert status.change is not None
+    assert status.change.title == "Write a report"
+    assert status.change.latest == "Add a footer"
+    assert status.change.request == "Write a report"
 
 
 async def test_a_chained_follow_up_builds_on_the_whole_chain(
@@ -1904,6 +1910,42 @@ async def test_publish_run_pushes_a_finished_on_request_run(env, make_worker, sn
 
     assert publication.pushed
     assert "EPOCHVANE.md" in branch_files(origin, snapshot.branch)
+
+
+async def test_publish_run_opens_a_change_request_with_the_run_change(
+    env, make_worker, snapshot_for, origin, monkeypatch
+):
+    from epochvane.resources.project import Repository
+    from epochvane.scm import pull_requests
+
+    calls = []
+
+    async def fake_run_process(command, cwd, env=None):
+        calls.append(list(command))
+        if "list" in command:
+            return ExecResult(exit_code=0, stdout="[]\n", stderr="")
+        return ExecResult(exit_code=0, stdout="https://example.test/pr/8\n", stderr="")
+
+    monkeypatch.setattr(pull_requests, "run_process", fake_run_process)
+
+    repo = Repository(provider="GitHub", url=f"file://localhost{origin}", default_branch="main")
+    snapshot = snapshot_for(
+        approvals={"plan": "NotRequired", "push": "OnRequest", "pull_request": "OnRequest"}
+    )
+    snapshot = snapshot.model_copy(
+        update={"project": snapshot.project.model_copy(update={"repository": repo})}
+    )
+    async with make_worker() as worker:
+        status = await result(await start_run(env.client, snapshot, worker.task_queue))
+        assert status.phase == Phase.COMPLETED
+        publication = await publish_run(
+            env.client, snapshot.namespace, snapshot.uid, True, worker.task_queue
+        )
+
+    assert publication.pushed
+    assert publication.url == "https://example.test/pr/8"
+    [create] = [call for call in calls if "create" in call]
+    assert "Scripted plan" in create[create.index("--body") + 1]
 
 
 async def test_publish_run_refuses_a_push_denied_run(env, make_worker, snapshot_for):

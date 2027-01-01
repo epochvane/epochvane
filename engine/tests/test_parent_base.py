@@ -5,11 +5,12 @@ from temporalio.service import RPCError, RPCStatusCode
 
 from epochvane.orchestration.client import (
     _parent_base_commit,
+    _parent_change,
     _parent_has_images,
     _routed_history_has_images,
     _scan_route_executions,
 )
-from epochvane.resolution import Continuation
+from epochvane.resolution import ChangeSummary, Continuation
 
 
 def _unavailable():
@@ -75,6 +76,40 @@ async def test_empty_memo_base_falls_back_to_status_query():
     description = FakeDescription({"base": ""})
 
     assert await _parent_base_commit(client, description) == "query-base"
+
+
+async def test_parent_change_validates_dict_result():
+    client = FakeClient(
+        FakeHandle(
+            result={
+                "change": {
+                    "title": "Write a report",
+                    "latest": "Add a footer",
+                    "summary": "Scripted plan",
+                    "request": "Write a report",
+                }
+            }
+        )
+    )
+
+    assert await _parent_change(client, FakeDescription({})) == ChangeSummary(
+        title="Write a report",
+        latest="Add a footer",
+        summary="Scripted plan",
+        request="Write a report",
+    )
+
+
+async def test_parent_change_is_none_without_one():
+    client = FakeClient(FakeHandle(result={"workspace": {"base": "base"}}))
+
+    assert await _parent_change(client, FakeDescription({})) is None
+
+
+async def test_parent_change_is_none_when_result_fails():
+    client = FakeClient(FakeHandle(result_error=RuntimeError("no result")))
+
+    assert await _parent_change(client, FakeDescription({})) is None
 
 
 class FailingHistoryHandle:
