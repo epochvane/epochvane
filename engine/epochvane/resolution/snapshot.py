@@ -59,12 +59,21 @@ class ResolvedRole(Model):
         )
 
 
+class ChangeSummary(Model):
+    title: str
+    latest: str
+    summary: str = ""
+    changes: tuple[str, ...] = ()
+    request: str = ""
+
+
 class Continuation(Model):
     parent_uid: RunUid
     branch: str
     base: str
     keeps_checkpoints: bool = False
     has_images: bool = False
+    change: ChangeSummary | None = None
 
 
 class RunSnapshot(Model):
