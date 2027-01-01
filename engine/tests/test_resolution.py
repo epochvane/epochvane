@@ -159,6 +159,24 @@ def test_branch_slug_drops_urls_and_long_tokens():
     assert "averyverylongtokenover20charsxyz" not in slug
 
 
+def test_branch_slug_redacts_password_value(resolver):
+    snapshot = resolver.resolve(make_run(objective="Use password=hunter22 for the login test"))
+
+    assert snapshot.branch_slug == "use-password-for-the-login-test"
+    assert "hunter22" not in snapshot.branch
+    assert "redacted" not in snapshot.branch
+
+
+def test_branch_slug_redacts_aws_key_id(resolver):
+    snapshot = resolver.resolve(
+        make_run(objective="Fix login with AKIAIOSFODNN7EXAMPLE token handling")
+    )
+
+    assert snapshot.branch_slug == "fix-login-with-token-handling"
+    assert "akiaiosfodnn7example" not in snapshot.branch
+    assert "redacted" not in snapshot.branch
+
+
 def test_snapshot_without_branch_slug_keeps_old_branch_name(resolver):
     snapshot = resolver.resolve(make_run()).model_copy(update={"branch_slug": ""})
 
