@@ -59,12 +59,21 @@ class ResolvedRole(Model):
         )
 
 
+class ChangeSummary(Model):
+    title: str
+    latest: str
+    summary: str = ""
+    changes: tuple[str, ...] = ()
+    request: str = ""
+
+
 class Continuation(Model):
     parent_uid: RunUid
     branch: str
     base: str
     keeps_checkpoints: bool = False
     has_images: bool = False
+    change: ChangeSummary | None = None
 
 
 class RunSnapshot(Model):
@@ -80,6 +89,7 @@ class RunSnapshot(Model):
     roles: dict[str, ResolvedRole]
     continuation: Continuation | None = None
     attachments: tuple[Attachment, ...] = ()
+    branch_slug: str = ""
 
     @property
     def digest(self) -> str:
@@ -94,7 +104,8 @@ class RunSnapshot(Model):
     def branch(self) -> str:
         if self.run.branch is not None:
             return self.run.branch
-        return f"{self.project.publishing.branch_prefix}{self.run_name}-{self.uid[:8]}"
+        name = self.branch_slug or self.run_name
+        return f"{self.project.publishing.branch_prefix}{name}-{self.uid[:8]}"
 
     @property
     def publishes_checkpoints(self) -> bool:

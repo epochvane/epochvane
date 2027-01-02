@@ -7,13 +7,14 @@ from .resolver import (
     RunResolver,
     permitted_models,
 )
-from .snapshot import Continuation, ResolvedModel, ResolvedRole, RunSnapshot
+from .snapshot import ChangeSummary, Continuation, ResolvedModel, ResolvedRole, RunSnapshot
 
 __all__ = [
     "IMPLEMENTER",
     "PLANNER",
     "REVIEWER",
     "TAKEOVER",
+    "ChangeSummary",
     "Continuation",
     "ResolutionError",
     "ResolvedModel",

@@ -211,6 +211,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   output produced so far for the diagnostic.
 - The `repairs-N` decision for a used-up repair budget now says plainly that approving runs more
   repair rounds.
+- Generated branches are named after the request, for example
+  `epochvane/add-basket-totals-5e08724a`, instead of
+  `epochvane/run-5e08724a-5e08724a`. Pull and merge requests take their title from the planner and a
+  description with the summary, the changes and the original request, and commits are titled after the
+  change or the task instead of the run id. A continuing run keeps the title and adds its changes to the
+  description used if a change request is opened later; one that is already open is not rewritten.
+  Existing runs and requested branches keep their names. The worker and the API server must be
+  upgraded together.
 
 ### Fixed
 - Guidance already used at a `repeated-N` or `repairs-N` decision is not applied again as feedback

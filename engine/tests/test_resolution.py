@@ -4,6 +4,7 @@ import pytest
 
 from epochvane.config import YamlConfigurationProvider
 from epochvane.resolution import ResolutionError, RunResolver
+from epochvane.resolution.naming import branch_slug
 from epochvane.resources import AgentRun
 
 
@@ -129,7 +130,68 @@ def test_generated_branch_without_requested_branch(resolver):
     snapshot = resolver.resolve(make_run())
 
     assert snapshot.branch.startswith(snapshot.project.publishing.branch_prefix)
+    assert snapshot.branch.endswith("review-resources-uid-1")
+
+
+def test_branch_slug_names_branch_after_objective(resolver):
+    snapshot = resolver.resolve(
+        make_run(objective="Can we improve how epochvane names its branches and PRs / MRs.")
+    )
+
+    assert snapshot.branch_slug == "improve-how-epochvane-names-its-branches"
+    assert snapshot.branch.endswith("improve-how-epochvane-names-its-branches-uid-1")
+
+
+def test_non_latin_objective_falls_back_to_run_name(resolver):
+    snapshot = resolver.resolve(make_run(objective="これはテストです"))
+
+    assert snapshot.branch_slug == ""
     assert snapshot.branch.endswith("review-uid-1")
+
+
+def test_branch_slug_drops_urls_and_long_tokens():
+    slug = branch_slug(
+        "Fix crash https://example.com/issue/12345 averyverylongtokenover20charsxyz done"
+    )
+
+    assert slug == "fix-crash-done"
+    assert "example" not in slug
+    assert "averyverylongtokenover20charsxyz" not in slug
+
+
+def test_branch_slug_redacts_password_value(resolver):
+    snapshot = resolver.resolve(make_run(objective="Use password=hunter22 for the login test"))
+
+    assert snapshot.branch_slug == "use-password-for-the-login-test"
+    assert "hunter22" not in snapshot.branch
+    assert "redacted" not in snapshot.branch
+
+
+def test_branch_slug_redacts_aws_key_id(resolver):
+    snapshot = resolver.resolve(
+        make_run(objective="Fix login with AKIAIOSFODNN7EXAMPLE token handling")
+    )
+
+    assert snapshot.branch_slug == "fix-login-with-token-handling"
+    assert "akiaiosfodnn7example" not in snapshot.branch
+    assert "redacted" not in snapshot.branch
+
+
+def test_snapshot_without_branch_slug_keeps_old_branch_name(resolver):
+    snapshot = resolver.resolve(make_run()).model_copy(update={"branch_slug": ""})
+
+    assert snapshot.branch.endswith("review-uid-1")
+
+
+def test_requested_branch_is_unchanged_by_objective_slug(resolver):
+    snapshot = resolver.resolve(
+        make_run(
+            branch="my-branch",
+            objective="Can we improve how epochvane names its branches and PRs / MRs.",
+        )
+    )
+
+    assert snapshot.branch == "my-branch"
 
 
 def test_default_branch_is_refused(resolver):

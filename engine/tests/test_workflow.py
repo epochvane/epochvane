@@ -253,6 +253,9 @@ async def test_full_run_publishes_branch(env, make_worker, snapshot_for, origin,
 
     assert status.phase == Phase.COMPLETED
     assert status.review.approved
+    assert status.change.title == "Write a report"
+    assert status.change.summary == "Scripted plan"
+    assert status.change.changes == ("Write report",)
     assert [r.task_id for r in status.results] == ["task-01"]
     assert status.publication.pushed
     assert status.publication.branch == snapshot.branch
@@ -1287,7 +1290,9 @@ async def test_continuing_a_run_builds_on_the_parent_work(
     child_snapshot = snapshot_for(approvals=UNATTENDED)
     child_snapshot = child_snapshot.model_copy(
         update={
-            "run": child_snapshot.run.model_copy(update={"continues": parent.uid}),
+            "run": child_snapshot.run.model_copy(
+                update={"continues": parent.uid, "objective": "Add a footer"}
+            ),
         }
     )
     async with make_worker(runtime) as worker:
@@ -1300,6 +1305,10 @@ async def test_continuing_a_run_builds_on_the_parent_work(
     assert status.workspace is not None
     assert status.workspace.branch == parent.branch
     assert status.workspace.base == parent_status_base
+    assert status.change is not None
+    assert status.change.title == "Write a report"
+    assert status.change.latest == "Add a footer"
+    assert status.change.request == "Write a report"
 
 
 async def test_a_chained_follow_up_builds_on_the_whole_chain(
@@ -1568,6 +1577,56 @@ async def test_a_follow_up_without_an_open_change_request_opens_one(
     assert status.phase == Phase.COMPLETED
     assert status.publication is not None
     assert status.publication.url == "https://example.test/pr/8"
+
+
+async def test_a_planner_title_names_the_opened_change_request(
+    env, make_worker, snapshot_for, origin, monkeypatch
+):
+    from epochvane.resources.project import Repository
+    from epochvane.scm import pull_requests
+
+    class TitledRuntime(ScriptedRuntime):
+        async def run(self, request, sandbox, shell):
+            if request.role == "planner":
+                return AgentReply(
+                    text=json.dumps(
+                        {
+                            "title": "Write the report",
+                            "summary": "Scripted plan",
+                            "tasks": [
+                                {"title": "Write report", "instructions": request.prompt[:200]}
+                            ],
+                        }
+                    )
+                )
+            return await super().run(request, sandbox, shell)
+
+    calls = []
+
+    async def fake_run_process(command, cwd, env=None):
+        calls.append(list(command))
+        if "list" in command:
+            return ExecResult(exit_code=0, stdout="[]\n", stderr="")
+        return ExecResult(exit_code=0, stdout="https://example.test/pr/9\n", stderr="")
+
+    monkeypatch.setattr(pull_requests, "run_process", fake_run_process)
+
+    repo = Repository(provider="GitHub", url=f"file://localhost{origin}", default_branch="main")
+    snapshot = snapshot_for(approvals={"plan": "NotRequired"})
+    snapshot = snapshot.model_copy(
+        update={"project": snapshot.project.model_copy(update={"repository": repo})}
+    )
+    async with make_worker(TitledRuntime()) as worker:
+        handle = await start_run(env.client, snapshot, worker.task_queue)
+        await answer(handle, "publish-1")
+        status = await result(handle)
+
+    assert status.phase == Phase.COMPLETED
+    [create] = [call for call in calls if "create" in call]
+    assert create[create.index("--title") + 1] == "Write the report"
+    body = create[create.index("--body") + 1]
+    assert "Scripted plan" in body
+    assert "- Write report" in body
 
 
 async def test_a_failed_workspace_setup_fails_the_run_with_the_reason(
@@ -1851,6 +1910,42 @@ async def test_publish_run_pushes_a_finished_on_request_run(env, make_worker, sn
 
     assert publication.pushed
     assert "EPOCHVANE.md" in branch_files(origin, snapshot.branch)
+
+
+async def test_publish_run_opens_a_change_request_with_the_run_change(
+    env, make_worker, snapshot_for, origin, monkeypatch
+):
+    from epochvane.resources.project import Repository
+    from epochvane.scm import pull_requests
+
+    calls = []
+
+    async def fake_run_process(command, cwd, env=None):
+        calls.append(list(command))
+        if "list" in command:
+            return ExecResult(exit_code=0, stdout="[]\n", stderr="")
+        return ExecResult(exit_code=0, stdout="https://example.test/pr/8\n", stderr="")
+
+    monkeypatch.setattr(pull_requests, "run_process", fake_run_process)
+
+    repo = Repository(provider="GitHub", url=f"file://localhost{origin}", default_branch="main")
+    snapshot = snapshot_for(
+        approvals={"plan": "NotRequired", "push": "OnRequest", "pull_request": "OnRequest"}
+    )
+    snapshot = snapshot.model_copy(
+        update={"project": snapshot.project.model_copy(update={"repository": repo})}
+    )
+    async with make_worker() as worker:
+        status = await result(await start_run(env.client, snapshot, worker.task_queue))
+        assert status.phase == Phase.COMPLETED
+        publication = await publish_run(
+            env.client, snapshot.namespace, snapshot.uid, True, worker.task_queue
+        )
+
+    assert publication.pushed
+    assert publication.url == "https://example.test/pr/8"
+    [create] = [call for call in calls if "create" in call]
+    assert "Scripted plan" in create[create.index("--body") + 1]
 
 
 async def test_publish_run_refuses_a_push_denied_run(env, make_worker, snapshot_for):

@@ -54,6 +54,31 @@ def test_plan_without_summary_is_rejected():
         parse_plan('{"tasks": [{"title": "A", "instructions": "a"}]}')
 
 
+def test_parse_plan_keeps_and_strips_a_title():
+    plan = parse_plan(
+        '{"title": "  Fix the typo  ", "summary": "s", '
+        '"tasks": [{"title": "A", "instructions": "a"}]}'
+    )
+    assert plan.title == "Fix the typo"
+
+
+def test_parse_plan_accepts_a_reply_without_a_title():
+    plan = parse_plan('{"summary": "s", "tasks": [{"title": "A", "instructions": "a"}]}')
+    assert plan.title == ""
+
+
+def test_planner_prompt_asks_for_a_title(config_dir):
+    from epochvane.agents import planner_prompt
+
+    assert '"title": "<title of the whole change>"' in planner_prompt(_snapshot(config_dir))
+
+
+def test_direct_plan_takes_its_title_from_the_objective():
+    from epochvane.agents import direct_plan
+
+    assert direct_plan("Fix the typo\nmore").title == "Fix the typo"
+
+
 def test_parses_check_wrapped_in_prose():
     check = parse_check(
         'Here is the check:\n```json\n{"decision": "fix", "summary": "s", "issues": ["fix x"]}\n```'

@@ -14,7 +14,7 @@ from temporalio.common import WorkflowIDConflictPolicy
 from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.service import RPCError, RPCStatusCode
 
-from epochvane.resolution import Continuation, RunSnapshot
+from epochvane.resolution import ChangeSummary, Continuation, RunSnapshot
 
 from .branches import BranchCheckWorkflow
 from .contract import BranchCheck, Guidance, RouteInput
@@ -145,6 +145,7 @@ async def _with_parent(client: Client, snapshot: RunSnapshot) -> RunSnapshot:
                 has_images=await _parent_has_images(
                     client, description, snapshot, parent_uid, existing
                 ),
+                change=await _parent_change(client, description),
             )
         }
     )
@@ -267,3 +268,19 @@ async def _parent_base_commit(
     workspace = getattr(status, "workspace", None)
     base = getattr(workspace, "base", None) if workspace is not None else None
     return base if isinstance(base, str) and base else None
+
+
+async def _parent_change(
+    client: Client, description: WorkflowExecutionDescription
+) -> ChangeSummary | None:
+    handle = client.get_workflow_handle(description.id)
+    try:
+        result = await handle.result()
+    except Exception:
+        return None
+    change = result.get("change") if isinstance(result, dict) else getattr(result, "change", None)
+    if change is None:
+        return None
+    if isinstance(change, ChangeSummary):
+        return change
+    return ChangeSummary.model_validate(change)

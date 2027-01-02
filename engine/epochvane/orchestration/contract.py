@@ -3,7 +3,7 @@ from typing import Literal
 
 from epochvane.agents import PlannedTask, Review, TaskCheck, TaskResult, Validation
 from epochvane.attachments import Attachment
-from epochvane.resolution import RunSnapshot
+from epochvane.resolution import ChangeSummary, RunSnapshot
 from epochvane.resources.base import Model
 from epochvane.resources.project import Repository
 from epochvane.runtimes import FailureKind
@@ -89,6 +89,7 @@ class RunStatus(Model):
     results: tuple[TaskResult, ...] = ()
     failure: Failure | None = None
     models: dict[str, str] = {}
+    change: ChangeSummary | None = None
 
 
 class BranchCheck(Model):
@@ -107,6 +108,7 @@ class StepInput(Model):
     resume: str | None = None
     steered: bool = False
     attachments: tuple[Attachment, ...] = ()
+    change: ChangeSummary | None = None
 
 
 class TaskInput(StepInput):

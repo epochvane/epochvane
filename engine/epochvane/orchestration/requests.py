@@ -12,7 +12,7 @@ from temporalio.service import RPCError, RPCStatusCode
 
 from epochvane.agents import Route
 from epochvane.attachments import Attachment
-from epochvane.resolution import RunSnapshot
+from epochvane.resolution import ChangeSummary, RunSnapshot
 from epochvane.resources.project import Repository
 from epochvane.scm import ChangeRequest, Workspace
 
@@ -60,7 +60,9 @@ class LookupFailed(RequestRefused):
     pass
 
 
-async def finished_run(client: Client, namespace: str, uid: str) -> tuple[RunSnapshot, Workspace]:
+async def finished_run(
+    client: Client, namespace: str, uid: str
+) -> tuple[RunSnapshot, Workspace, ChangeSummary | None]:
     handle = client.get_workflow_handle_for(AgentRunWorkflow.run, f"epochvane/{namespace}/{uid}")
     try:
         description = await handle.describe()
@@ -92,13 +94,13 @@ async def finished_run(client: Client, namespace: str, uid: str) -> tuple[RunSna
     decoded = await client.data_converter.decode(
         event.workflow_execution_started_event_attributes.input.payloads, [RunSnapshot]
     )
-    return decoded[0], status.workspace
+    return decoded[0], status.workspace, status.change
 
 
 async def publish_run(
     client: Client, namespace: str, uid: str, pull_request: bool, task_queue: str = TASK_QUEUE
 ) -> Publication:
-    snapshot, workspace = await finished_run(client, namespace, uid)
+    snapshot, workspace, change = await finished_run(client, namespace, uid)
     if snapshot.approvals.push == "Denied":
         raise PublishDenied(
             f"run {uid} cannot be published: profile {snapshot.profile_name!r} denies pushing"
@@ -111,7 +113,9 @@ async def publish_run(
     try:
         return await client.execute_workflow(
             PublishWorkflow.run,
-            PublishInput(snapshot=snapshot, workspace=workspace, pull_request=pull_request),
+            PublishInput(
+                snapshot=snapshot, workspace=workspace, pull_request=pull_request, change=change
+            ),
             id=f"epochvane-publish/{namespace}/{uid}",
             task_queue=task_queue,
         )
@@ -133,7 +137,7 @@ async def route_message(
     attachments: tuple[Attachment, ...] = (),
     task_queue: str = TASK_QUEUE,
 ) -> Route:
-    snapshot, workspace = await finished_run(client, namespace, uid)
+    snapshot, workspace, _change = await finished_run(client, namespace, uid)
     request = RouteInput(
         snapshot=snapshot,
         workspace=workspace,

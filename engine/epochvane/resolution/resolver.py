@@ -12,6 +12,7 @@ from epochvane.resources import (
 from epochvane.resources.profile import AgentProfileSpec, RoleBinding
 from epochvane.resources.run import AgentRunSpec
 
+from .naming import branch_slug
 from .snapshot import ResolvedModel, ResolvedRole, RunSnapshot
 
 PLANNER = "planner"
@@ -67,6 +68,7 @@ class RunResolver:
             approvals=profile.spec.approvals,
             limits=profile.spec.limits,
             roles=roles,
+            branch_slug=branch_slug(run.spec.objective),
         )
 
     def _resolve_role(

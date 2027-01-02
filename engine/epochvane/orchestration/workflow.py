@@ -61,6 +61,7 @@ with workflow.unsafe.imports_passed_through():
         StopRequest,
         TaskInput,
     )
+    from .describing import summarize_change
     from .failures import failure_of
     from .stopping import STOP_REPLY, is_stop_request
 
@@ -197,6 +198,13 @@ class AgentRunWorkflow:
         assert self._status is not None
         return self._status
 
+    def _describe(self, step: StepInput, plan: Plan) -> StepInput:
+        run, continuation = step.snapshot.run, step.snapshot.continuation
+        earlier = continuation.change if continuation else None
+        change = summarize_change(plan, run.objective, earlier, run.update_from_base)
+        self._update(change=change)
+        return step.model_copy(update={"change": change})
+
     async def _execute(self, snapshot: RunSnapshot) -> RunStatus:
         await self._enter(Phase.PLANNING)
         if snapshot.continuation is not None and workflow.patched(CONTINUES):
@@ -208,6 +216,8 @@ class AgentRunWorkflow:
         else:
             workspace = await self._activity("prepare_workspace", snapshot, Workspace, _SHORT)
         self._update(workspace=workspace)
+        if snapshot.continuation is not None and snapshot.continuation.change is not None:
+            self._update(change=snapshot.continuation.change)
         step = StepInput(snapshot=snapshot, workspace=workspace)
 
         if snapshot.run.update_from_base and workflow.patched(UPDATE_FROM_BASE):
@@ -220,6 +230,7 @@ class AgentRunWorkflow:
         plan = await self._agree_plan(step)
         if plan is None:
             return await self._enter(Phase.REJECTED)
+        self._describe(step, plan)
 
         await self._enter(Phase.IMPLEMENTING)
         if snapshot.limits.check_each_task and workflow.patched(CHECK_EACH_TASK):
@@ -241,7 +252,7 @@ class AgentRunWorkflow:
             summary = f"{step.workspace.branch} already contains the latest {base_branch}."
         else:
             summary = f"Merged {base_branch} into {step.workspace.branch}."
-        plan = Plan(summary=summary, tasks=())
+        plan = Plan(summary=summary, tasks=(), title=f"Merge {base_branch}")
         if merge.status == "conflicts":
             plan, merge = await self._resolve_conflicts(step, base_branch, conflicted)
         workspace = step.workspace.model_copy(update={"base": merge.base})
@@ -267,6 +278,7 @@ class AgentRunWorkflow:
             summary=f"Merge {base_branch} into {step.workspace.branch} and resolve "
             f"{len(files)} conflicted file(s).",
             tasks=(task,),
+            title=f"Merge {base_branch}",
         )
         self._update(plan_revision=1, total_tasks=1)
         if workflow.patched(PLAN_EVENTS):
@@ -300,6 +312,7 @@ class AgentRunWorkflow:
     async def _deliver(
         self, step: StepInput, plan: Plan, review: Review | None = None
     ) -> RunStatus:
+        step = self._describe(step, plan)
         snapshot = step.snapshot
         while True:
             heard = len(self._guidance)
@@ -591,7 +604,7 @@ class AgentRunWorkflow:
                 return None
             heard = max(heard, self._guided)
             self._planned += len(rest.tasks)
-            plan = Plan(summary=rest.summary, tasks=(*finished, *rest.tasks))
+            plan = Plan(summary=rest.summary, tasks=(*finished, *rest.tasks), title=rest.title)
             revision = self.status().plan_revision + 1
             self._update(plan_revision=revision, total_tasks=len(plan.tasks))
             tasks = [
